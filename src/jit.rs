@@ -474,7 +474,7 @@ pub use analysis::*;
 mod codegen;
 #[cfg(feature = "jit")]
 pub use codegen::build;
-#[cfg(all(test, feature = "jit"))]
+#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
 pub(crate) use codegen::TEST_NO_SSE41;
 
 /// The engine-less twin: same signature, always declines — exactly what `build`

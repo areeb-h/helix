@@ -1136,7 +1136,7 @@ extern "C" fn jit_libcall_trunc(x: f64) -> f64 {
     x.trunc()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 thread_local! {
     /// Test-only: build the next modules on this thread as an x86-64 CPU without SSE4.1
     /// would, so the rounders go through the registered libcalls.

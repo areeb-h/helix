@@ -166,7 +166,7 @@ Five pieces worth knowing about:
      sites and three whole functions of a fixed program compiled, and the pinned answer
      on all three engines. `--selftest` runs first and is the sabotage built in: the same
      check against the same binary with `HELIX_NOJIT=1` must be rejected, and so must
-     eight reports that are each wrong in one way.
+     six reports that are each wrong in one way.
   2. The JIT's Rust tests (`cargo test --bin helix -- vm::tests:: jit:: …`): the
      differential fuzzers, which assert the JIT engaged, and
      `runner_types_match_on_this_target`, which drives every `extern "C"` runner type in
