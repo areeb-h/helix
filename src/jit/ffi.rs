@@ -3,6 +3,20 @@
 //! function pointer and calls it. Isolated here so the whole unsafe ABI boundary is
 //! one auditable file; the rest of `jit.rs` is safe analysis + Cranelift codegen. The
 //! VM upholds each call's SAFETY contract (finalized pointer, correct arity and ABI).
+//!
+//! WHY `extern "C"` IS THE RIGHT TYPE ON EVERY TARGET. `codegen` declares each function
+//! with the target's own C calling convention (`codegen::c_abi`), and `extern "C"` is
+//! Rust's name for that same convention, so each transmute below names the code's real
+//! type wherever `crate::jit::target_supported` allows native code to exist. The
+//! conventions disagree with one another in ways that make an INEXACT type dangerous on
+//! one platform and invisible on another: System V passes integer and float arguments in
+//! separate register sequences, so `fn(i64, f64, i64)` and `fn(i64, i64, f64)` happen to
+//! receive their arguments identically there, while Windows x64 assigns the four register
+//! slots by POSITION and passes the fifth argument onward on the stack above 32 bytes of
+//! shadow space. So every type here must match the Cranelift signature parameter for
+//! parameter, in order and in class (`i64`/pointer versus `f64`) — "the same registers on
+//! Linux" is not agreement. `tests::runner_types_match_on_this_target` in `src/vm/tests.rs`
+//! drives each shape with arguments that only the right order and class can satisfy.
 
 use super::MAX_ARITY;
 
@@ -25,6 +39,80 @@ fn note_native_call() {
 #[inline(always)]
 fn note_native_call() {}
 
+// ---- test-only record of WHICH runners ran ----------------------------------------------
+// The counter above answers "did native code run"; this answers "through which transmute".
+// `runner_types_match_on_this_target` (src/vm/tests.rs) drives one program per runner and
+// then requires every name in `RUNNERS` to have been called, so on each platform CI runs on,
+// every `extern "C"` type in this file has carried real arguments to real generated code and
+// brought back the right answer. A runner added without a program there fails that test.
+#[cfg(test)]
+thread_local! {
+    static RUNNERS_CALLED: std::cell::RefCell<std::collections::BTreeSet<&'static str>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+#[cfg(test)]
+fn note_runner(name: &'static str) {
+    assert!(RUNNERS.contains(&name), "`{name}` is missing from ffi::RUNNERS");
+    RUNNERS_CALLED.with(|r| {
+        r.borrow_mut().insert(name);
+    });
+}
+/// The runners called on this thread since the last [`reset_runners_called`] (test-only).
+#[cfg(test)]
+pub fn runners_called() -> std::collections::BTreeSet<&'static str> {
+    RUNNERS_CALLED.with(|r| r.borrow().clone())
+}
+#[cfg(test)]
+pub fn reset_runners_called() {
+    RUNNERS_CALLED.with(|r| r.borrow_mut().clear());
+}
+/// Every runner in this file, by the name it records (test-only). `call_i64` is listed once
+/// per argument count because each count is its own transmute; `call_f64` is the dormant
+/// `f64` specialization (see `jit.rs`) and is recorded if it ever runs.
+#[cfg(test)]
+pub const RUNNERS: &[&str] = &[
+    "call_i64/0", "call_i64/1", "call_i64/2", "call_i64/3", "call_i64/4", "call_i64/5",
+    "call_i64/6", "call_i64/7",
+    "call_reduce",
+    "call_reduce_f64",
+    "call_reduce_f64_div",
+    "call_reduce_f64_caps",
+    "call_reduce_caps",
+    "call_tuple_reduce",
+    "run_nested_reduce_arrays",
+    "run_map_kernel_inplace",
+    "run_map_kernel_f64_inplace",
+    "run_map_kernel_range",
+    "run_map_kernel_mixed_range",
+    "run_map_kernel",
+    "run_map_kernel_f64",
+    "run_map_kernel_mixed",
+    "run_map_kernel_fsrc_f64",
+    "run_map_kernel_fsrc_int",
+    "run_map_kernel_fsrc_inplace",
+    "run_filter_kernel_range",
+    "run_map_kernel_int_poison",
+    "run_map_kernel_mixed_poison",
+    "run_map_kernel_fsrc_f64_poison",
+    "run_map_kernel_fsrc_int_poison",
+    "run_map_kernel_range_int_poison",
+    "run_map_kernel_range_mixed_poison",
+    "run_scan_kernel_range",
+    "run_filter_kernel_f64",
+    "run_filter_kernel",
+    "run_fused_collect",
+    "run_fused_reduce",
+    "run_fused_reduce_f64",
+    "run_fused_tuple_reduce",
+    "run_fused_tuple_reduce_f64",
+    "run_fused_count",
+    "call_f64",
+    "run_search_kernel",
+    "run_search_kernel_range",
+    "run_search_kernel_f64",
+    "run_fused_reduce_f64_from_ints",
+];
+
 /// Number of native JIT trampoline invocations since the last reset (test-only engagement probe).
 #[cfg(test)]
 pub fn native_call_count() -> u64 {
@@ -39,6 +127,8 @@ pub fn reset_native_call_count() {
 /// Call an `i64`-specialized JIT function. SAFETY: see module docs; the VM
 /// guarantees `ptr` is a finalized `extern "C" fn(i64×n)->i64` and `args.len()==n`.
 pub unsafe fn call_i64(ptr: *const u8, args: &[i64]) -> i64 {
+    #[cfg(test)]
+    note_runner(["call_i64/0", "call_i64/1", "call_i64/2", "call_i64/3", "call_i64/4", "call_i64/5", "call_i64/6", "call_i64/7"].get(args.len()).copied().unwrap_or("call_i64/?"));
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a finalized `extern "C" fn` taking exactly
     // `args.len()` `i64`s and returning `i64`, and the match on `args.len()` picks the transmute to
@@ -76,6 +166,8 @@ pub unsafe fn call_i64(ptr: *const u8, args: &[i64]) -> i64 {
 /// Call a native reduce loop. SAFETY: the VM guarantees `ptr` is a finalized
 /// `extern "C" fn(i64,i64,i64)->i64` produced by [`define_reduce_loop`].
 pub unsafe fn call_reduce(ptr: *const u8, start: i64, end: i64, init: i64) -> i64 {
+    #[cfg(test)]
+    note_runner("call_reduce");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a finalized `extern "C" fn(i64, i64, i64) -> i64` from
     // `define_reduce_loop` (or a range-source fused kernel of the same ABI), so this transmute
@@ -90,6 +182,8 @@ pub unsafe fn call_reduce(ptr: *const u8, start: i64, end: i64, init: i64) -> i6
 /// accumulator folded left-to-right — bit-exact to the interpreter (mixed promotion).
 /// SAFETY: the VM guarantees `ptr` is a finalized `float` [`define_reduce_loop`] kernel.
 pub unsafe fn call_reduce_f64(ptr: *const u8, start: i64, end: i64, init: f64) -> f64 {
+    #[cfg(test)]
+    note_runner("call_reduce_f64");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a finalized `float` scalar reduce loop, built as
     // `extern "C" fn(i64, i64, f64) -> f64` with no poison or caps param; only scalars are passed.
@@ -107,6 +201,8 @@ pub unsafe fn call_reduce_f64(ptr: *const u8, start: i64, end: i64, init: f64) -
 /// SAFETY: the VM guarantees `ptr` is a finalized dividing `float` scalar [`define_reduce_loop`]
 /// kernel and `poison` points to a writable `i8`.
 pub unsafe fn call_reduce_f64_div(ptr: *const u8, start: i64, end: i64, init: f64, poison: *mut i8) -> f64 {
+    #[cfg(test)]
+    note_runner("call_reduce_f64_div");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is the raising `float` scalar reduce loop, built with the
     // poison param as `extern "C" fn(i64, i64, f64, *mut i8) -> f64`, and that `poison` points to a
@@ -126,6 +222,8 @@ pub unsafe fn call_reduce_f64_div(ptr: *const u8, start: i64, end: i64, init: f6
 /// and for every array the whole counter range `[start, end)` is within its bounds (the VM's
 /// pre-check) so the kernel's unchecked `f64` loads stay in-bounds.
 pub unsafe fn call_reduce_f64_caps(ptr: *const u8, start: i64, end: i64, init: f64, caps: *const i64) -> f64 {
+    #[cfg(test)]
+    note_runner("call_reduce_f64_caps");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a captured `float` scalar reduce loop, `extern "C"
     // fn(i64, i64, f64, *const i64) -> f64`, that `caps` points to at least its capture count of
@@ -147,6 +245,8 @@ pub unsafe fn call_reduce_f64_caps(ptr: *const u8, start: i64, end: i64, init: f
 /// array slot the whole counter range `[start, end)` is within that array's bounds (the VM's
 /// pre-check) so the kernel's unchecked element loads stay in-bounds.
 pub unsafe fn call_reduce_caps(ptr: *const u8, start: i64, end: i64, init: i64, caps: *const i64) -> i64 {
+    #[cfg(test)]
+    note_runner("call_reduce_caps");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a captured integer scalar reduce loop, `extern "C"
     // fn(i64, i64, i64, *const i64) -> i64`, that `caps` points to at least its capture count of
@@ -167,6 +267,8 @@ pub unsafe fn call_reduce_caps(ptr: *const u8, start: i64, end: i64, init: i64, 
 /// `ptr` must be a tuple reduce kernel and `acc` must point to at least that kernel's slot
 /// count of writable `i64`s.
 pub unsafe fn call_tuple_reduce(ptr: *const u8, start: i64, end: i64, acc: *mut i64) {
+    #[cfg(test)]
+    note_runner("call_tuple_reduce");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a tuple reduce kernel, `extern "C" fn(i64, i64, *mut
     // i64)`, and that `acc` points to at least its slot count of writable `i64`s, which is all the
@@ -218,6 +320,8 @@ pub unsafe fn run_nested_reduce_arrays(
     template: &[i64],
     scalar_pos: usize,
 ) -> Vec<i64> {
+    #[cfg(test)]
+    note_runner("run_nested_reduce_arrays");
     note_native_call();
     // A finalized native fn pointer is `Send + Sync` (an address), so it may be shared across
     // rayon workers; capture `f` (Copy), never the raw `*const u8`. `template` is a read-only
@@ -375,6 +479,8 @@ where
 /// The `i64` map kernel run in place over a uniquely-owned buffer. SAFETY: as
 /// [`run_map_kernel`], with the `fn(*const i64, *mut i64, i64, *const i64)` contract.
 pub unsafe fn run_map_kernel_inplace(ptr: *const u8, buf: &mut [i64], caps: &[i64]) {
+    #[cfg(test)]
+    note_runner("run_map_kernel_inplace");
     // SAFETY: the caller's contract (as `run_map_kernel`) is that `ptr` is a finalized `fn(*const
     // i64, *mut i64, i64, *const i64)` map kernel and `caps` its capture layout, which is
     // `run_map_inplace`'s requirement with `T = C = i64`; `buf` is a unique `&mut`.
@@ -384,6 +490,8 @@ pub unsafe fn run_map_kernel_inplace(ptr: *const u8, buf: &mut [i64], caps: &[i6
 /// The `f64` map kernel run in place over a uniquely-owned buffer. SAFETY: as
 /// [`run_map_kernel_f64`], with the `fn(*const f64, *mut f64, i64, *const f64)` contract.
 pub unsafe fn run_map_kernel_f64_inplace(ptr: *const u8, buf: &mut [f64], caps: &[f64]) {
+    #[cfg(test)]
+    note_runner("run_map_kernel_f64_inplace");
     // SAFETY: the caller guarantees `ptr` is a finalized `fn(*const f64, *mut f64, i64, *const
     // f64)` map kernel and `caps` its captures, which is `run_map_inplace`'s requirement with `T =
     // C = f64`; `buf` is a unique `&mut`.
@@ -458,6 +566,8 @@ pub unsafe fn run_map_kernel_range(
     len: usize,
     caps: &[i64],
 ) -> Vec<i64> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_range");
     // SAFETY: the caller guarantees (as for `run_map_kernel`) that `ptr` is a finalized `fn(*const
     // i64, *mut i64, i64, *const i64)` map kernel without a poison slot and `caps` its capture
     // layout, which is `run_map_range_chunked`'s contract with `D = C = i64`.
@@ -472,6 +582,8 @@ pub unsafe fn run_map_kernel_mixed_range(
     len: usize,
     caps: &[i64],
 ) -> Vec<f64> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_mixed_range");
     // SAFETY: the caller guarantees `ptr` is a finalized mixed map kernel `fn(*const i64, *mut f64,
     // i64, *const i64)` without a poison slot and `caps` its capture layout,
     // `run_map_range_chunked`'s contract with `D = f64, C = i64`.
@@ -482,6 +594,8 @@ pub unsafe fn run_map_kernel_mixed_range(
 /// threshold — see [`run_map_chunked`]. SAFETY: `ptr` is a finalized
 /// `extern "C" fn(*const i64,*mut i64,i64,*const i64)` from [`define_array_kernel`].
 pub unsafe fn run_map_kernel(ptr: *const u8, src: &[i64], caps: &[i64]) -> Vec<i64> {
+    #[cfg(test)]
+    note_runner("run_map_kernel");
     // SAFETY: the caller guarantees `ptr` is a finalized `fn(*const i64, *mut i64, i64, *const
     // i64)` map kernel and `caps` its capture layout: `run_map_chunked`'s contract with `S = D = C
     // = i64`.
@@ -493,6 +607,8 @@ pub unsafe fn run_map_kernel(ptr: *const u8, src: &[i64], caps: &[i64]) -> Vec<i
 /// byte-identical to sequential (see [`run_map_chunked`]). SAFETY: as [`run_map_kernel`],
 /// with an `fn(*const f64, *mut f64, i64, *const f64)` contract.
 pub unsafe fn run_map_kernel_f64(ptr: *const u8, src: &[f64], caps: &[f64]) -> Vec<f64> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_f64");
     // SAFETY: the caller guarantees `ptr` is a finalized `fn(*const f64, *mut f64, i64, *const
     // f64)` map kernel and `caps` its captures: `run_map_chunked`'s contract with `S = D = C =
     // f64`.
@@ -507,6 +623,8 @@ pub unsafe fn run_map_kernel_f64(ptr: *const u8, src: &[f64], caps: &[f64]) -> V
 /// `fn(*const i64, *mut f64, i64, *const i64)` contract; the caller keeps the arrays
 /// behind any base pointers alive across the call.
 pub unsafe fn run_map_kernel_mixed(ptr: *const u8, src: &[i64], caps: &[i64]) -> Vec<f64> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_mixed");
     // SAFETY: the caller guarantees `ptr` is a finalized `fn(*const i64, *mut f64, i64, *const
     // i64)` mixed kernel, `caps` its capture layout, and that the arrays behind any base pointers
     // in `caps` stay alive (and were bounds-checked): `run_map_chunked`'s contract with `S = i64, D
@@ -519,6 +637,8 @@ pub unsafe fn run_map_kernel_mixed(ptr: *const u8, src: &[i64], caps: &[i64]) ->
 /// bits for the value-scalar build). SAFETY: as [`run_map_kernel`], with an
 /// `fn(*const f64, *mut f64, i64, *const i64)` contract.
 pub unsafe fn run_map_kernel_fsrc_f64(ptr: *const u8, src: &[f64], caps: &[i64]) -> Vec<f64> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_fsrc_f64");
     // SAFETY: the caller guarantees `ptr` is a finalized `fn(*const f64, *mut f64, i64, *const
     // i64)` Floats-source kernel and `caps` its capture layout: `run_map_chunked`'s contract with
     // `S = D = f64, C = i64`.
@@ -528,6 +648,8 @@ pub unsafe fn run_map_kernel_fsrc_f64(ptr: *const u8, src: &[f64], caps: &[i64])
 /// SAFETY: as [`run_map_kernel_fsrc_f64`], with an `fn(*const f64, *mut i64, i64, *const i64)`
 /// contract (an Int root: `to_int`, `sign`, the rounders).
 pub unsafe fn run_map_kernel_fsrc_int(ptr: *const u8, src: &[f64], caps: &[i64]) -> Vec<i64> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_fsrc_int");
     // SAFETY: the caller guarantees `ptr` is a finalized `fn(*const f64, *mut i64, i64, *const
     // i64)` Floats-source Int-root kernel and `caps` its capture layout: `run_map_chunked`'s
     // contract with `S = f64, D = C = i64`.
@@ -538,6 +660,8 @@ pub unsafe fn run_map_kernel_fsrc_int(ptr: *const u8, src: &[f64], caps: &[i64])
 /// non-raising body only, exactly the cases [`run_map_kernel_f64_inplace`] covers. SAFETY: as
 /// that, with `i64` captures.
 pub unsafe fn run_map_kernel_fsrc_inplace(ptr: *const u8, buf: &mut [f64], caps: &[i64]) {
+    #[cfg(test)]
+    note_runner("run_map_kernel_fsrc_inplace");
     // SAFETY: the caller guarantees `ptr` is a finalized non-raising Float-root Floats-source
     // kernel `fn(*const f64, *mut f64, i64, *const i64)` and `caps` its capture layout:
     // `run_map_inplace`'s contract with `T = f64, C = i64`; `buf` is a unique `&mut`.
@@ -562,6 +686,8 @@ pub unsafe fn run_filter_kernel_range(
     len: usize,
     caps: &[i64],
 ) -> Vec<i64> {
+    #[cfg(test)]
+    note_runner("run_filter_kernel_range");
     note_native_call();
     let mut dst = vec![0i64; len];
     if len == 0 {
@@ -653,6 +779,8 @@ pub unsafe fn run_map_kernel_int_poison(
     src: &[i64],
     caps: &[i64],
 ) -> Option<Vec<i64>> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_int_poison");
     // SAFETY: the caller guarantees `ptr` is a raising `fn(*const i64, *mut i64, i64, *const i64,
     // *mut i64)` kernel and `caps` its capture layout: `run_map_poison`'s contract with `S = D =
     // i64`.
@@ -666,6 +794,8 @@ pub unsafe fn run_map_kernel_mixed_poison(
     src: &[i64],
     caps: &[i64],
 ) -> Option<Vec<f64>> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_mixed_poison");
     // SAFETY: the caller guarantees `ptr` is a raising mixed kernel `fn(*const i64, *mut f64, i64,
     // *const i64, *mut i64)` and `caps` its capture layout: `run_map_poison`'s contract with `S =
     // i64, D = f64`.
@@ -679,6 +809,8 @@ pub unsafe fn run_map_kernel_fsrc_f64_poison(
     src: &[f64],
     caps: &[i64],
 ) -> Option<Vec<f64>> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_fsrc_f64_poison");
     // SAFETY: the caller guarantees `ptr` is a raising Floats-source kernel `fn(*const f64, *mut
     // f64, i64, *const i64, *mut i64)` and `caps` its capture layout: `run_map_poison`'s contract
     // with `S = D = f64`.
@@ -691,6 +823,8 @@ pub unsafe fn run_map_kernel_fsrc_int_poison(
     src: &[f64],
     caps: &[i64],
 ) -> Option<Vec<i64>> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_fsrc_int_poison");
     // SAFETY: the caller guarantees `ptr` is a raising Floats-source Int-root kernel `fn(*const
     // f64, *mut i64, i64, *const i64, *mut i64)` and `caps` its capture layout: `run_map_poison`'s
     // contract with `S = f64, D = i64`.
@@ -767,6 +901,8 @@ pub unsafe fn run_map_kernel_range_int_poison(
     len: usize,
     caps: &[i64],
 ) -> Option<Vec<i64>> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_range_int_poison");
     // SAFETY: the caller guarantees `ptr` is a raising i64-ABI kernel `fn(*const i64, *mut i64,
     // i64, *const i64, *mut i64)` and `caps` its capture layout: `run_map_range_poison`'s contract
     // with `D = i64`.
@@ -781,6 +917,8 @@ pub unsafe fn run_map_kernel_range_mixed_poison(
     len: usize,
     caps: &[i64],
 ) -> Option<Vec<f64>> {
+    #[cfg(test)]
+    note_runner("run_map_kernel_range_mixed_poison");
     // SAFETY: the caller guarantees `ptr` is a raising mixed kernel `fn(*const i64, *mut f64, i64,
     // *const i64, *mut i64)` and `caps` its capture layout: `run_map_range_poison`'s contract with
     // `D = f64`.
@@ -802,6 +940,8 @@ pub unsafe fn run_scan_kernel_range(
     init: i64,
     caps: &[i64],
 ) -> Vec<i64> {
+    #[cfg(test)]
+    note_runner("run_scan_kernel_range");
     note_native_call();
     let n = (end as i128 - start as i128).max(0) as usize;
     let mut dst = vec![0i64; n];
@@ -834,6 +974,8 @@ pub unsafe fn run_filter_kernel_f64(
     src: &[f64],
     caps: &[f64],
 ) -> Option<Vec<f64>> {
+    #[cfg(test)]
+    note_runner("run_filter_kernel_f64");
     note_native_call();
     let mut dst = vec![0f64; src.len()];
     if src.is_empty() {
@@ -858,6 +1000,8 @@ pub unsafe fn run_filter_kernel_f64(
 /// -> i64` from `define_array_kernel` (it returns the kept count), and `caps` has one slot per
 /// capture the kernel reads.
 pub unsafe fn run_filter_kernel(ptr: *const u8, src: &[i64], caps: &[i64]) -> Vec<i64> {
+    #[cfg(test)]
+    note_runner("run_filter_kernel");
     note_native_call();
     let mut dst = vec![0i64; src.len()];
     if src.is_empty() {
@@ -879,6 +1023,8 @@ pub unsafe fn run_filter_kernel(ptr: *const u8, src: &[i64], caps: &[i64]) -> Ve
 /// surviving elements in order. SAFETY: `ptr` is the matching kernel from
 /// [`define_fused_kernel`].
 pub unsafe fn run_fused_collect(ptr: *const u8, src: &[i64]) -> Vec<i64> {
+    #[cfg(test)]
+    note_runner("run_fused_collect");
     note_native_call();
     let mut dst = vec![0i64; src.len()];
     if src.is_empty() {
@@ -897,6 +1043,8 @@ pub unsafe fn run_fused_collect(ptr: *const u8, src: &[i64]) -> Vec<i64> {
 /// Run a fused array→`Reduce` pipeline over `src` (`fn(src,len,init)->acc`). SAFETY: as
 /// [`run_fused_collect`].
 pub unsafe fn run_fused_reduce(ptr: *const u8, src: &[i64], init: i64) -> i64 {
+    #[cfg(test)]
+    note_runner("run_fused_reduce");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a fused scalar `Reduce` kernel, `extern "C" fn(*const
     // i64, i64, i64) -> i64`; the call passes `src` with its own length, which the kernel only
@@ -911,6 +1059,8 @@ pub unsafe fn run_fused_reduce(ptr: *const u8, src: &[i64], init: i64) -> i64 {
 /// `float`-flagged `define_fused_kernel`, guaranteed by the VM's `Floats` source + `Float`
 /// init check.
 pub unsafe fn run_fused_reduce_f64(ptr: *const u8, src: &[f64], init: f64) -> f64 {
+    #[cfg(test)]
+    note_runner("run_fused_reduce_f64");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a `float`-flagged fused scalar reduce, `extern "C"
     // fn(*const f64, i64, f64) -> f64`; the call passes `src` with its own length, which the kernel
@@ -926,6 +1076,8 @@ pub unsafe fn run_fused_reduce_f64(ptr: *const u8, src: &[f64], init: f64) -> f6
 /// `ptr` must be a tuple fused-reduce kernel and `acc` must point to its slot count of
 /// writable `i64`s.
 pub unsafe fn run_fused_tuple_reduce(ptr: *const u8, src: &[i64], acc: *mut i64) {
+    #[cfg(test)]
+    note_runner("run_fused_tuple_reduce");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a fused tuple reduce, `extern "C" fn(*const i64, i64,
     // *mut i64)`, and that `acc` points to its slot count of writable `i64`s; the call passes `src`
@@ -940,6 +1092,8 @@ pub unsafe fn run_fused_tuple_reduce(ptr: *const u8, src: &[i64], acc: *mut i64)
 /// `acc_to_slots_f64`/`rebuild_acc_f64`). SAFETY: as [`run_fused_tuple_reduce`], but the
 /// element pointer is `*const f64` and `ptr` is a `float`-flagged tuple kernel.
 pub unsafe fn run_fused_tuple_reduce_f64(ptr: *const u8, src: &[f64], acc: *mut i64) {
+    #[cfg(test)]
+    note_runner("run_fused_tuple_reduce_f64");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a `float`-flagged fused tuple reduce, `extern "C"
     // fn(*const f64, i64, *mut i64)`, and that `acc` points to its slot count of writable 8-byte
@@ -951,6 +1105,8 @@ pub unsafe fn run_fused_tuple_reduce_f64(ptr: *const u8, src: &[f64], acc: *mut 
 /// Run a fused array→`Count` pipeline over `src` (`fn(src,len,_)->count`). SAFETY: as
 /// [`run_fused_collect`].
 pub unsafe fn run_fused_count(ptr: *const u8, src: &[i64]) -> i64 {
+    #[cfg(test)]
+    note_runner("run_fused_count");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a fused `Count` kernel, `extern "C" fn(*const i64,
     // i64, i64) -> i64`; the call passes `src` with its own length.
@@ -961,6 +1117,8 @@ pub unsafe fn run_fused_count(ptr: *const u8, src: &[i64]) -> i64 {
 /// Call an `f64`-specialized JIT function. SAFETY: as [`call_i64`], with an
 /// `extern "C" fn(f64×n)->f64` contract.
 pub unsafe fn call_f64(ptr: *const u8, args: &[f64]) -> f64 {
+    #[cfg(test)]
+    note_runner("call_f64");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is a finalized `extern "C" fn(f64 x n) -> f64` with `n ==
     // args.len()`, and the match on `args.len()` picks the transmute to exactly that arity, so each
@@ -994,7 +1152,8 @@ pub unsafe fn call_f64(ptr: *const u8, args: &[f64]) -> f64 {
 // bit for bit. It does, BY CONSTRUCTION: each shim is the very Rust function the walker's
 // `a_sqrt` table applies (`f64::exp`, `crate::stats::erf`, …) and `eval_binary`'s `**` arm
 // computes, compiled once into this binary — the kernel and the interpreter execute the same
-// machine code on the same bits. `extern "C"` so Cranelift's SystemV call reaches them;
+// machine code on the same bits. `extern "C"` so Cranelift's call in the target's C
+// convention reaches them (`codegen::c_abi`);
 // registered by name with the JIT builder in `codegen::make_module` and declared as imports by
 // `codegen::HostFns`. None of them raises: `ln(-1.0)` is a NaN VALUE in both engines.
 
@@ -1076,6 +1235,8 @@ pub fn jit_host_unary(name: &str) -> Option<extern "C" fn(f64) -> f64> {
 /// SAFETY: `ptr` is a finalized `extern "C" fn(*const i64, i64, *const i64, i64) -> i64` from a
 /// `Search`-shaped `define_array_kernel` over an `Int` element.
 pub unsafe fn run_search_kernel(ptr: *const u8, src: &[i64], caps: &[i64], want: bool) -> bool {
+    #[cfg(test)]
+    note_runner("run_search_kernel");
     note_native_call();
     if src.is_empty() {
         return false;
@@ -1100,6 +1261,8 @@ pub unsafe fn run_search_kernel_range(
     caps: &[i64],
     want: bool,
 ) -> bool {
+    #[cfg(test)]
+    note_runner("run_search_kernel_range");
     note_native_call();
     if len == 0 {
         return false;
@@ -1129,6 +1292,8 @@ pub unsafe fn run_search_kernel_range(
 /// SAFETY: `ptr` is a finalized `extern "C" fn(*const f64, i64, *const f64, i64) -> i64` from a
 /// `Search`-shaped `define_array_kernel` over a `Float` element.
 pub unsafe fn run_search_kernel_f64(ptr: *const u8, src: &[f64], caps: &[f64], want: bool) -> Option<bool> {
+    #[cfg(test)]
+    note_runner("run_search_kernel_f64");
     note_native_call();
     if src.is_empty() {
         return Some(false);
@@ -1147,6 +1312,8 @@ pub unsafe fn run_search_kernel_f64(ptr: *const u8, src: &[f64], caps: &[f64], w
 /// `extern "C" fn(*const i64, i64, f64) -> f64` from an `int_src` `define_fused_kernel`,
 /// guaranteed by the VM's `Ints` source + `Float` init check.
 pub unsafe fn run_fused_reduce_f64_from_ints(ptr: *const u8, src: &[i64], init: f64) -> f64 {
+    #[cfg(test)]
+    note_runner("run_fused_reduce_f64_from_ints");
     note_native_call();
     // SAFETY: the caller guarantees `ptr` is the Int-source fused f64 fold, `extern "C" fn(*const
     // i64, i64, f64) -> f64`; the call passes `src` with its own length, which the kernel only

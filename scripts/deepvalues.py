@@ -108,7 +108,8 @@ OPS = [
     ("to-table", "print([{a: v}].to_table().length() > 0)", DATA, "ok"),
     ("to-markdown", "print([{a: v}].to_markdown().length() > 0)", DATA, "ok"),
     ("to-html", "print([{a: v}].to_html().length() > 0)", DATA, "ok"),
-    ("write-csv", 'print([{a: v}].write_csv("/dev/null"))', DATA, "ok"),
+    # The platform's null device (`NUL` on Windows): this also runs in the `jit-platforms` job.
+    ("write-csv", 'print([{a: v}].write_csv("%s"))' % os.devnull, DATA, "ok"),
 ]
 
 
@@ -180,7 +181,7 @@ def selftest(binary, tmp, stack_mb, timeout):
 
     # One real run end to end, so the harness itself (paths, env, decoding) is exercised.
     path = os.path.join(tmp, "selftest.helix")
-    with open(path, "w") as fh:
+    with open(path, "w", newline="\n") as fh:
         fh.write(programs(1000)[0][1])
     res = {e: run_one(binary, path, stack_mb, timeout, extra) for e, extra in ENGINES}
     check("a real shallow program passes every oracle", judge("real", "ok", res) == [])
@@ -206,6 +207,8 @@ def main():
             print("== %s (expect %s)\n%s" % (name, expect, src))
         return 0
     binary = os.path.abspath(args.bin)
+    if os.name == "nt" and not binary.lower().endswith(".exe"):
+        binary += ".exe"
     if not os.access(binary, os.X_OK):
         print("deepvalues: no binary at %s (build with `cargo build --profile gate`)" % binary)
         return 2
@@ -220,7 +223,7 @@ def main():
         def work(item):
             name, src, expect = item
             path = os.path.join(tmp, name.replace("/", "__") + ".helix")
-            with open(path, "w") as fh:
+            with open(path, "w", newline="\n") as fh:
                 fh.write(src)
             res = {e: run_one(binary, path, args.stack_mb, args.timeout, extra) for e, extra in ENGINES}
             return name, judge(name, expect, res), max(r[3] for r in res.values())

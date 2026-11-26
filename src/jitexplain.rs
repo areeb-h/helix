@@ -240,21 +240,79 @@ pub fn functions(prog: &Program, jit: Option<&Jit>) -> Vec<CompiledFn> {
 /// Three states have to stay distinct or the report blames the wrong thing:
 ///
 /// - the JIT is **switched off** (`HELIX_NOJIT=1`, or a build without the feature);
-/// - the JIT is on but produced **nothing at all** — `codegen::build` declines wholesale
-///   on any target that is not x86-64 Linux (`src/jit/codegen.rs:43`), which is **two of
-///   the six released platforms** (both aarch64 builds) plus macOS and Windows. Saying
-///   "DECLINED" there would tell every Apple-Silicon reader that their loops are shaped
-///   wrong, when the truth is that this build has no native codegen at all;
-/// - the JIT is on, built something, and refused **this** site — the only case where the
-///   shape is the answer.
+/// - the JIT is in the build but **cannot produce native code in this process** — a target
+///   outside `jit::target_supported`, an operating system that refused executable memory
+///   (a hardened-runtime macOS app), an AArch64 Linux kernel or sandbox without
+///   `membarrier`. Saying "DECLINED" there would tell the reader their loops are shaped
+///   wrong, when the truth is that nothing could have compiled;
+/// - the JIT is able, and refused **this** site — the only case where the shape is the
+///   answer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     /// `HELIX_NOJIT=1`, or no `jit` feature.
     Off,
-    /// On, but it compiled nothing here (unsupported target, or no eligible site).
+    /// In the build, but no native code can exist here; the payload says why (never
+    /// `Backend::Ready` or `Backend::FeatureOff`).
+    Unavailable(crate::jit::Backend),
+    /// Able, and it compiled nothing: no eligible site, or every offered one declined.
     NothingBuilt,
     /// On, and it produced native code for at least one site.
     Live,
+}
+
+impl Engine {
+    /// The state of this run: the switch first, then what the backend says about itself
+    /// AFTER the build was attempted (a refusal of executable memory is only known then).
+    pub fn of(nojit: bool, built: bool) -> Engine {
+        use crate::jit::Backend;
+        if nojit {
+            return Engine::Off;
+        }
+        match crate::jit::backend() {
+            Backend::FeatureOff => Engine::Off,
+            Backend::Ready if built => Engine::Live,
+            Backend::Ready => Engine::NothingBuilt,
+            why => Engine::Unavailable(why),
+        }
+    }
+}
+
+/// This build's target as `arch-os` (`aarch64-macos`), for the report.
+fn target_name() -> String {
+    format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
+}
+
+/// One paragraph on why nothing could compile, in terms the reader can act on.
+fn unavailable_text(why: crate::jit::Backend) -> String {
+    use crate::jit::Backend;
+    match why {
+        Backend::UnsupportedTarget => format!(
+            "\nThis build has no native code generation for its target ({}): the JIT \
+             compiles on x86-64 and AArch64 Linux and macOS and on x86-64 Windows. Every \
+             site below runs its bytecode loop for that reason — same answers, slower — \
+             and not because of its shape.\n",
+            target_name()
+        ),
+        Backend::OsRefusedExecutableMemory => "\nThe operating system refused to make \
+             generated code executable in this process, so nothing was compiled and \
+             everything runs on the bytecode VM — same answers, slower. That is a policy \
+             of the system, and Helix does not ask to be exempted from it: on macOS, an \
+             app signed with the hardened runtime and no entitlement for unsigned \
+             executable memory; on Linux, SELinux `execmem` or a service or sandbox that \
+             denies write-then-execute memory; on Windows, a process that prohibits \
+             dynamic code. No site below is marked declined: the shapes were never the \
+             reason.\n"
+            .to_string(),
+        Backend::NoCodePublication => "\nThis machine cannot publish JIT code safely: on \
+             AArch64 Linux that needs the `membarrier` system call, which this kernel or \
+             sandbox does not provide. Nothing was compiled and everything runs on the \
+             bytecode VM — same answers, slower. No site below is marked declined.\n"
+            .to_string(),
+        _ => "\nThe JIT could not be set up on this machine, so nothing was compiled and \
+             everything runs on the bytecode VM — same answers, slower. No site below is \
+             marked declined. Please report this with the output of `helix version`.\n"
+            .to_string(),
+    }
 }
 
 /// Where a site actually is, in terms a reader can act on.
@@ -315,11 +373,7 @@ pub fn render(
              the shapes, so no site is marked declined.\n",
         ),
         // Only worth saying when there WAS something to compile.
-        Engine::NothingBuilt if !sites.is_empty() => s.push_str(
-            "\nThe JIT is enabled but produced no native code here. Native codegen is \
-             x86-64 Linux only today, so on any other target every site below is unbuilt \
-             for that reason and not because of its shape.\n",
-        ),
+        Engine::Unavailable(why) if !sites.is_empty() => s.push_str(&unavailable_text(why)),
         _ => {}
     }
     if !fns.is_empty() {
@@ -362,11 +416,15 @@ pub fn render(
         // "DECLINED" names a decision the JIT made about THIS shape. With the JIT
         // switched off it made no decision, and printing the word anyway would send a
         // reader to rewrite a loop that was never looked at.
+        // The same goes for a backend that could not have compiled anything. But when the
+        // JIT was able and built nothing at all, every site WAS looked at and refused, and
+        // saying so is the answer (it used to read "no codegen" there, which on a machine
+        // with a working JIT was false).
         let verdict = match (engine, x.compiled) {
             (Engine::Off, _) => "not built (no JIT)",
-            (Engine::NothingBuilt, _) => "not built (no codegen)",
-            (Engine::Live, true) => "compiled",
-            (Engine::Live, false) => "DECLINED",
+            (Engine::Unavailable(_), _) => "not built (no codegen)",
+            (Engine::Live | Engine::NothingBuilt, true) => "compiled",
+            (Engine::Live | Engine::NothingBuilt, false) => "DECLINED",
         };
         // A `map` site names what it holds, and which source kind it cannot serve — the
         // difference between "compiled" and "runs native for the array you have".
@@ -413,10 +471,22 @@ pub fn to_json(
         "file": file,
         "engine": match engine {
             Engine::Off => "off",
+            Engine::Unavailable(_) => "unavailable",
             Engine::NothingBuilt => "nothing-built",
             Engine::Live => "live",
         },
-        "jit_available": engine != Engine::Off,
+        // Why nothing could compile, when the engine is `unavailable`: `unsupported-target`,
+        // `os-refused-executable-memory`, `no-membarrier` or `setup-failed`. Null otherwise.
+        "unavailable_reason": match engine {
+            Engine::Unavailable(why) => serde_json::Value::from(why.id()),
+            _ => serde_json::Value::Null,
+        },
+        // True only when native code CAN be generated in this run. It used to be "the
+        // switch is not off", which answered true on every target with no codegen.
+        "jit_available": matches!(engine, Engine::Live | Engine::NothingBuilt),
+        // The build's target, and whether the JIT generates code for it at all.
+        "target": target_name(),
+        "target_supported": crate::jit::target_supported(),
         "offered": sites.len(),
         "compiled": sites.iter().filter(|x| x.compiled).count(),
         "functions": fns.iter().map(|f| serde_json::json!({
@@ -446,3 +516,69 @@ pub fn to_json(
         }).collect::<Vec<_>>(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jit::Backend;
+
+    fn site(compiled: bool) -> Site {
+        Site { family: "map", idx: 0, line: 3, col: 7, compiled, specs: Vec::new() }
+    }
+
+    /// Each reason nothing could compile is named, and none of them marks a site DECLINED:
+    /// that word is a statement about the loop's shape, and here the shape was never asked.
+    #[test]
+    fn a_backend_that_cannot_compile_is_not_a_declined_shape() {
+        for (why, needle, id) in [
+            (Backend::UnsupportedTarget, "no native code generation for its target", "unsupported-target"),
+            (Backend::OsRefusedExecutableMemory, "refused to make generated code executable", "os-refused-executable-memory"),
+            (Backend::NoCodePublication, "membarrier", "no-membarrier"),
+            (Backend::SetupFailed, "could not be set up", "setup-failed"),
+        ] {
+            let engine = Engine::Unavailable(why);
+            let text = render("p.helix", &[site(false)], &[], engine, &[], false);
+            assert!(text.contains(needle), "{why:?}: {text}");
+            assert!(text.contains("not built (no codegen)"), "{why:?}: {text}");
+            assert!(!text.contains("DECLINED"), "{why:?}: {text}");
+            assert!(text.contains("same answers, slower"), "{why:?}: {text}");
+            let json = to_json("p.helix", &[site(false)], &[], engine, &[], false);
+            assert_eq!(json["engine"], "unavailable");
+            assert_eq!(json["unavailable_reason"], id);
+            assert_eq!(json["jit_available"], false);
+            assert_eq!(json["compiled"], 0);
+        }
+    }
+
+    /// The other direction: the JIT was able and compiled nothing, so every site WAS looked
+    /// at and refused. `build` returns nothing in that case too, and the report used to
+    /// answer "not built (no codegen)" — the message for a machine without a JIT.
+    #[test]
+    fn an_able_jit_that_built_nothing_declined_the_shapes() {
+        let text = render("p.helix", &[site(false)], &[], Engine::NothingBuilt, &[], false);
+        assert!(text.contains("DECLINED"), "{text}");
+        assert!(!text.contains("no codegen"), "{text}");
+        let json = to_json("p.helix", &[site(false)], &[], Engine::NothingBuilt, &[], false);
+        assert_eq!(json["engine"], "nothing-built");
+        assert_eq!(json["jit_available"], true);
+        assert_eq!(json["unavailable_reason"], serde_json::Value::Null);
+        assert_eq!(json["target_supported"], crate::jit::target_supported());
+        assert_eq!(json["target"], format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS));
+    }
+
+    /// The switch outranks everything, and the state follows the backend, not a guess.
+    #[test]
+    fn the_engine_state_follows_the_switch_then_the_backend() {
+        assert!(Engine::of(true, false) == Engine::Off);
+        assert!(Engine::of(true, true) == Engine::Off);
+        match crate::jit::backend() {
+            Backend::Ready => {
+                assert!(Engine::of(false, true) == Engine::Live);
+                assert!(Engine::of(false, false) == Engine::NothingBuilt);
+            }
+            Backend::FeatureOff => assert!(Engine::of(false, false) == Engine::Off),
+            why => assert!(Engine::of(false, false) == Engine::Unavailable(why)),
+        }
+    }
+}
+

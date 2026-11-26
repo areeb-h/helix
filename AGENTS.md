@@ -189,6 +189,10 @@ cmp a.out b.out && cmp a.out c.out
    native but is not a kernel site). A comprehension whose line is absent was never
    offered at all. It reports
    what the JIT was asked and what it answered, **not yet why** a shape was refused.
+   Native code is generated on x86-64 and AArch64 Linux and macOS and on x86-64 Windows;
+   on any other target, or where the system refuses executable memory (a macOS app signed
+   with the hardened runtime), nothing compiles and `jit-explain` says that instead of
+   blaming the shapes. `has_feature("jit")` is true only where native code is generated.
 
 A lookup miss is *distinguishable* on request: `d.expect(k)` raises where `d.get(k)`
 and `d[k]` return `missing` (ADR 0001 keeps the propagating default).

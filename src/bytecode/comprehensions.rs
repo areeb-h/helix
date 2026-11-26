@@ -777,8 +777,9 @@ impl super::Compiler {
         // loop for it and emit a runtime-guarded fast path. The guard (in the VM)
         // takes the native path only when start/end/init are all `Int` within the
         // cap; otherwise it falls through to the identical bytecode loop — so float
-        // accumulators, over-cap ranges, and non-x86/`HELIX_NOJIT` builds all run
-        // the oracle-matched path.
+        // accumulators, over-cap ranges, and builds or runs without native code (a
+        // target the JIT does not generate for, `HELIX_NOJIT`) all run the
+        // oracle-matched path.
         // Scalar OR tuple `i64` accumulator → a native loop. `reduce_jit_bodies` returns
         // the (substituted) component bodies for either shape, or `None`. If that fails, a
         // *scalar* body may still be eligible by capturing free outer `i64` vars (the

@@ -3672,10 +3672,10 @@ fn test_runner_skips_generated_directories_but_says_so() {
 /// "planned" — an unimplemented promise sitting in the documentation.
 ///
 /// What it must never do is blame a shape for something else. Three states are kept
-/// apart deliberately: the JIT switched off, the JIT on but with no codegen for this
-/// target (x86-64 Linux only, which excludes both aarch64 release builds and macOS), and
-/// a genuine per-site refusal. Only the third is about the loop, and only the third
-/// prints DECLINED.
+/// apart deliberately: the JIT switched off, the JIT in the build but unable to produce
+/// native code here (a target it does not generate for, or a system that refuses
+/// executable memory), and a genuine per-site refusal. Only the third is about the loop,
+/// and only the third prints DECLINED.
 #[test]
 fn jit_explain_reports_which_kernels_compiled() {
     let dir = std::env::temp_dir().join("helix_jitexplain");
@@ -3717,25 +3717,32 @@ fn jit_explain_reports_which_kernels_compiled() {
     sorted.sort_unstable();
     assert_eq!(lines, sorted, "sites must be in source order: {lines:?}");
 
-    // On a machine where codegen runs, these compile; where it does not, the engine
-    // reports itself as such rather than marking the shapes declined. Both are correct
-    // answers — asserting "compiled" unconditionally would make this test a platform
-    // assertion instead of a behaviour one.
-    match v["engine"].as_str().unwrap() {
-        "live" => {
-            assert_eq!(v["compiled"], 3, "all three should compile here: {out}");
-            let (human, _, _) = run(&["jit-explain", &hot], &[], "");
-            assert!(human.contains("compiled"), "{human}");
-            assert!(!human.contains("DECLINED"), "nothing here should be refused: {human}");
-        }
-        "nothing-built" => {
-            assert_eq!(v["compiled"], 0);
-            let (human, _, _) = run(&["jit-explain", &hot], &[], "");
-            assert!(human.contains("x86-64 Linux only"), "must name the real reason: {human}");
-            assert!(!human.contains("DECLINED"), "must not blame the shapes: {human}");
-        }
-        other => panic!("unexpected engine `{other}` with the JIT enabled"),
+    // Which answer is right is decided by the BUILD, not by what the binary reports: on a
+    // target the JIT generates code for, these three compile, and "it said unavailable" is
+    // a failure — a test that accepted either answer from the binary is how the JIT could
+    // be off on a platform with every test green. Off those targets the engine must say
+    // so, name the reason, and not mark the shapes declined.
+    let (hf, _, _) = run(&["eval", "print(has_feature(\"jit\"))"], &[], "");
+    let native = hf.trim() == "true";
+    assert_eq!(v["target_supported"], native, "{out}");
+    if native {
+        assert_eq!(v["engine"], "live", "native code must be generated on this target: {out}");
+        assert_eq!(v["jit_available"], true, "{out}");
+        assert_eq!(v["unavailable_reason"], serde_json::Value::Null, "{out}");
+        assert_eq!(v["compiled"], 3, "all three should compile here: {out}");
+        let (human, _, _) = run(&["jit-explain", &hot], &[], "");
+        assert!(human.contains("compiled"), "{human}");
+        assert!(!human.contains("DECLINED"), "nothing here should be refused: {human}");
+    } else {
+        assert_eq!(v["engine"], "unavailable", "{out}");
+        assert_eq!(v["jit_available"], false, "{out}");
+        assert_eq!(v["unavailable_reason"], "unsupported-target", "{out}");
+        assert_eq!(v["compiled"], 0);
+        let (human, _, _) = run(&["jit-explain", &hot], &[], "");
+        assert!(human.contains("no native code generation for its target"), "must name the real reason: {human}");
+        assert!(!human.contains("DECLINED"), "must not blame the shapes: {human}");
     }
+    assert!(v["target"].as_str().is_some_and(|t| t.contains('-')), "{out}");
 
     // The switch is reported as the switch: `off`, no site marked declined.
     let (out, _, code) = run(&["jit-explain", "--json", &hot], &[("HELIX_NOJIT", "1")], "");
@@ -3802,6 +3809,37 @@ fn jit_explain_reports_which_kernels_compiled() {
     assert!(err.contains("needs a script path"), "{err}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When the operating system refuses to make generated code executable, Helix has no JIT
+/// and says so — it does not crash, and it does not give a different answer.
+///
+/// That refusal is what a macOS app signed with the hardened runtime gets (so, every
+/// notarized app `helix build --app` produces), and SELinux and systemd's
+/// `MemoryDenyWriteExecute` give it on Linux. It could not be tested where the JIT ran,
+/// because nothing there refused; Linux 6.3 added a per-process switch that does
+/// (`PR_SET_MDWE`), and `scripts/jitlive.py --simulate-refusal` sets it before each run of
+/// the binary. The script then REQUIRES the clean refusal: `engine: unavailable`, reason
+/// `os-refused-executable-memory`, nothing compiled, and the pinned answer on all three
+/// engines. "Live" fails it too — that would mean the switch did not take and nothing
+/// about a refusal was checked.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_jit_declines_cleanly_when_the_system_refuses_executable_memory() {
+    let out = Command::new("python3")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["scripts/jitlive.py", "--bin", env!("CARGO_BIN_EXE_helix"), "--simulate-refusal"])
+        .output()
+        .expect("python3 is needed to run scripts/jitlive.py");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if out.status.code() == Some(77) {
+        eprintln!("skipped: this kernel has no PR_SET_MDWE (Linux 6.3), so nothing can refuse: {text}");
+        return;
+    }
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("refused executable memory and Helix declined cleanly"), "{text}");
+    assert!(text.contains("not built (no codegen)"), "{text}");
+    assert!(!text.contains("DECLINED"), "a refusal by the system must not read as a shape's: {text}");
 }
 
 /// `helix check --json` — the diagnostics as data, WITHOUT losing the prose.
@@ -16614,7 +16652,20 @@ fn has_feature_answers_for_the_build_it_is_in() {
         ("dataframes", cfg!(feature = "dataframes")),
         ("default", cfg!(feature = "default")),
         ("http", cfg!(feature = "http")),
-        ("jit", cfg!(feature = "jit")),
+        // The one answer that also depends on the TARGET: the feature compiles Cranelift in
+        // everywhere, but native code is generated only on the targets written out here —
+        // independently of `jit::target_supported`, which this test thereby checks.
+        (
+            "jit",
+            cfg!(feature = "jit")
+                && cfg!(any(
+                    all(
+                        target_arch = "x86_64",
+                        any(target_os = "linux", target_os = "macos", target_os = "windows")
+                    ),
+                    all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")),
+                )),
+        ),
         ("managed", cfg!(feature = "managed")),
         ("mimalloc", cfg!(feature = "mimalloc")),
         ("native-df", cfg!(feature = "native-df")),

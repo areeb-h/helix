@@ -17,6 +17,52 @@ ineligible falls through to the bytecode loop, always, and never to a wrong answ
 Since v0.4.0 the JIT is a cargo feature (`jit`, in the default set); a build without it
 runs the identical bytecode on the VM.
 
+### Where the JIT runs
+
+Native code is generated on the five targets Helix is released for: x86-64 and AArch64
+Linux, x86-64 and AArch64 macOS, and x86-64 Windows. On any other target the JIT is
+compiled in but declines, and the VM runs every guard's bytecode fallback — the same
+answers, slower. `has_feature("jit")` is true only where native code is generated, and
+`helix jit-explain` says which of the cases below applies instead of marking a program's
+loops declined for a reason that has nothing to do with them.
+
+Being on for a target rests on four things, none of which is assumed:
+
+- **The calling convention.** The VM calls generated code through `extern "C"` function
+  types (`src/jit/ffi.rs`), so the code is generated with the target's own C convention:
+  System V on Linux and on x86-64 macOS, Apple's AArch64 convention on Apple Silicon, the
+  x64 convention on Windows. `make_module` checks Cranelift's choice against a per-target
+  table and declines on a mismatch. Every runner passes only `i64`, `f64` and pointers,
+  seven at most; the test `runner_types_match_on_this_target` drives each runner type
+  against generated code, with arguments only the right order and class satisfy.
+- **Executable memory.** Code is written into read-write pages that are then made
+  read-execute, and never written again; no page holding code is writable while it can
+  run. Where the operating system refuses the second step, there is no native code: a
+  macOS app signed with the hardened runtime (which notarization requires) and without an
+  entitlement for unsigned executable memory, SELinux denying `execmem`, a Windows process
+  that prohibits dynamic code. Helix asks for no exemption — `helix build --app` does not
+  put such an entitlement in the bundle's entitlements file — so a signed app runs its
+  kernels on the VM. `jit-explain` reports this as `unavailable`,
+  `os-refused-executable-memory`.
+- **Publishing code.** On AArch64 Linux, making new code visible to every core needs the
+  `membarrier` system call, and the JIT library panics if it fails. Helix asks the kernel
+  first; without it (an old kernel, a seccomp sandbox, a user-mode emulator) the JIT is
+  off (`no-membarrier`).
+- **The same answer as the interpreter, on that CPU.** The kernels use only operations
+  whose results do not depend on the architecture, or guard the ones that do: integer
+  division and remainder are reached only behind a check for a zero divisor and for
+  `i64::MIN / -1` (a hardware fault on x86-64, a trap instruction on AArch64 — a dead
+  process either way, where the interpreter raises an error); a shift count outside 0..=63
+  bails to the bytecode loop; float-to-integer conversion is the saturating one (NaN to
+  0); `min`/`max` are a compare and a select, not the CPU's min/max; nothing is fused
+  into a multiply-add; and the compiler never folds an operation whose result is a NaN,
+  so a NaN's bits are whatever the same CPU gives the interpreter. Transcendentals are
+  calls into the interpreter's own functions.
+
+CI's `jit-platforms` job runs on all five targets on real hardware. Its first check
+fails if native code is NOT generated there (`scripts/jitlive.py`, which also proves it
+can fail by running itself with the JIT switched off); the three-engine checks follow.
+
 Two environment variables select an engine explicitly, and the whole correctness story
 rests on them:
 

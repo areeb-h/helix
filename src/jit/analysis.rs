@@ -19,7 +19,7 @@ use super::{FnDef, NumKind, MAX_ARITY};
 /// calls, or other free identifiers. The bytecode compiler calls this to decide
 /// whether to emit a `TryJitReduce` guard, so it is the single source of truth for
 /// reduce-loop eligibility (and is platform-independent — the native code is only
-/// emitted by `build`, which is gated to x86-64 Linux).
+/// emitted by `build`, which is gated by `jit::target_supported`).
 /// The names of user functions the JIT can compile as pure `i64` natives — so a kernel
 /// or reduce body may *call* them. Computed identically at bytecode-compile time (to
 /// decide whether to emit a guard) and at JIT-build time (to compile the kernel), so the

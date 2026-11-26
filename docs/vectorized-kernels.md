@@ -55,9 +55,11 @@ declining is the correctness rule rather than a missed optimization.
 
 Anything else — `Float` *filters*, a float body using `/` or `if`/comparison/call, a
 non-`Int` capture at run time, `missing`, multi-binder destructuring — transparently **falls
-through to the bytecode loop**. Correct everywhere; accelerated where it can be. The JIT itself is
-x86-64 Linux only, and since v0.4.0 it is a cargo feature (`jit`, on by default); other
-targets — and builds without the feature — always run the bytecode loop, byte-identically.
+through to the bytecode loop**. Correct everywhere; accelerated where it can be. The JIT
+generates native code on x86-64 and AArch64 Linux and macOS and on x86-64 Windows (x86-64
+Linux only until 2026-11; see [execution-engine.md](execution-engine.md#where-the-jit-runs)),
+and since v0.4.0 it is a cargo feature (`jit`, on by default); other targets — and builds
+without the feature — always run the bytecode loop, byte-identically.
 
 Every path is held to the tree-walker's result byte-for-byte (the parity oracle): integer
 arithmetic wraps identically, and `map`/`filter` preserve element order.

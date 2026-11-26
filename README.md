@@ -274,7 +274,9 @@ More in [`examples/`](examples/), the full [stdlib reference](docs/reference.md)
 - **Three execution engines** behind one language: a tree-walker, a **bytecode VM**, and a
   **Cranelift JIT**. The VM runs everything; the JIT accelerates the numeric hot paths it
   recognizes and transparently falls back for everything else. (The JIT is the default-on
-  `jit` cargo feature; building without it changes no program's bytecode or output.)
+  `jit` cargo feature; building without it changes no program's bytecode or output. It
+  generates native code on every released target — x86-64 and AArch64 Linux and macOS,
+  x86-64 Windows — and runs the bytecode VM anywhere else.)
 - **What compiles to native code:** scalar recursion; `map`/`filter`/`reduce`/`scan` over `i64`
   and `f64` ranges and packed arrays; **array-indexed reductions** (`a[j]` and `a[i]` — dot
   products, weighted sums, **all-pairs distance/Hamming matrices**); **tuple/record accumulators**

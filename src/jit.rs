@@ -31,6 +31,11 @@
 //! guarded by the VM's type/arity check so the native ABI contract always holds. The
 //! rest of this file is safe analysis + Cranelift codegen. The JIT deals only in
 //! scalar `i64`/`f64` — no heap, no `Rc` — so it adds no leak surface.
+//!
+//! PLATFORMS: the generated code uses the target's own C calling convention — the one
+//! `extern "C"` names there — so the transmute is sound wherever [`target_supported`]
+//! says so, and `build` declines everywhere else. See that function for the list and
+//! for what each entry rests on.
 
 use std::collections::HashMap;
 
@@ -47,6 +52,168 @@ mod ffi;
 pub use ffi::*;
 
 const MAX_ARITY: usize = 6;
+
+/// Whether this build's target is one the JIT generates native code for.
+///
+/// The VM calls generated code by transmuting a code pointer to an `extern "C" fn`
+/// (`jit/ffi.rs`), so native code may exist only where three things have been established:
+///
+/// 1. **The convention.** Cranelift's default convention for the target IS the platform's C
+///    convention, which is what Rust's `extern "C"` means there: System V on x86-64 and
+///    AArch64 Linux and on x86-64 macOS, Apple's AArch64 variant on Apple Silicon, and the
+///    Windows x64 convention on x86-64 Windows (`CallConv::triple_default` in
+///    cranelift-codegen; `codegen::make_module` re-checks the answer at run time and declines
+///    on a mismatch). Every runner signature is `i64`/`f64`/pointer only, at most seven
+///    arguments, so no narrow-integer extension or aggregate rule is in play.
+/// 2. **Executable memory.** cranelift-jit writes code into read-write pages and only then
+///    makes them read-execute, so a page holding code is never writable while it can run
+///    (`docs/memory-safety.md` has the per-platform detail). Where the system
+///    refuses the second step (a macOS app signed with the hardened runtime and without an
+///    entitlement for unsigned executable memory), `build` declines and the VM runs
+///    everything — see [`Backend::OsRefusedExecutableMemory`].
+/// 3. **A CI job on real hardware** (`jit-platforms` in `.github/workflows/ci.yml`) that
+///    fails if native code is NOT generated there and runs the three-engine checks.
+///
+/// Anything else — AArch64 Windows (Cranelift would pick the x64 Windows convention for
+/// it), 32-bit targets, RISC-V, s390x, the BSDs, Android, iOS — keeps declining: correct,
+/// just not native. Adding a target means establishing all three, not editing this list.
+///
+/// Ungated (no `jit` feature needed) so `has_feature("jit")` and `helix jit-explain` can
+/// tell the truth in every build.
+pub const fn target_supported() -> bool {
+    cfg!(any(
+        all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")),
+    ))
+}
+
+/// Why this process has no native code, when the reason is not the program's shapes.
+/// `Ready` means the JIT can build; everything else makes `build` decline wholesale.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Backend {
+    /// Native code can be generated and run here.
+    Ready,
+    /// The binary was built without the `jit` feature.
+    FeatureOff,
+    /// The build target is outside [`target_supported`].
+    UnsupportedTarget,
+    /// AArch64 Linux without a usable `membarrier` system call (an old kernel, a seccomp
+    /// sandbox, a user-mode emulator): cranelift-jit could not publish code without
+    /// panicking, so none is built. See `code_publication_available`.
+    NoCodePublication,
+    /// The operating system refused to make generated code executable. That is a policy of
+    /// the system, not a fault: macOS's hardened runtime forbids unsigned executable memory
+    /// unless the app's signature carries an entitlement for it, SELinux can deny
+    /// `execmem`, and a Windows process can prohibit dynamic code. Helix asks for no
+    /// exemption from any of them.
+    OsRefusedExecutableMemory,
+    /// Cranelift could not be set up for this CPU (never observed on a supported target).
+    SetupFailed,
+}
+
+impl Backend {
+    /// A stable identifier for `jit-explain --json`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Backend::Ready => "ready",
+            Backend::FeatureOff => "feature-off",
+            Backend::UnsupportedTarget => "unsupported-target",
+            Backend::NoCodePublication => "no-membarrier",
+            Backend::OsRefusedExecutableMemory => "os-refused-executable-memory",
+            Backend::SetupFailed => "setup-failed",
+        }
+    }
+}
+
+/// 0 = nothing went wrong; 1 = the OS refused executable memory; 2 = Cranelift setup failed.
+/// Latched for the life of the process: either will happen again on the next build, and
+/// compiling a program first only to throw the code away is work for nothing.
+static BACKEND_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether native code can be built in this process, and if not, why. Ungated, so
+/// `helix jit-explain` can report it in every build.
+pub fn backend() -> Backend {
+    if !cfg!(feature = "jit") {
+        return Backend::FeatureOff;
+    }
+    if !target_supported() {
+        return Backend::UnsupportedTarget;
+    }
+    match BACKEND_FAULT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return Backend::OsRefusedExecutableMemory,
+        2 => return Backend::SetupFailed,
+        _ => {}
+    }
+    #[cfg(feature = "jit")]
+    if !code_publication_available() {
+        return Backend::NoCodePublication;
+    }
+    Backend::Ready
+}
+
+#[cfg(feature = "jit")]
+pub(crate) fn note_os_refused_executable_memory() {
+    BACKEND_FAULT.store(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "jit")]
+pub(crate) fn note_setup_failed() {
+    // Never overwrite the more specific answer.
+    let _ = BACKEND_FAULT.compare_exchange(
+        0,
+        2,
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Whether cranelift-jit can finish publishing code on this machine without panicking.
+///
+/// On AArch64 a core may have fetched instructions from a page before new code landed in
+/// it, so after writing code cranelift-jit asks the kernel to make every core of the
+/// process resynchronise: on Linux, the `membarrier` system call. If that call fails,
+/// cranelift-jit **panics** (`expect("Failed pipeline flush")`), and a release build of
+/// Helix aborts on a panic — so a kernel without `membarrier`, a seccomp sandbox that
+/// filters it, or a user-mode emulator that does not implement it would turn "run my
+/// program" into a crash the moment a kernel site compiled. This asks the kernel which
+/// `membarrier` commands it supports (a read-only query) and answers whether the exact
+/// sequence cranelift-jit runs can succeed; when it cannot, `build` declines and the VM
+/// runs everything. x86-64 has coherent instruction caches and makes no such call, and
+/// macOS and Windows use calls that do not fail this way.
+#[cfg(feature = "jit")]
+pub(crate) fn code_publication_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // Asked once: the kernel's answer does not change while the process runs.
+        static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        cfg!(not(target_arch = "aarch64")) || *USABLE.get_or_init(membarrier_usable)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// The decision `wasmtime_jit_icache_coherence::pipeline_flush_mt` will reach on AArch64
+/// Linux, made from the kernel's own list of supported commands instead of by trying:
+/// it issues `PRIVATE_EXPEDITED_SYNC_CORE` (registering first when the kernel answers
+/// `EPERM`), and on a kernel too old to know that command falls back to `GLOBAL`. Compiled
+/// on every Linux target so the x86-64 test suite type-checks and runs it.
+#[cfg(all(feature = "jit", target_os = "linux"))]
+pub(crate) fn membarrier_usable() -> bool {
+    use rustix::thread::{MembarrierQuery as Q, membarrier_query};
+    // An empty answer means the system call itself is unavailable (no such call, or
+    // filtered): every later `membarrier` would fail too.
+    let supported = membarrier_query();
+    if supported.contains(Q::PRIVATE_EXPEDITED_SYNC_CORE) {
+        supported.contains(Q::REGISTER_PRIVATE_EXPEDITED_SYNC_CORE)
+    } else {
+        supported.contains(Q::GLOBAL)
+    }
+}
 
 /// The two scalar specializations. `pub` because [`mixed_fn_sigs`] hands its table to the
 /// bytecode compiler, which types calls by these kinds.
@@ -305,10 +472,12 @@ pub use analysis::*;
 mod codegen;
 #[cfg(feature = "jit")]
 pub use codegen::build;
+#[cfg(all(test, feature = "jit"))]
+pub(crate) use codegen::TEST_NO_SSE41;
 
 /// The engine-less twin: same signature, always declines — exactly what `build`
-/// already does on every non-x86-64-linux target, so the VM's `jit = None` path
-/// is proven by the whole existing suite.
+/// already does on every target outside [`target_supported`], so the VM's `jit = None`
+/// path is proven by the whole existing suite.
 #[cfg(not(feature = "jit"))]
 pub fn build(
     program: &[crate::ast::Stmt],

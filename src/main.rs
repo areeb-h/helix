@@ -1062,16 +1062,11 @@ fn cli_jit_explain(args: &[String]) -> ExitCode {
             )
         };
         // Three states, kept apart so the report never blames a shape for something
-        // else: the switch, an absent codegen backend, and a real per-site refusal.
-        // `jit.is_some()` alone conflates all three — and would have told every reader
-        // on aarch64 or macOS that their loops are shaped wrong.
-        let engine = if !cfg!(feature = "jit") || nojit {
-            jitexplain::Engine::Off
-        } else if jit.is_none() {
-            jitexplain::Engine::NothingBuilt
-        } else {
-            jitexplain::Engine::Live
-        };
+        // else: the switch, a backend that cannot produce native code here (the target,
+        // or an operating system that refused executable memory), and a real per-site
+        // refusal. `jit.is_some()` alone conflates all three. Asked AFTER the build,
+        // because a refusal of executable memory is only known once it has been tried.
+        let engine = jitexplain::Engine::of(nojit, jit.is_some());
         let sites = jitexplain::sites(&prog, jit.as_ref());
         // Whole compiled functions are a SECOND family, invisible to a `TryJit*` walk.
         let fns = jitexplain::functions(&prog, jit.as_ref());

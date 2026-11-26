@@ -1,0 +1,111 @@
+# One program per runner in src/jit/ffi.rs: every `extern "C"` type the VM calls generated
+# code through, with real arguments, on whatever platform this runs.
+#
+# The types have to match the generated code's signatures parameter for parameter, in order
+# and in class (integer or float), and a near-miss does not show everywhere: System V passes
+# integers and floats in separate register sequences, Windows x64 by position with a stack
+# beyond the fourth. So every program here gives each argument a different value and uses it
+# asymmetrically; a swapped, missing or mis-classed argument changes a number below, and the
+# tree-walker — which never touches generated code — prints the right one.
+#
+# NOTHING HERE MAY FOLD. A call with literal arguments is evaluated before the program runs
+# (ADR 0050) and would never reach a runner, so every input passes through `o`, which reads
+# a mutable global: the folder refuses it, and the values exist only at run time.
+#
+# `runner_types_match_on_this_target` (src/vm/tests.rs) runs this file and fails if any
+# runner was not called, by name. Keep the last line exactly `print(results)`.
+mut zero = 0
+fn o(x) = x + zero
+k = o(7)
+kf = o(5) * 0.5
+lo = o(3)
+hi = o(11)
+ints = [o(5), o(30), o(9), o(1), o(44)]
+floats = [o(3) * 0.5, o(-6) * 0.5, o(37) * 0.25, o(11) * 0.25]
+big = o(32775)
+
+# call_i64, one transmute per argument count; six parameters reach the stack on Windows.
+# (A call with NO arguments always folds; the Rust test reaches that runner without the fold.)
+fn f1(a) = a * 3 + 1
+fn f2(a, b) = a * 3 - b
+fn f3(a, b, c) = a * 3 - b * 5 + c * 7
+fn f4(a, b, c, d) = a * 3 - b * 5 + c * 7 - d * 11
+fn f5(a, b, c, d, e) = a * 3 - b * 5 + c * 7 - d * 11 + e * 13
+fn f6(a, b, c, d, e, g) = a * 3 - b * 5 + c * 7 - d * 11 + e * 13 - g * 17
+fn g0() = 6 * 7
+r_f0 = (lo..hi).map(g0() + it)
+r_f1 = f1(o(5))
+r_f2 = f2(o(5), o(7))
+r_f3 = f3(o(2), o(11), o(13))
+r_f4 = f4(o(2), o(11), o(13), o(17))
+r_f5 = f5(o(2), o(11), o(13), o(17), o(19))
+r_f6 = f6(o(2), o(11), o(13), o(17), o(19), o(23))
+# Seven slots: six parameters of both kinds as bits, then the poison pointer.
+fn m6(n: Int, x: Float, b: Int, y: Float, c: Int, z: Float) = if n <= 0 then x * 3.0 - y * 5.0 + z * 7.0 + to_float(b * 11 - c * 13) else m6(n - 1, x + 1.5, b + 2, y * 0.5, c - 3, z - 0.25)
+r_m6 = m6(o(4), o(2) * 0.5, o(2), o(6) * 0.5, o(4), o(10) * 0.5)
+# A tail loop that reads globals: its parameters, then the captures.
+fn go(n, acc) = if n <= 0 then acc else go(n - 1, acc * k - n + lo)
+r_go = go(o(9), o(1))
+
+# reduce over a range
+r_red = (lo..hi).reduce(o(2), (a, x) => a * 3 - x)
+r_redf = (lo..hi).reduce(o(3) * 0.5, (a, x) => a * 0.5 + x)
+r_redfp = (lo..hi).reduce(o(3) * 0.5, (a, x) => a * 0.5 + to_float(floor(a * 0.25)) + x)
+dx = [o(3) * 0.5, o(5) * 0.5, o(7) * 0.5, o(9) * 0.5, o(11) * 0.5]
+dy = [o(1) * 0.5, o(1) * 0.25, o(4) * 0.5, o(8) * 0.5, o(16) * 0.5]
+r_dot = (o(1)..o(4)).reduce(o(1) * 0.25, (s, i) => s + dx[i] * dy[i])
+r_redc = (lo..hi).reduce(o(2), (a, x) => a * 3 - x * k)
+r_redt = (lo..hi).reduce((o(2), o(5)), (a, x) => (a[0] * 3 - x, a[1] + a[0]))
+codes = [o(3), o(1), o(4), o(1), o(5), o(9), o(2), o(6)]
+r_nest = (o(0)..o(8)).map(i => (o(2)..o(7)).reduce(11, (acc, j) => acc * 3 + codes[i] * codes[j] - j))
+
+# scan: five arguments
+r_scan = (lo..hi).scan(o(2), (a, x) => a * 3 - x * k)
+
+# map, by source, result and capture kind; shared (`ints`) and uniquely owned (a literal)
+r_map_range = (lo..hi).map(it * 3 - k)
+r_map = ints.map(it * 3 - k)
+r_map_own = [o(5), o(3), o(9), o(1)].map(it * 3 - k)
+r_mapf = floats.map(it * 3.0 - kf)
+r_mapf_own = [o(3) * 0.5, o(-6) * 0.5, o(37) * 0.25].map(it * 3.0 - kf)
+r_mapm_range = (lo..hi).map(to_float(it) * 0.5 - k)
+r_mapm = ints.map(to_float(it) * 0.5 - k)
+r_mapt = floats.map(it / 2.0 + k)
+r_mapt_own = [o(3) * 0.5, o(-6) * 0.5, o(37) * 0.25].map(it / 2.0 + k)
+r_mapti = floats.map(to_int(it) * 3 - k)
+# the raising rounders: a fifth argument, the poison cell
+r_poi_range = (lo..hi).map(floor(to_float(it) * 1.5) - k)
+r_pof_range = (lo..hi).map(to_float(floor(to_float(it) * 1.5)) * 0.5 - k)
+r_poi = ints.map(floor(to_float(it) * 1.5) - k)
+r_pof = ints.map(to_float(floor(to_float(it) * 1.5)) * 0.5 - k)
+r_pti = floats.map(floor(it * 1.5) - k)
+r_ptf = floats.map(to_float(floor(it * 1.5)) * 0.5 - k)
+
+# filter, any, all
+r_fil_range = (lo..o(40)).filter(it * 3 % 7 > k - 5)
+r_fil = ints.filter(it * 3 % 7 > k - 5)
+r_filf = floats.filter(it * 2.0 > kf)
+r_any_range = (lo..o(40)).any(it * 3 - k == 80)
+r_all_range = (lo..o(40)).all(it * 3 - k < 80)
+r_any = ints.any(it * 3 - k == 20)
+r_all = ints.all(it * 3 - k < 100)
+r_anyf = floats.any(it * 2.0 > kf + 15.0)
+r_allf = floats.all(it * 2.0 > kf - 9.0)
+
+# fused pipelines
+r_fcol = ints.map(it * 3 - 7).filter(it % 2 == 0)
+r_fred = ints.map(it * 3 - 7).filter(it % 2 == 0).reduce(o(4), (a, x) => a * 5 - x)
+r_fcnt = ints.map(it * 3 - 7).filter(it % 2 == 0).count()
+r_ftup = ints.map(it * 3 - 7).reduce((o(2), o(5)), (a, x) => (a[0] * 3 - x, a[1] + a[0]))
+r_fredf = floats.reduce(o(1) * 0.5, (a, x) => a * 0.5 + x)
+r_ftupf = floats.reduce((o(1) * 0.5, o(4) * 0.5), (a, x) => (a[0] * 0.5 + x, a[1] - a[0]))
+r_fredi = ints.reduce(o(1) * 0.5, (a, x) => a * 0.5 + x)
+r_frng = (lo..o(40)).map(it * 3 - 7).filter(it % 2 == 0).reduce(o(4), (a, x) => a * 5 - x)
+
+# past the parallel threshold, where a runner splits its buffer across threads
+r_par = (lo..big).map(it * 3 - k).sum()
+r_parm = (lo..big).map(to_float(it) * 0.5 - k).sum()
+r_parp = (lo..big).map(floor(to_float(it) * 1.5) - k).sum()
+
+results = (r_f0, r_f1, r_f2, r_f3, r_f4, r_f5, r_f6, r_m6, r_go, r_red, r_redf, r_redfp, r_dot, r_redc, r_redt, r_nest, r_scan, r_map_range, r_map, r_map_own, r_mapf, r_mapf_own, r_mapm_range, r_mapm, r_mapt, r_mapt_own, r_mapti, r_poi_range, r_pof_range, r_poi, r_pof, r_pti, r_ptf, r_fil_range, r_fil, r_filf, r_any_range, r_all_range, r_any, r_all, r_anyf, r_allf, r_fcol, r_fred, r_fcnt, r_ftup, r_fredf, r_ftupf, r_fredi, r_frng, r_par, r_parm, r_parp)
+print(results)

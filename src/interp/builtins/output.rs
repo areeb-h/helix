@@ -510,7 +510,12 @@ pub(super) fn a_has_feature(
         "default" => cfg!(feature = "default"),
         "desktop" => cfg!(feature = "desktop"),
         "http" => cfg!(feature = "http"),
-        "jit" => cfg!(feature = "jit"),
+        // The one feature that also depends on the TARGET: the Cranelift code is compiled
+        // into every `jit` build, but it generates native code only where
+        // `jit::target_supported` says the result may be called. Answering `true` on a
+        // target with no codegen was a claim about speed the build could not keep. Still a
+        // compile-time constant, and the same on all three engines.
+        "jit" => cfg!(feature = "jit") && crate::jit::target_supported(),
         "managed" => cfg!(feature = "managed"),
         "mimalloc" => cfg!(feature = "mimalloc"),
         "native-df" => cfg!(feature = "native-df"),

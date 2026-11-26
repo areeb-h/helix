@@ -128,6 +128,16 @@ if [ ! -x "$BIN" ]; then cargo build "${TEST_ARGS[@]}" >/dev/null 2>&1 || rc=1; 
 # always had it; this line did not.
 BIN="$BIN" bash scripts/vmparity.sh 2>&1 | tail -2 || rc=1
 
+# NATIVE CODE IS GENERATED HERE, or the parity above compared the VM with itself. Falling
+# off the JIT is silent, so nothing else in this gate can tell a working JIT from one that
+# declined everything; this fails unless `jit-explain` reports known kernels compiled, and
+# its selftest fails unless the same check rejects the binary with the JIT switched off.
+# Under 2 s. (On a target the JIT does not generate code for, this phase fails: that is
+# the truth about the gate on that machine, not a bug in it.)
+log "jitlive (native code is generated; the check can fail)"
+python3 scripts/jitlive.py --bin "$BIN" --selftest 2>&1 | tail -1 || rc=1
+python3 scripts/jitlive.py --bin "$BIN" 2>&1 | tail -1 || rc=1
+
 # Everything above RUNS its programs, so none of it covers a `bench/` program that needs
 # a generated fixture before it will start — which is how nine of them rotted against
 # ADR-0017's namespace flattening until a release build tripped over one. ~30 ms.
