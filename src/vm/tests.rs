@@ -8602,8 +8602,8 @@ fn dd(i: Int, d: Int, acc: Float) = if i >= 1 then acc else dd(i + 1, d, acc + t
     /// cannot be added, or a program quietly stop engaging, without this saying so.
     #[test]
     fn runner_types_match_on_this_target() {
-        if !crate::jit::target_supported() {
-            return; // no native code on this target: there is no runner to check
+        if crate::jit::backend() == crate::jit::Backend::FeatureOff || !crate::jit::target_supported() {
+            return; // no native code in this build or on this target: no runner to check
         }
         let file = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/jit_runner_abi.helix"));
         // A Windows checkout may hold CRLF; the program is the same either way.
@@ -8647,7 +8647,12 @@ fn dd(i: Int, d: Int, acc: Float) = if i >= 1 then acc else dd(i + 1, d, acc + t
     fn the_jit_backend_is_ready_exactly_where_the_target_is_supported() {
         use crate::jit::Backend;
         let src = "(0..64).map(it * 2).sum()";
-        if crate::jit::target_supported() {
+        if !cfg!(feature = "jit") {
+            assert_eq!(crate::jit::backend(), Backend::FeatureOff);
+            crate::jit::reset_native_call_count();
+            assert_eq!(run_vm_jit(src), run_tw(src));
+            assert_eq!(crate::jit::native_call_count(), 0, "native code ran in a build without the JIT");
+        } else if crate::jit::target_supported() {
             assert_eq!(crate::jit::backend(), Backend::Ready);
             crate::jit::reset_native_call_count();
             assert_eq!(run_vm_jit(src), run_tw(src));
@@ -8667,7 +8672,7 @@ fn dd(i: Int, d: Int, acc: Float) = if i >= 1 then acc else dd(i + 1, d, acc + t
     /// CI is that old, so the path had never run: this builds the kernels as such a CPU would
     /// and holds them to the tree-walker, ties, negative zero, NaN and the poison cases
     /// included.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[test]
     fn rounders_agree_without_sse41() {
         struct Restore;
@@ -8699,7 +8704,7 @@ fn dd(i: Int, d: Int, acc: Float) = if i >= 1 then acc else dd(i + 1, d, acc + t
     /// The question asked of the kernel before the JIT builds on AArch64 Linux (`membarrier`)
     /// is answered without failing, on every Linux target — x86-64 never acts on the answer,
     /// but it is the only place most contributors can run the code.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "jit", target_os = "linux"))]
     #[test]
     fn the_membarrier_question_has_an_answer() {
         let usable = crate::jit::membarrier_usable();

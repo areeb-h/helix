@@ -93,6 +93,8 @@ pub const fn target_supported() -> bool {
 /// Why this process has no native code, when the reason is not the program's shapes.
 /// `Ready` means the JIT can build; everything else makes `build` decline wholesale.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// A build without the feature only ever answers `FeatureOff`.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
 pub enum Backend {
     /// Native code can be generated and run here.
     Ready,
