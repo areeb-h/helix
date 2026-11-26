@@ -9,8 +9,10 @@
 # tree-walker — which never touches generated code — prints the right one.
 #
 # NOTHING HERE MAY FOLD. A call with literal arguments is evaluated before the program runs
-# (ADR 0050) and would never reach a runner, so every input passes through `o`, which reads
-# a mutable global: the folder refuses it, and the values exist only at run time.
+# (ADR 0050) and would never reach a runner, so every source and capture passes through `o`,
+# which reads a mutable global: the folder refuses it, and the values exist only at run
+# time. A fold's INITIAL value stays a literal — several kernels are offered to the JIT only
+# then — which is safe, since the source it folds over is not one.
 #
 # `runner_types_match_on_this_target` (src/vm/tests.rs) runs this file and fails if any
 # runner was not called, by name. Keep the last line exactly `print(results)`.
@@ -48,19 +50,22 @@ fn go(n, acc) = if n <= 0 then acc else go(n - 1, acc * k - n + lo)
 r_go = go(o(9), o(1))
 
 # reduce over a range
-r_red = (lo..hi).reduce(o(2), (a, x) => a * 3 - x)
-r_redf = (lo..hi).reduce(o(3) * 0.5, (a, x) => a * 0.5 + x)
-r_redfp = (lo..hi).reduce(o(3) * 0.5, (a, x) => a * 0.5 + to_float(floor(a * 0.25)) + x)
+r_red = (lo..hi).reduce(2, (a, x) => a * 3 - x)
+r_redf = (lo..hi).reduce(1.5, (a, x) => a * 0.5 + x)
+# a body that can raise takes a fourth argument, the poison cell: here, a call to a function
+# with a Float parameter
+fn halve(x: Float) = x * 0.5
+r_redfp = (lo..hi).reduce(1.5, (a, x) => halve(a) + x)
 dx = [o(3) * 0.5, o(5) * 0.5, o(7) * 0.5, o(9) * 0.5, o(11) * 0.5]
 dy = [o(1) * 0.5, o(1) * 0.25, o(4) * 0.5, o(8) * 0.5, o(16) * 0.5]
-r_dot = (o(1)..o(4)).reduce(o(1) * 0.25, (s, i) => s + dx[i] * dy[i])
-r_redc = (lo..hi).reduce(o(2), (a, x) => a * 3 - x * k)
-r_redt = (lo..hi).reduce((o(2), o(5)), (a, x) => (a[0] * 3 - x, a[1] + a[0]))
+r_dot = (o(1)..o(4)).reduce(0.25, (s, i) => s + dx[i] * dy[i])
+r_redc = (lo..hi).reduce(2, (a, x) => a * 3 - x * k)
+r_redt = (lo..hi).reduce((2, 5), (a, x) => (a[0] * 3 - x, a[1] + a[0]))
 codes = [o(3), o(1), o(4), o(1), o(5), o(9), o(2), o(6)]
-r_nest = (o(0)..o(8)).map(i => (o(2)..o(7)).reduce(11, (acc, j) => acc * 3 + codes[i] * codes[j] - j))
+r_nest = (0..8).map(i => (2..7).reduce(11, (acc, j) => acc * 3 + codes[i] * codes[j] - j))
 
 # scan: five arguments
-r_scan = (lo..hi).scan(o(2), (a, x) => a * 3 - x * k)
+r_scan = (lo..hi).scan(2, (a, x) => a * 3 - x * k)
 
 # map, by source, result and capture kind; shared (`ints`) and uniquely owned (a literal)
 r_map_range = (lo..hi).map(it * 3 - k)
@@ -94,13 +99,13 @@ r_allf = floats.all(it * 2.0 > kf - 9.0)
 
 # fused pipelines
 r_fcol = ints.map(it * 3 - 7).filter(it % 2 == 0)
-r_fred = ints.map(it * 3 - 7).filter(it % 2 == 0).reduce(o(4), (a, x) => a * 5 - x)
+r_fred = ints.map(it * 3 - 7).filter(it % 2 == 0).reduce(4, (a, x) => a * 5 - x)
 r_fcnt = ints.map(it * 3 - 7).filter(it % 2 == 0).count()
-r_ftup = ints.map(it * 3 - 7).reduce((o(2), o(5)), (a, x) => (a[0] * 3 - x, a[1] + a[0]))
-r_fredf = floats.reduce(o(1) * 0.5, (a, x) => a * 0.5 + x)
-r_ftupf = floats.reduce((o(1) * 0.5, o(4) * 0.5), (a, x) => (a[0] * 0.5 + x, a[1] - a[0]))
-r_fredi = ints.reduce(o(1) * 0.5, (a, x) => a * 0.5 + x)
-r_frng = (lo..o(40)).map(it * 3 - 7).filter(it % 2 == 0).reduce(o(4), (a, x) => a * 5 - x)
+r_ftup = ints.map(it * 3 - 7).reduce((2, 5), (a, x) => (a[0] * 3 - x, a[1] + a[0]))
+r_fredf = floats.reduce(0.5, (a, x) => a * 0.5 + x)
+r_ftupf = floats.reduce((0.5, 2.0), (a, x) => (a[0] * 0.5 + x, a[1] - a[0]))
+r_fredi = ints.reduce(0.5, (a, x) => a * 0.5 + x)
+r_frng = (lo..o(40)).map(it * 3 - 7).filter(it % 2 == 0).reduce(4, (a, x) => a * 5 - x)
 
 # past the parallel threshold, where a runner splits its buffer across threads
 r_par = (lo..big).map(it * 3 - k).sum()

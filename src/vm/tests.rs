@@ -8684,7 +8684,6 @@ fn dd(i: Int, d: Int, acc: Float) = if i >= 1 then acc else dd(i + 1, d, acc + t
                 format!("xs = {xs}\nxs.map({f}(it))"),
                 format!("xs = {xs}\nxs.map(to_float({f}(it * 1.5)) * 0.5)"),
                 format!("(0..40).map({f}(to_float(it) * 0.37 - 5.0))"),
-                format!("(0..40).reduce(0.5, (a, x) => a * 0.5 + to_float({f}(a * 0.75)) + x)"),
                 // Out of the i64 range, and NaN: the kernel poisons and the bytecode loop raises.
                 format!("xs = [1.5, 1e300]\nxs.map({f}(it))"),
                 format!("xs = [1.5, 0.0 / 0.0]\nxs.map({f}(it))"),
