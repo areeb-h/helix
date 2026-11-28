@@ -411,6 +411,34 @@ pub static SYNTAX: &[SyntaxDoc] = &[
                 change, input, animation, animate, transition, enter, exit, timer, interval, timeout, delay.",
     },
     SyntaxDoc {
+        name: "hooks",
+        form: "<div onscreen>",
+        doc: "The runtime hooks: the attributes a renderer gives behaviour to, on any markup — public, and versioned with the frames.",
+        example: "print(view_html(<div onscreen>Menu</div>))",
+        example_out: "<div data-onscreen=\"true\">Menu</div>",
+        notes: "A view's behaviour is DATA on its nodes, never a handler, and it is the same on any markup: std.ui's \
+                components set these, and so can yours. Each is written by its prop (`click` is `data-click`, \
+                `drag` is `data-drag`, `onscreen` is `data-onscreen`; see `events`), the dialog's and the \
+                carousel's by `ui.dialog` and `ui.carousel`; all are reserved, so a view's `data:` cannot set \
+                one. EVENTS: `data-click` \
+                (with `data-value`, `data-value-type`), `data-dblclick`, `data-contextmenu`, `data-input`, \
+                `data-change`, `data-submit`, `data-dismiss`, `data-scroll`, `data-keydown` with \
+                `data-shortcuts`, `data-copy`. GESTURES: `data-drag` (`data-drag-axis`, `data-drag-commit`, \
+                `data-drag-handle`), `data-reorder` (`data-reorder-group`), `data-drop`, `data-resize`. MOTION: \
+                `data-enter`, `data-exit`, `data-layout`, `data-share`. FOCUS AND PLACE: `data-key` (identity), \
+                `data-reveal`, `autofocus` (and focus goes back to the opener when it closes), \
+                `onscreen` (kept inside the window: a menu at the pointer), `roving` (one tab \
+                stop among siblings, moved by the arrow keys), `tree_select` and `tree_toggle` (a \
+                `role=\"treeitem\"`'s row and its open/close control, for the tree's keys), `<dialog \
+                data-modal data-open=\"true\">` (shown modally while open). SCROLLING: `data-carousel` (sends the \
+                page index it settles on), `data-scroll-target` with `data-scroll-index` or `data-scroll-step` \
+                (buttons that scroll it). A renderer never looks a node up by a class name: classes are \
+                styling. The list is part of the frame protocol's version (docs/frames.md, \"Runtime hooks\"): \
+                a hook may be added within a version, and none changes or goes without a new one. \
+                Keywords: hook, hooks, data attribute, behaviour, renderer, dialog, modal, focus trap, menu, \
+                tree, carousel, roving tabindex, keep on screen, contract, api.",
+    },
+    SyntaxDoc {
         name: "styling",
         form: "ui.app({..., style: lib.CSS, stylesheet: \"full\" | \"tokens\" | \"none\"})",
         doc: "Where an app's CSS lands: std.ui's two cascade layers, the utilities, the app's `style`, and how a design system brings its own look.",

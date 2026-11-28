@@ -2251,6 +2251,19 @@ Every prop a view can carry: the events it sends to `update`, keys, motion, gest
 <button data-click="save" data-value="7" data-value-type="number">Save</button>
 ```
 
+### `hooks`
+
+The runtime hooks: the attributes a renderer gives behaviour to, on any markup — public, and versioned with the frames.
+
+`<div onscreen>`
+
+**Note:** A view's behaviour is DATA on its nodes, never a handler, and it is the same on any markup: std.ui's components set these, and so can yours. Each is written by its prop (`click` is `data-click`, `drag` is `data-drag`, `onscreen` is `data-onscreen`; see `events`), the dialog's and the carousel's by `ui.dialog` and `ui.carousel`; all are reserved, so a view's `data:` cannot set one. EVENTS: `data-click` (with `data-value`, `data-value-type`), `data-dblclick`, `data-contextmenu`, `data-input`, `data-change`, `data-submit`, `data-dismiss`, `data-scroll`, `data-keydown` with `data-shortcuts`, `data-copy`. GESTURES: `data-drag` (`data-drag-axis`, `data-drag-commit`, `data-drag-handle`), `data-reorder` (`data-reorder-group`), `data-drop`, `data-resize`. MOTION: `data-enter`, `data-exit`, `data-layout`, `data-share`. FOCUS AND PLACE: `data-key` (identity), `data-reveal`, `autofocus` (and focus goes back to the opener when it closes), `onscreen` (kept inside the window: a menu at the pointer), `roving` (one tab stop among siblings, moved by the arrow keys), `tree_select` and `tree_toggle` (a `role="treeitem"`'s row and its open/close control, for the tree's keys), `<dialog data-modal data-open="true">` (shown modally while open). SCROLLING: `data-carousel` (sends the page index it settles on), `data-scroll-target` with `data-scroll-index` or `data-scroll-step` (buttons that scroll it). A renderer never looks a node up by a class name: classes are styling. The list is part of the frame protocol's version (docs/frames.md, "Runtime hooks"): a hook may be added within a version, and none changes or goes without a new one. Keywords: hook, hooks, data attribute, behaviour, renderer, dialog, modal, focus trap, menu, tree, carousel, roving tabindex, keep on screen, contract, api.
+
+```
+>>> print(view_html(<div onscreen>Menu</div>))
+<div data-onscreen="true">Menu</div>
+```
+
 ### `styling`
 
 Where an app's CSS lands: std.ui's two cascade layers, the utilities, the app's `style`, and how a design system brings its own look.
@@ -4596,6 +4609,8 @@ Begin a response whose body is sent in pieces; add with send, finish with close.
 ### `wait(conns, timeout_ms)`
 
 Blocks until a client arrives, any conn in conns is readable, or the timeout ends.
+
+**Note:** Pass the STREAMING conns too (those `sse()` or `stream()` started): one whose reader was slower than a `send` keeps the rest in a backlog, and `wait` also wakes when that backlog can move and writes it before returning — so the last frame of an idle stream arrives whole without another `send`. A streaming conn is watched for room to write only while it has a backlog, never for reading. A reader still more than 4 MiB behind on earlier output when the next `send` comes is dropped: its socket closes and that `send` returns `false` (one large piece to a reader that keeps up is never a reason). Keywords: poll, event loop, backpressure, slow client, sse.
 
 ```
 >>> listener.wait(conns, 50)

@@ -429,7 +429,7 @@ export fn context_menu(id, at, items, close) = if at.is_missing() then el("div",
   do {
     first = range(0, items.count()).filter((i) => not (items[i].get("separator") ?? false) and not (items[i].get("disabled") ?? false)).first() ?? -1
     el("div", {key: "{id}-ctx", id: id, role: "menu", class: "menu-list context-menu mat-overlay", enter: "pop", exit: "fade", dismiss: close, aria: {label: "Actions"},
-      style: {left: "{at.x}px", top: "{at.y}px"}}, range(0, items.count()).map((i) => do {
+      style: {left: "{at.x}px", top: "{at.y}px"}, onscreen: true}, range(0, items.count()).map((i) => do {
         it = items[i]
         if it.get("separator") ?? false then el("div", {class: "menu-sep", role: "separator"}, []) else
           el("button", {role: "menuitem", class: if it.get("danger") ?? false then "menu-item danger" else "menu-item", click: it.msg, value: it.get("value"),
@@ -667,8 +667,8 @@ fn tree_items(id, nodes, open, selected, focus_key, toggle, select, level) = nod
   el("li", {key: "{id}-{n.key}", id: "{id}-{id_part(n.key)}", role: "treeitem", class: "tree-item",
     aria: {level: "{level}", expanded: if can then shown else missing, selected: on},
     attrs: {tabindex: if n.key == focus_key then "0" else "-1"}}, present([
-      el("div", {class: if on then "tree-row on" else "tree-row", click: select, value: "{n.key}", style: {padding_left: "{(level - 1) * 16 + 4}px"}}, [
-        if can then el("span", {class: "tree-twisty", click: toggle, value: "{n.key}", aria: {hidden: true}}, [icon("chevron_right", "xs")]) else el("span", {class: "tree-twisty none", aria: {hidden: true}}, []),
+      el("div", {class: if on then "tree-row on" else "tree-row", click: select, value: "{n.key}", style: {padding_left: "{(level - 1) * 16 + 4}px"}, tree_select: true}, [
+        if can then el("span", {class: "tree-twisty", click: toggle, value: "{n.key}", aria: {hidden: true}, tree_toggle: true}, [icon("chevron_right", "xs")]) else el("span", {class: "tree-twisty none", aria: {hidden: true}}, []),
         icon(n.get("icon") ?? (if can then "folder" else "doc"), "sm"),
         el("span", {class: "tree-label"}, [text(n.label)]),
       ]),
@@ -1131,7 +1131,7 @@ fn line_bands(series, ax, ay) = if series.count() == 0 or series[0].xs.count() >
     vals = range(0, series.count()).filter((k) => i < series[k].ys.count() and drawable(series[k].ys[i]))
     said = vals.map((k) => "{series[k].name} {fmt_tick(series[k].ys[i], ay.step / 10.0)}").join(", ")
     lines = ["{fmt_tick(xs[i], ax.step)}"].concat(vals.map((k) => "{series[k].name}: {fmt_tick(series[k].ys[i], ay.step / 10.0)}"))
-    el("g", {class: "band", role: "img", aria: {label: "{fmt_tick(xs[i], ax.step)}: {said}"}, attrs: {tabindex: if j == 0 then "0" else "-1"}}, [
+    el("g", {class: "band", role: "img", aria: {label: "{fmt_tick(xs[i], ax.step)}: {said}"}, roving: true, attrs: {tabindex: if j == 0 then "0" else "-1"}}, [
       el("rect", {class: "band-hit", attrs: {x: "{lo:.1f}", y: "{MT}", width: "{max(hi - lo, 1.0):.1f}", height: "{CH - MT - MB}"}}, []),
       el("g", {class: "chart-tip", aria: {hidden: true}}, [el("line", {class: "crosshair", attrs: {x1: "{x:.1f}", x2: "{x:.1f}", y1: "{MT}", y2: "{CH - MB}"}}, [])]
           .concat(vals.map((k) => el("circle", {class: "tip-dot s{k % 6 + 1}", attrs: {cx: "{x:.1f}", cy: "{py(ay, series[k].ys[i]):.1f}", r: "4.5"}}, [])))
@@ -1180,7 +1180,7 @@ export fn bar_chart(label, labels, values) = do {
     h = abs(base - top)
     y = min(base, top)
     # Each bar is a band of its own: its value shows above it on hover or focus.
-    el("g", {key: "bar-{labels[i]}", class: "band", role: "img", aria: {label: "{labels[i]}: {values[i]}"}, attrs: {tabindex: if i == 0 then "0" else "-1"}}, [
+    el("g", {key: "bar-{labels[i]}", class: "band", role: "img", aria: {label: "{labels[i]}: {values[i]}"}, roving: true, attrs: {tabindex: if i == 0 then "0" else "-1"}}, [
       el("rect", {class: "bar s1", style: {y: "{y:.1f}px", height: "{h:.1f}px"}, enter: "grow", attrs: {x: "{ML + i * slot + slot * 0.18:.1f}", y: "{y:.1f}", width: "{slot * 0.64:.1f}", height: "{h:.1f}", rx: "4"}}, []),
       el("text", {class: "chart-tip tip-text bar-value", aria: {hidden: true}, attrs: {x: "{ML + (i + 0.5) * slot:.1f}", y: "{max(y - 6.0, MT + 10.0):.1f}", "text-anchor": "middle"}}, [text("{values[i]}")]),
     ])
@@ -2704,11 +2704,11 @@ CLIENT = """
     if (n && id !== revealed) n.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     revealed = id;
   }
-  // A menu placed where the pointer was stays on the screen: moved left or up by what would
-  // fall off the edge.
+  // A node marked `data-onscreen` (a menu placed where the pointer was) stays on the screen:
+  // moved left or up by what would fall off the edge.
   function place(n) {
-    for (const m of [n, ...n.querySelectorAll('.context-menu')]) {
-      if (!m.classList || !m.classList.contains('context-menu')) continue;
+    for (const m of [n, ...n.querySelectorAll('[data-onscreen]')]) {
+      if (!m.hasAttribute || !m.hasAttribute('data-onscreen')) continue;
       const r = m.getBoundingClientRect();
       const dx = Math.max(0, r.right - innerWidth + 8), dy = Math.max(0, r.bottom - innerHeight + 8);
       if (dx || dy) { m.style.left = Math.max(8, r.left - dx) + 'px'; m.style.top = Math.max(8, r.top - dy) + 'px'; }
@@ -2735,6 +2735,29 @@ CLIENT = """
   // is back within a fraction of a second, and the browser's own retry waits seconds.
   let version = 0, delay = 100, scheduled = false;
   const pending = [];
+  // The frame protocol this page reads (docs/frames.md): its version, and every operation it
+  // knows. A frame from ANOTHER runtime — a hot reload, a new binary — names a different client
+  // and the page reloads, below, before anything else is read. A frame it still cannot read is
+  // a bug, never a screen to guess at: it is not applied, not even in part; the page says so,
+  // stops reading frames and stops sending events, so what it shows is never mistaken for the
+  // app's current screen.
+  const FRAME_V = 1;
+  const OPS = ['replace', 'text', 'attrs', 'insert', 'remove', 'move'];
+  let stopped = null, stream = null;
+  function unreadable(d) {
+    if (d.v !== FRAME_V) return 'a frame of version ' + JSON.stringify(d.v) + ' (this page reads version ' + FRAME_V + ')';
+    if (!Array.isArray(d.ops)) return 'a frame without its operations';
+    if (d.theme !== 'light' && d.theme !== 'dark') return 'a frame whose theme is ' + JSON.stringify(d.theme) + ' (a theme is "light" or "dark")';
+    const o = d.ops.find((o) => !o || !OPS.includes(o.op));
+    return o ? 'an operation this page does not know, ' + JSON.stringify(o && o.op) : null;
+  }
+  function stop(why) {
+    stopped = why;
+    console.error('Helix: the app sent ' + why + '. This page has stopped applying frames; reload it to continue.');
+    document.documentElement.dataset.stopped = why;
+    root.inert = true;
+    if (stream) stream.close();
+  }
   // The newest field edit a frame has acknowledged; edits are numbered in the order they are
   // sent, and the app takes them in that order, so one number covers every field. Another
   // tab's edits are named for that tab and do not count.
@@ -2742,9 +2765,16 @@ CLIENT = """
   function drain() {
     scheduled = false;
     for (const d of pending.splice(0)) {
+      if (stopped) return;
       if (d.client && d.client !== built) { location.reload(); return; }
-      if (d.css != null) { const st = document.getElementById('hx-style'); if (st && st.textContent !== d.css) st.textContent = d.css; }
-      if (d.util != null) { const su = document.getElementById('hx-util'); if (su && su.textContent !== d.util) su.textContent = d.util; }
+      const why = unreadable(d);
+      if (why) { stop(why); return; }
+      // A sheet is replaced only when it is not the one the page has: told by its hash, which
+      // the page's own <style> carries (`data-hash`, from the page load or the last frame).
+      for (const [id, text, hash] of [['hx-style', d.css, d.css_hash], ['hx-util', d.util, d.util_hash]]) {
+        const el = text == null ? null : document.getElementById(id);
+        if (el && (hash ? el.dataset.hash !== hash : el.textContent !== text)) { el.textContent = text; if (hash) el.dataset.hash = hash; }
+      }
       if (d.effects != null) { if (d.effects === 'auto') delete document.documentElement.dataset.effects; else document.documentElement.dataset.effects = d.effects; }
       if (d.title != null && document.title !== d.title) document.title = d.title;
       // A gesture this frame answers lands where the frame puts it, from where it was let go.
@@ -2753,7 +2783,7 @@ CLIENT = """
       const seen = due.map(boxes);
       apply(d.ops);
       due.forEach((s, i) => settle(s, seen[i]));
-      document.documentElement.dataset.theme = d.theme || 'light';
+      document.documentElement.dataset.theme = d.theme;
       version += 1;
       document.documentElement.dataset.version = version;
     }
@@ -2767,13 +2797,15 @@ CLIENT = """
   // together: a burst of frames (a slider dragged, a list filling) is one layout and one
   // paint per display refresh, never several per refresh.
   function receive(text) {
+    if (stopped) return;
     pending.push(JSON.parse(text));
     if (document.hidden) drain();
     else if (!scheduled) { scheduled = true; requestAnimationFrame(drain); }
   }
   function connect() {
     if (LOCAL) { window.__hx_frame = receive; window.ipc.postMessage(JSON.stringify({ path: '/events' })); return; }
-    const es = new EventSource('/events');
+    if (stopped) return;
+    const es = stream = new EventSource('/events');
     es.onopen = () => { delay = 100; };
     es.onmessage = (e) => receive(e.data);
     es.onerror = () => { es.close(); setTimeout(connect, delay); delay = Math.min(delay * 2, 2000); };
@@ -2796,6 +2828,7 @@ CLIENT = """
     fetch('/event', { method: 'POST', body: JSON.stringify(ev) }).finally(() => { inflight = null; flush(); });
   }
   function post(ev, continuous) {
+    if (stopped) return;
     const last = queue[queue.length - 1];
     if (continuous && last && last.continuous && last.ev.msg === ev.msg) { last.ev = ev; return; }
     queue.push({ ev, continuous });
@@ -3189,12 +3222,14 @@ CLIENT = """
 
   // A tree's keys (WAI-ARIA's tree view): ↑ ↓ move between the rows that are showing, → opens
   // a closed row or goes to its first child, ← closes an open row or goes to its parent, Home
-  // and End, and Enter or Space selects. Opening and closing are the row's own chevron.
+  // and End, and Enter or Space selects. A treeitem's own row is its child marked
+  // `data-tree-select` (clicked to select it), and what opens and closes it is the node marked
+  // `data-tree-toggle` in that row (a leaf has none).
   function treeKey(e, tree, t) {
     const rows = Array.from(tree.querySelectorAll('[role="treeitem"]')).filter((x) => !x.__gone && x.getClientRects().length);
     const i = rows.indexOf(t);
     if (i < 0) return false;
-    const twisty = t.querySelector(':scope > .tree-row > .tree-twisty:not(.none)');
+    const twisty = t.querySelector(':scope > [data-tree-select] [data-tree-toggle]');
     const open = t.getAttribute('aria-expanded');
     let to = null;
     if (e.key === 'ArrowDown') to = rows[i + 1];
@@ -3203,7 +3238,7 @@ CLIENT = """
     else if (e.key === 'End') to = rows[rows.length - 1];
     else if (e.key === 'ArrowRight') { if (open === 'false' && twisty) twisty.click(); else if (open === 'true') to = t.querySelector(':scope > [role="group"] > [role="treeitem"]'); }
     else if (e.key === 'ArrowLeft') { if (open === 'true' && twisty) twisty.click(); else to = t.parentElement && t.parentElement.closest('[role="treeitem"]'); }
-    else if (e.key === 'Enter' || e.key === ' ') { const r = t.querySelector(':scope > .tree-row'); if (r) r.click(); }
+    else if (e.key === 'Enter' || e.key === ' ') { const r = t.querySelector(':scope > [data-tree-select]'); if (r) r.click(); }
     else return false;
     e.preventDefault();
     if (to) to.focus();
@@ -3341,9 +3376,10 @@ CLIENT = """
     // comes before the app's shortcuts.
     if (gestureKey(e)) return;
     if (!e.isComposing && shortcut(e)) return;
-    // A chart's bands: ← → Home End move between them.
-    if (t.classList && t.classList.contains('band') && /^(ArrowLeft|ArrowRight|Home|End)$/.test(e.key)) {
-      const bands = Array.from(t.parentNode.querySelectorAll(':scope > .band'));
+    // Siblings marked `data-roving` (a chart's bands) are one roving tab stop: ← → Home End
+    // move the focus, and the one tab stop with it, between them.
+    if (t.hasAttribute && t.hasAttribute('data-roving') && /^(ArrowLeft|ArrowRight|Home|End)$/.test(e.key)) {
+      const bands = Array.from(t.parentNode.querySelectorAll(':scope > [data-roving]'));
       const i = bands.indexOf(t);
       const j = e.key === 'Home' ? 0 : e.key === 'End' ? bands.length - 1 : Math.max(0, Math.min(bands.length - 1, i + (e.key === 'ArrowRight' ? 1 : -1)));
       e.preventDefault();
@@ -3460,11 +3496,35 @@ fn page(spec, rt, model) = do {
   fx = if (rt.get("transport") ?? "") == "window" then "{fx0} data-transport=\"window\"" else fx0
   # The page's main landmark — unless the app's view is one itself, when two would nest.
   shell = if type_of(tree) == "Record" and (tree.get("tag") ?? "") == "main" then "div" else "main"
-  "<!doctype html><html lang=\"en\" data-theme=\"{theme}\"{fx} data-client=\"{rt.client}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title><style id=\"hx-style\">{rt.css}</style><style id=\"hx-util\">{util}</style></head><body><{shell} id=\"root\">{body}</{shell}><script>{CLIENT}</script></body></html>"
+  "<!doctype html><html lang=\"en\" data-theme=\"{theme}\"{fx} data-client=\"{rt.client}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title><style id=\"hx-style\" data-hash=\"{sheet_hash(rt.css)}\">{rt.css}</style><style id=\"hx-util\" data-hash=\"{sheet_hash(util)}\">{util}</style></head><body><{shell} id=\"root\">{body}</{shell}><script>{CLIENT}</script></body></html>"
 }
-fn theme_of(spec, model) = if spec.get("theme").is_missing() then "light" else do {
+# An app's theme for a model: "light" or "dark", which is all a page (`data-theme`, and the
+# frame's `theme`) can be given. Anything else the app's `theme` returns — another string, a
+# number, `missing` — or a `theme` that raises is an error naming it, handled where it is met
+# as a failing view is: at startup the app does not start, and in the loop the round's events
+# are undone and no frame is sent. Before, the value went to the page as it was: into the
+# frame, and unescaped into the page's `<html data-theme="…">`.
+fn theme_got(spec, model) = if spec.get("theme").is_missing() then {ok: true, value: "light"} else do {
   t = try (spec.theme)(model)
+  v = if t.ok then t.value else missing
+  if not t.ok then {ok: false, error: "the app's `theme` raised: {t.error}"}
+    else if type_of(v) == "String" and ["light", "dark"].contains(v) then {ok: true, value: v}
+    else {ok: false, error: "the app's `theme` returned {if type_of(v) == "String" then v.to_json() else "{v}"}, and a theme is \"light\" or \"dark\""}
+}
+# The theme of a model the loop has already accepted (a page load, a screen's hash). A model
+# whose theme fails never becomes the one on screen, so the fallback is never what is shown.
+fn theme_of(spec, model) = do {
+  t = theme_got(spec, model)
   if t.ok then t.value else "light"
+}
+# One screen of a model — its view and its theme — or why there is none, in the words a
+# recording keeps: the live loop and a replay both judge a screen with this.
+fn drawn_of(spec, model) = do {
+  v = try (spec.view)(model)
+  if not v.ok then {ok: false, error: "view failed: {v.error}"} else do {
+    t = theme_got(spec, model)
+    if t.ok then {ok: true, value: v.value} else {ok: false, error: t.error}
+  }
 }
 
 # --- The loop. ----------------------------------------------------------------------------
@@ -3711,11 +3771,16 @@ VIEWER_JS = """
 # the two were split and what an older Helix compares, so a session recorded here still replays
 # there. A replay of a session that has `tree` compares the screens by it and reports a changed
 # stylesheet as just that; one recorded before (only `screen`) is compared as it always was.
+# The hash of a stylesheet, wherever one is named by it: a frame's `css_hash`/`util_hash`, the
+# page's `<style data-hash>`, and the black box's `style`. One function, so a recorded screen's
+# `style` is the `css_hash` of the frame that showed it (docs/frames.md, "Stylesheets").
+fn sheet_hash(css) = sha256(css)
+
 fn screen_of(spec, tree, model, last_design) = do {
   html = render(tree)
   theme = theme_of(spec, model)
   css = css_with(spec, design_of(spec, model, last_design))
-  {screen: sha256("{html}\n{theme}\n{css}"), tree: sha256("{html}\n{theme}"), style: sha256(css)}
+  {screen: sha256("{html}\n{theme}\n{css}"), tree: sha256("{html}\n{theme}"), style: sheet_hash(css)}
 }
 
 # Whether a replayed screen `h` (a `screen_of`, or the text of a view that failed) is the
@@ -3771,9 +3836,9 @@ fn replay_session(spec) = do {
       },
       "view" => do {
         played = session_tape("play", i)
-        t = try (spec.view)(st.model)
+        t = drawn_of(spec, st.model)
         clean = session_tape("done")
-        h = if t.ok then screen_of(spec, t.value, st.model, st.design) else "view failed: {t.error}"
+        h = if t.ok then screen_of(spec, t.value, st.model, st.design) else t.error
         same = same_screen(h, e) and clean
         styled = restyled(h, e)
         k = st.screens + 1
@@ -3847,11 +3912,19 @@ fn viewer_page(spec, which, recorded, replayed, summary, out, startup) = do {
   "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title><style>{VIEWER_CSS}</style></head><body><script id=\"session\" type=\"application/json\">{json}</script><script>{VIEWER_JS}</script></body></html>"
 }
 
+# The version of the frame protocol (docs/frames.md, ADR 0069 D1), on every frame. A new top-
+# level field keeps it; a new operation, a field that changes meaning or one that goes is the
+# next version — and the page script's `FRAME_V`, and the checker in `tests/frames/check.rs`,
+# move with it.
+FRAME_VERSION = 1
+
 # A frame is the patch operations that bring a client's page up to date, and the theme.
 # JSON, because an SSE `data:` line cannot carry raw newlines.
+# A stylesheet rides with its SHA-256 (`css_hash`, `util_hash`), so a renderer that already has
+# that sheet — the page loaded with it, or an earlier frame sent it — skips re-reading it.
 fn frame(ops, theme, rt, restyled, acks = [], util = missing) = do {
-  f0 = if restyled then {ops: ops, theme: theme, css: rt.css, effects: rt.design.effects} else {ops: ops, theme: theme}
-  f = if util.is_missing() then f0 else {...f0, util: util}
+  f0 = if restyled then {v: FRAME_VERSION, ops: ops, theme: theme, css: rt.css, css_hash: sheet_hash(rt.css), effects: rt.design.effects} else {v: FRAME_VERSION, ops: ops, theme: theme}
+  f = if util.is_missing() then f0 else {...f0, util: util, util_hash: sheet_hash(util)}
   (if acks.count() == 0 then f else {...f, acks: acks}).to_json()
 }
 
@@ -3888,13 +3961,26 @@ fn unset_said(rt) = if (rt.get("unset") ?? []).count() == 0 then false else elog
 # A subscriber's FIRST frame carries the whole page around the view too — the stylesheet, the
 # title, and which client built it — because after a hot reload all three may have changed
 # and the page was loaded by the program before. A client older than this runtime reloads.
-fn first_frame(ops, theme, rt) = {ops: ops, theme: theme, css: rt.css, util: rt.util, effects: rt.design.effects, title: rt.title, client: rt.client}.to_json()
+# It also acknowledges the events of the round it was made in, as every other subscriber's
+# frame of that round does: "the first frame after `update` took an event lists its `seq`"
+# holds for a page that subscribed in the same round (a reconnect, a second tab) too.
+fn first_frame(ops, theme, rt, acks = []) = do {
+  # Both sheets are SENT on every first frame, hashes and all, though the subscriber may hold
+  # them already: a first frame is the whole of what a renderer needs, whatever it kept or lost
+  # (a page loaded by the previous run of a hot reload, a native renderer started again), and
+  # the hash is what spares it the work of reading a sheet it has (docs/frames.md).
+  f = {v: FRAME_VERSION, ops: ops, theme: theme, css: rt.css, css_hash: sheet_hash(rt.css), util: rt.util, util_hash: sheet_hash(rt.util), effects: rt.design.effects, title: rt.title, client: rt.client}
+  (if acks.count() == 0 then f else {...f, acks: acks}).to_json()
+}
 
 # `tree` is the view every current subscriber is showing. A change sends them its diff — and
 # nothing at all when the diff is empty, as a timer whose `update` changed nothing leaves it; a
 # client that has just subscribed gets the whole tree instead (`view_diff(missing, tree)`).
 fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
-  ready = l.wait(conns, sleep_ms(timers, clock_monotonic()))
+  # The streams are waited on too: one whose reader was slower than a frame keeps the rest of
+  # it in a backlog, which `wait` writes as soon as the reader makes room — without it, an idle
+  # app's last frame stayed half-delivered until it sent another.
+  ready = l.wait(conns.concat(streams), sleep_ms(timers, clock_monotonic()))
   fresh = l.accept_poll()
   live = if fresh.is_missing() then conns else conns.concat([fresh])
   st = live.reduce({model: model, rt: rt, keep: [], streams: [], changed: false, acks: []}, (s, c) => handle(spec, s, c))
@@ -3906,9 +3992,9 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
   # model goes back to what the screen shows — and the error is logged; the screen stays
   # consistent with the model, and the next event starts from there.
   began = if changed_now and TAPE == "record" then session_tape("begin") else ()
-  drawn = if changed_now then try (spec.view)(ticked) else {ok: true, value: tree}
-  taped = if changed_now and TAPE == "record" then session_tape("view", if drawn.ok then screen_of(spec, drawn.value, ticked, st.rt.design) else "view failed: {drawn.error}") else ()
-  logged_view = if drawn.ok then false else elog("view failed: {drawn.error}; the events that led to it were undone")
+  drawn = if changed_now then drawn_of(spec, ticked) else {ok: true, value: tree}
+  taped = if changed_now and TAPE == "record" then session_tape("view", if drawn.ok then screen_of(spec, drawn.value, ticked, st.rt.design) else drawn.error) else ()
+  logged_view = if drawn.ok then false else elog("{drawn.error}; the events that led to it were undone")
   ticked = if drawn.ok then ticked else model
   changed = changed_now and drawn.ok
   next = if changed then drawn.value else tree
@@ -3925,7 +4011,7 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
     streams.filter((s) => s.send(f))
   }
   first = if st.streams.count() == 0 then [] else do {
-    f = first_frame(view_diff(missing, next), theme, rt2)
+    f = first_frame(view_diff(missing, next), theme, rt2, st.acks)
     st.streams.filter((s) => s.send(f))
   }
   later = schedule(timers.map((x) => if x.due <= t then advance(x, t) else x), subs_of(spec, ticked), t)
@@ -4017,6 +4103,8 @@ export fn app(spec) = if stylesheet_of(spec) != "" and TAPE == "replay" then rep
 fn runtime(spec, port, generation) = do {
   d0 = design_of(spec, spec.init, missing)
   rt0 = {...session(port), dev: not generation.is_missing(), design: d0, css: css_with(spec, d0), title: "{spec.title}", client: sha256(CLIENT), known: {"": true}, util: "", sheet: stylesheet_of(spec), quiet: true}
+  t = theme_got(spec, spec.init)
+  checked = if t.ok then true else raise(t.error, "`theme: (m) => if m.dark then \"dark\" else \"light\"`")
   {...with_classes(rt0, (spec.view)(spec.init)).rt, quiet: false}
 }
 

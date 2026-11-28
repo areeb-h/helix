@@ -5057,6 +5057,983 @@ fn the_component_gallery_replays_identically_on_every_engine() {
     has(15, "<input id=\"dark\" role=\"switch\" data-change=\"theme\" type=\"checkbox\" name=\"dark\" checked=\"\">");
 }
 
+// --- The frame protocol (docs/frames.md, ADR 0069 D1). ------------------------------------------
+
+#[path = "frames/check.rs"]
+mod frames_check;
+
+/// An app served over its real wire and driven the way its page drives it: the link it printed
+/// traded for the session cookie, the page loaded, `/events` subscribed, and every event POSTed
+/// from the page's own origin. Nothing in the session is relaxed for the test.
+struct AppWire {
+    child: std::process::Child,
+    port: u16,
+    cookie: String,
+    page: String,
+    events: std::net::TcpStream,
+    buf: SseBuf,
+    log: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl Drop for AppWire {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A subscription's bytes as they arrive, read the way a renderer reads them: the response head,
+/// then SSE events. Each byte is searched once, so a frame of n bytes costs O(n) to read. (The
+/// first version searched the whole buffer again after every read — and for the head after the
+/// head was gone — which is O(n²): an unoptimised test binary took over a minute of its own CPU
+/// to read a 12 MB frame the app had long since delivered, and reported it as a stall.)
+struct SseBuf {
+    buf: Vec<u8>,
+    /// Whether the response head is still to come.
+    head: bool,
+    /// How much of `buf` is known to hold no separator.
+    seen: usize,
+}
+
+impl SseBuf {
+    fn new(head: bool) -> SseBuf {
+        SseBuf { buf: Vec::new(), head, seen: 0 }
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// The first `sep` in `buf` not yet searched, if any.
+    fn find(&mut self, sep: &[u8]) -> Option<usize> {
+        let from = self.seen.saturating_sub(sep.len() - 1);
+        match self.buf[from..].windows(sep.len()).position(|w| w == sep) {
+            Some(i) => Some(from + i),
+            None => {
+                self.seen = self.buf.len();
+                None
+            }
+        }
+    }
+
+    /// The response head, once it is whole.
+    fn head(&mut self) -> Option<String> {
+        if !self.head {
+            return None;
+        }
+        let h = self.find(b"\r\n\r\n")?;
+        let text = String::from_utf8_lossy(&self.buf[..h]).into_owned();
+        self.buf.drain(..h + 4);
+        self.seen = 0;
+        self.head = false;
+        Some(text)
+    }
+
+    /// The next complete SSE event (its `data:` lines joined), taken out.
+    fn event(&mut self) -> Option<String> {
+        if self.head {
+            return None;
+        }
+        let end = self.find(b"\n\n")?;
+        let event: Vec<u8> = self.buf.drain(..end + 2).collect();
+        self.seen = 0;
+        let text = String::from_utf8(event).expect("a frame is UTF-8");
+        let data: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+        Some(data.join("\n"))
+    }
+}
+
+/// What an app said on stderr, for a failure's message.
+fn said(log: &std::sync::Mutex<String>) -> String {
+    log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A request on a connection of its own, and the whole answer.
+fn wire_ask(port: u16, raw: &str) -> String {
+    use std::io::Read;
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the app has stopped");
+    s.set_read_timeout(Some(std::time::Duration::from_secs(120))).ok();
+    std::io::Write::write_all(&mut s, raw.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl AppWire {
+    fn start(args: &[&str], env: &[(&str, &str)]) -> AppWire {
+        use std::io::{BufRead, BufReader};
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_helix"));
+        cmd.current_dir(env!("CARGO_MANIFEST_DIR")).arg("run").args(args).stdout(Stdio::null()).stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("failed to spawn the app");
+        let mut lines = BufReader::new(child.stderr.take().unwrap());
+        let mut said = String::new();
+        let url = loop {
+            let mut line = String::new();
+            if lines.read_line(&mut line).unwrap_or(0) == 0 {
+                let _ = child.kill();
+                panic!("{args:?} {env:?} stopped before printing its link:\n{said}");
+            }
+            said.push_str(&line);
+            if let Some(u) = line.split_whitespace().find(|w| w.starts_with("http://127.0.0.1:") && w.contains("?token=")) {
+                break u.to_string();
+            }
+        };
+        // Whatever the app says after its link is kept for a failure's message, and read so a
+        // full pipe can never stall it.
+        let log = std::sync::Arc::new(std::sync::Mutex::new(said));
+        let sink = log.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while lines.read_line(&mut line).unwrap_or(0) > 0 {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push_str(&line);
+                line.clear();
+            }
+        });
+        let port: u16 = url["http://127.0.0.1:".len()..].split('/').next().unwrap().parse().unwrap();
+        let token = url.split("token=").nth(1).unwrap().to_string();
+        // The link trades its token for the cookie, and the page loads with it.
+        let traded = wire_ask(port, &format!("GET /?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        assert!(traded.starts_with("HTTP/1.1 303"), "{traded}");
+        let set = traded.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).expect("the session cookie");
+        let cookie = set.split(';').next().unwrap().to_string();
+        let page = wire_ask(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"));
+        assert!(page.starts_with("HTTP/1.1 200"), "{}", &page[..page.len().min(300)]);
+        let mut events = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the app has stopped");
+        let sub = format!("GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\n\r\n");
+        std::io::Write::write_all(&mut events, sub.as_bytes()).unwrap();
+        AppWire { child, port, cookie, page, events, buf: SseBuf::new(true), log }
+    }
+
+    fn ask(&self, raw: &str) -> String {
+        wire_ask(self.port, raw)
+    }
+
+    /// One event, as the page's `fetch('/event', …)` sends it. The 204 means it was taken; it is
+    /// applied, and its frame sent, in the same round of the app's loop.
+    fn post(&self, body: &str) {
+        let p = self.port;
+        let r = self.ask(&format!(
+            "POST /event HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\nOrigin: http://127.0.0.1:{p}\r\nSec-Fetch-Site: same-origin\r\n\
+             Content-Type: text/plain;charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.cookie,
+            body.len()
+        ));
+        assert!(r.starts_with("HTTP/1.1 204"), "{body}: {r}\n{}", said(&self.log));
+    }
+
+    /// Read `s` into `buf` until it holds a whole SSE event after the response head.
+    fn first_event(s: &mut std::net::TcpStream, buf: &mut SseBuf, log: &std::sync::Mutex<String>) -> String {
+        use std::io::Read;
+        s.set_read_timeout(Some(std::time::Duration::from_millis(200))).ok();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut chunk = [0u8; 65536];
+        loop {
+            if let Some(text) = buf.head() {
+                assert!(text.starts_with("HTTP/1.1 200") && text.contains("Content-Type: text/event-stream"), "{text}");
+            }
+            if let Some(first) = buf.event() {
+                return first;
+            }
+            assert!(std::time::Instant::now() < end, "no frame within two minutes\n{}", said(log));
+            match s.read(&mut chunk) {
+                Ok(0) => panic!("the subscription closed\n{}", said(log)),
+                Ok(n) => buf.extend(&chunk[..n]),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// The subscription's first frame: the whole screen.
+    fn subscribed(&mut self) -> String {
+        Self::first_event(&mut self.events, &mut self.buf, &self.log)
+    }
+
+    /// A NEW subscription's first frame — the app's screen as it now is — read and dropped. It
+    /// is sent in a later round of the loop than the event posted before it, so once it is here
+    /// every frame of that event is already on the main subscription's socket.
+    fn probe(&self) -> String {
+        let p = self.port;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", p)).expect("the app has stopped");
+        let sub = format!("GET /events HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\nAccept: text/event-stream\r\n\r\n", self.cookie);
+        std::io::Write::write_all(&mut s, sub.as_bytes()).unwrap();
+        Self::first_event(&mut s, &mut SseBuf::new(true), &self.log)
+    }
+
+    /// The frames waiting on the main subscription.
+    fn frames(&mut self) -> Vec<String> {
+        use std::io::Read;
+        self.events.set_nonblocking(true).unwrap();
+        let mut chunk = [0u8; 65536];
+        loop {
+            match self.events.read(&mut chunk) {
+                Ok(0) => panic!("the subscription closed\n{}", said(&self.log)),
+                Ok(n) => self.buf.extend(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        self.events.set_nonblocking(false).unwrap();
+        std::iter::from_fn(|| self.buf.event()).collect()
+    }
+}
+
+/// Everything the wire carried in one driven session.
+#[derive(PartialEq)]
+struct FrameSession {
+    /// The main subscription's frames, in order, from its first.
+    frames: Vec<String>,
+    /// How many of `frames` each event produced.
+    per_event: Vec<usize>,
+    /// After each event, a new subscriber's first frame: the screen the frames must have built.
+    probes: Vec<String>,
+    /// The `data-client` the page was served with.
+    client: String,
+}
+
+fn frame_session(args: &[&str], env: &[(&str, &str)], events: &[String]) -> FrameSession {
+    let mut w = AppWire::start(args, env);
+    let client = w.page.split("data-client=\"").nth(1).and_then(|s| s.split('"').next()).expect("the page names its client").to_string();
+    let mut frames = vec![w.subscribed()];
+    let (mut per_event, mut probes) = (Vec::new(), Vec::new());
+    for e in events {
+        w.post(e);
+        probes.push(w.probe());
+        let got = w.frames();
+        per_event.push(got.len());
+        frames.extend(got);
+    }
+    FrameSession { frames, per_event, probes, client }
+}
+
+/// Check a session against the spec: every frame in order through one mirror of the tree, and
+/// after each event the mirror must BE the app's screen (a new subscriber's whole tree).
+fn check_frame_session(app: &str, events: &[String], s: &FrameSession) {
+    use frames_check::Stream;
+    let mut main = Stream::new();
+    main.take(&s.frames[0]).unwrap_or_else(|e| panic!("{app}: {e}\n{}", s.frames[0]));
+    let first: serde_json::Value = serde_json::from_str(&s.frames[0]).unwrap();
+    assert_eq!(first["client"].as_str(), Some(s.client.as_str()), "{app}: the first frame names the client that served the page");
+    let mut at = 1;
+    for (i, e) in events.iter().enumerate() {
+        for f in &s.frames[at..at + s.per_event[i]] {
+            main.take(f).unwrap_or_else(|err| panic!("{app}, after event #{i} {e}: {err}"));
+        }
+        at += s.per_event[i];
+        let mut fresh = Stream::new();
+        fresh.take(&s.probes[i]).unwrap_or_else(|err| panic!("{app}, a subscriber after event #{i} {e}: {err}"));
+        let (built, shown) = (main.tree().unwrap(), fresh.tree().unwrap());
+        assert!(built.same(shown), "{app}: after event #{i} {e}, the frames built a tree that is not the app's screen\nbuilt: {built:?}\nshown: {shown:?}");
+    }
+}
+
+/// The same session on the three engines, byte for byte; returns the JIT's.
+fn frames_on_every_engine(app: &str, run: impl Fn(&[(&str, &str)]) -> FrameSession) -> FrameSession {
+    let jit = run(&[]);
+    for env in [&[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+        let other = run(env);
+        if other != jit {
+            let first = jit.frames.iter().zip(&other.frames).position(|(a, b)| a != b);
+            panic!(
+                "{app}: {env:?} sent other frames than the JIT: {} and {} frames, per event {:?} and {:?}; the first that differs is #{first:?}{}",
+                jit.frames.len(),
+                other.frames.len(),
+                jit.per_event,
+                other.per_event,
+                if jit.probes != other.probes { "; the screens differ too" } else { "" },
+            );
+        }
+    }
+    jit
+}
+
+fn event(v: serde_json::Value) -> String {
+    v.to_string()
+}
+
+/// What `the_frame_protocol_is_pinned_per_version` holds each version's accepted set to. A
+/// version, once pinned, is never re-pinned except to ADD a top-level field (see that test).
+const FRAME_PROTOCOL_PINS: &[(i64, &str)] = &[(1, "f9154cfc7525713ee131011a2f253e6f9539e0ffd02010924267fbf007ce2692")];
+
+/// The protocol's accepted set is one source (`tests/frames/check.rs`), pinned per version. A
+/// change to what a version accepts that does not come with a new version fails here, saying
+/// which change needs which step; and the runtime, the page script and `docs/frames.md` must
+/// all be at the newest version, with exactly its operations.
+#[test]
+fn the_frame_protocol_is_pinned_per_version() {
+    use frames_check::{VERSIONS, canonical, current, digest};
+    assert_eq!(FRAME_PROTOCOL_PINS.len(), VERSIONS.len(), "every version of the frame protocol is pinned, and only those");
+    for (spec, &(v, pin)) in VERSIONS.iter().zip(FRAME_PROTOCOL_PINS) {
+        assert_eq!(spec.v, v, "pins are in the order of VERSIONS");
+        let now = digest(spec);
+        assert!(
+            now == pin,
+            "what version {v} of the frame protocol accepts has changed, and its version has not.\n\
+             - If the change only ADDS a top-level frame field or a runtime hook, it is compatible (a consumer ignores fields \
+             it does not know, and leaves a hook it does not know inert): document it in docs/frames.md and re-pin version {v} \
+             to \"{now}\".\n\
+             - Anything else (a new kind of operation, an operation's fields, a field's type, presence or meaning, a removal) \
+             is version {next}: keep version {v} as it was, add version {next} to VERSIONS in tests/frames/check.rs, send it \
+             (FRAME_VERSION and the page script's FRAME_V in std/ui.helix), document it in docs/frames.md, and pin it.\n\
+             What version {v} accepts now:\n{}",
+            canonical(spec),
+            next = v + 1,
+        );
+    }
+    let v = current().v;
+    let ui = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/std/ui.helix")).unwrap();
+    assert!(ui.contains(&format!("\nFRAME_VERSION = {v}\n")), "the runtime sends version {v}");
+    assert!(ui.contains(&format!("const FRAME_V = {v};")), "the page script reads version {v}");
+    let ops = ui.split("const OPS = [").nth(1).and_then(|s| s.split("];").next()).expect("the page script lists the operations it knows");
+    let mut page: Vec<&str> = ops.split(',').map(|o| o.trim().trim_matches('\'')).collect();
+    let mut spec: Vec<&str> = current().ops.iter().map(|o| o.kind).collect();
+    page.sort();
+    spec.sort();
+    assert_eq!(page, spec, "the page script knows exactly the operations of version {v}");
+    let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/frames.md")).unwrap();
+    assert!(doc.contains(&format!("## Version {v}")), "docs/frames.md specifies version {v}");
+    for name in current().fields.iter().map(|f| f.name).chain(current().ops.iter().map(|o| o.kind)).chain(current().hooks.iter().copied()) {
+        assert!(doc.contains(&format!("`{name}`")), "docs/frames.md does not specify `{name}`");
+    }
+    // The runtime hooks are the whole of what the page script gives behaviour to: it honours
+    // every hook of the version, reads no other attribute but its own document's, and finds
+    // nothing by a class name but its own `hx-` ones — std.ui's classes are styling, and a view
+    // that is not std.ui's gets the same behaviour from the same documented attributes.
+    let client = ui.split("CLIENT = \"\"\"").nth(1).and_then(|c| c.split("\n\"\"\"").next()).expect("the page script");
+    let (read, classes) = page_script_reads(client);
+    for h in &read {
+        assert!(
+            current().hooks.contains(&h.as_str()) || frames_check::PAGE_OWN.contains(&h.as_str()),
+            "the page script reads `{h}`, which is not a runtime hook of version {v}: list it in VERSIONS' hooks \
+             (tests/frames/check.rs) and in docs/frames.md, and re-pin (a new hook is compatible within a version)"
+        );
+    }
+    for h in current().hooks {
+        assert!(read.contains(*h) || client.contains(&format!("[{h}]")), "the page script does not honour the hook `{h}`");
+    }
+    // Every attribute the page reads is RESERVED in src/view.rs's RUNTIME_DATA, so a view's
+    // `data:` (and markup's `data-…`) can never set one: a design system's variant never becomes
+    // behaviour.
+    let view = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs")).unwrap();
+    let reserved = view.split("const RUNTIME_DATA").nth(1).and_then(|r| r.split("];").next()).expect("RUNTIME_DATA in src/view.rs");
+    for h in read.iter().map(String::as_str).chain(current().hooks.iter().copied()).filter(|h| h.starts_with("data-")) {
+        assert!(reserved.contains(&format!("(\"{}\",", &h[5..])), "`{h}` is read by the page script but not reserved in RUNTIME_DATA (src/view.rs)");
+    }
+    let foreign: Vec<&String> = classes.iter().filter(|c| !c.starts_with("hx-")).collect();
+    assert!(foreign.is_empty(), "the page script finds nodes by std.ui's class names {foreign:?}: behaviour must hang on a documented hook");
+}
+
+/// The data attributes the page script reads (from `data-…` in its selectors and strings, and
+/// `dataset.…`), and the class names it looks nodes up by (`.name` in a selector, and
+/// `classList.contains`).
+fn page_script_reads(client: &str) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
+    let mut read = std::collections::BTreeSet::new();
+    let b = client.as_bytes();
+    let word = |i: usize| -> String { client[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect() };
+    for (i, _) in client.match_indices("data-") {
+        if i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'-') {
+            let w = word(i);
+            if w.len() > 5 && !w.ends_with('-') {
+                read.insert(w);
+            }
+        }
+    }
+    for (i, _) in client.match_indices("dataset.") {
+        let name: String = client[i + 8..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        let kebab: String = name.chars().flat_map(|c| if c.is_ascii_uppercase() { vec!['-', c.to_ascii_lowercase()] } else { vec![c] }).collect();
+        read.insert(format!("data-{kebab}"));
+    }
+    let mut classes = std::collections::BTreeSet::new();
+    for call in ["querySelector(", "querySelectorAll(", "closest(", "matches(", "classList.contains("] {
+        for (i, _) in client.match_indices(call) {
+            let rest = &client[i + call.len()..];
+            let Some(q) = rest.chars().next().filter(|c| matches!(c, '\'' | '"' | '`')) else { continue };
+            let lit: String = rest[1..].chars().take_while(|c| *c != q).collect();
+            if call == "classList.contains(" {
+                classes.insert(lit);
+                continue;
+            }
+            // Outside `[…]` and `"…"`, a `.` followed by a name is a class.
+            let (mut depth, lb) = (0, lit.as_bytes());
+            for (j, &c) in lb.iter().enumerate() {
+                match c {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    b'.' if depth == 0 && lb.get(j + 1).is_some_and(|n| n.is_ascii_alphabetic()) && (j == 0 || !lb[j - 1].is_ascii_alphanumeric()) => {
+                        classes.insert(lit[j + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (read, classes)
+}
+
+/// The checker refuses what a renderer could not apply, and names it.
+#[test]
+fn the_frame_checker_refuses_what_a_renderer_could_not_apply() {
+    use frames_check::Stream;
+    let hash = "0".repeat(64);
+    // The SHA-256 of "".
+    const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let first = format!(
+        r#"{{"v":1,"ops":[{{"op":"replace","path":[],"node":["ul",[["class","a"]],[["li",[],["x"]],["li",[],["y"]]]]}}],"theme":"light","css":"","css_hash":"{EMPTY}","util":"","util_hash":"{EMPTY}","effects":"auto","title":"T","client":"{hash}"}}"#
+    );
+    let after = |next: &str| -> Result<(), String> {
+        let mut s = Stream::new();
+        s.take(&first).expect("a good first frame");
+        s.take(next)
+    };
+    let fails = |next: &str, why: &str| match after(next) {
+        Ok(()) => panic!("accepted {next}"),
+        Err(e) => assert!(e.contains(why), "{next}: {e}"),
+    };
+    // Good: a move, an insert at the end, attributes, text — applied in order, each against the
+    // children as they stand after the one before.
+    after(r#"{"v":1,"theme":"dark","ops":[{"op":"move","path":[],"from":1,"to":0},{"op":"insert","path":[],"at":2,"node":"z"},{"op":"text","path":[0,0],"text":"Y"},{"op":"attrs","path":[],"set":[["id","u"]],"remove":["class"]},{"op":"remove","path":[],"at":2}],"acks":["f1:1"]}"#).unwrap();
+    fails(r#"{"ops":[],"theme":"light"}"#, "no `v`");
+    fails(r#"{"v":2,"ops":[],"theme":"light"}"#, "version 2 is not one this checker knows");
+    fails(r#"{"v":1,"ops":[{"op":"swap","path":[]}],"theme":"light"}"#, "`swap` is not an operation of version 1");
+    fails(r#"{"v":1,"ops":[],"theme":"light","layout":{}}"#, "`layout` is not a field of version 1");
+    fails(r#"{"v":1,"ops":[]}"#, "no `theme`");
+    fails(r#"{"v":1,"ops":[{"op":"text","path":[5,0],"text":"q"}],"theme":"light"}"#, "names no node");
+    fails(r#"{"v":1,"ops":[{"op":"text","path":[0],"text":"q"}],"theme":"light"}"#, "`text` on <li>");
+    fails(r#"{"v":1,"ops":[{"op":"insert","path":[],"at":3,"node":"q"}],"theme":"light"}"#, "past the end");
+    fails(r#"{"v":1,"ops":[{"op":"remove","path":[],"at":0},{"op":"remove","path":[],"at":1}],"theme":"light"}"#, "no child 1 to remove");
+    fails(r#"{"v":1,"ops":[{"op":"move","path":[],"from":0,"to":2}],"theme":"light"}"#, "past the end");
+    fails(r#"{"v":1,"ops":[{"op":"attrs","path":[],"set":[],"remove":["id"]}],"theme":"light"}"#, "no `id` to remove");
+    fails(r#"{"v":1,"ops":[{"op":"remove","path":[],"at":0,"node":"x"}],"theme":"light"}"#, "`node` is not a field of `remove`");
+    fails(r#"{"v":1,"ops":[{"op":"insert","path":[],"at":0,"node":["script",[],[]]}],"theme":"light"}"#, "not a tag a view may hold");
+    fails(r#"{"v":1,"ops":[{"op":"attrs","path":[],"set":[["onclick","x"]],"remove":[]}],"theme":"light"}"#, "not an attribute a view may hold");
+    fails(r#"{"v":1,"ops":[{"op":"insert","path":[],"at":0,"node":["a",[["href","JavaScript:x"]],[]]}],"theme":"light"}"#, "runs script");
+    fails(r#"{"v":1,"ops":[],"theme":"light","acks":["x"],"util":5}"#, "`util` is not Str");
+    fails(r#"{"v":1,"ops":[],"theme":"sepia"}"#, "`theme` is not OneOf");
+    // A stylesheet comes with its hash, and the hash is the sheet's.
+    fails(r#"{"v":1,"ops":[],"theme":"light","css":"p {}"}"#, "`css` and `css_hash` come together");
+    fails(&format!(r#"{{"v":1,"ops":[],"theme":"light","util":"p {{}}","util_hash":"{EMPTY}"}}"#), "`util_hash` is not the SHA-256 of `util`");
+    fails(r#"{"v":1,"ops":[{"op":"insert","path":[],"at":0,"node":["p",[["id","a"],["ID","b"]],[]]}],"theme":"light"}"#, "the attribute `ID` twice");
+    fails(r#"{"v":1,"ops":[{"op":"attrs","path":[],"set":[["CLASS","b"]],"remove":[]}],"theme":"light"}"#, "a second `class`");
+    // A subscriber's first frame may acknowledge the round it was made in.
+    let mut s = Stream::new();
+    s.take(&first.replace(r#""theme":"light""#, r#""theme":"light","acks":["f1:1"]"#)).unwrap();
+    // A subscription begins with its whole screen and the page around it.
+    let mut s = Stream::new();
+    let e = s.take(r#"{"v":1,"ops":[{"op":"replace","path":[],"node":"x"}],"theme":"light"}"#).unwrap_err();
+    assert!(e.contains("frame #0") && e.contains("no `css`, which a first frame carries"), "{e}");
+    let mut s = Stream::new();
+    let e = s.take(&format!(r#"{{"v":1,"ops":[],"theme":"light","css":"","css_hash":"{EMPTY}","util":"","util_hash":"{EMPTY}","effects":"auto","title":"T","client":"x"}}"#)).unwrap_err();
+    assert!(e.contains("`client` is not Hash"), "{e}");
+}
+
+/// The stopwatch over its real wire, on every engine: every frame passes the checker and builds
+/// the app's screen, and the stream is the published fixture `tests/frames/stopwatch.frames.jsonl`
+/// byte for byte — what a native renderer's tests read, so both sides test against the same
+/// bytes. A change to what the stopwatch's frames carry shows in that file's diff; after an
+/// intentional one, rewrite it with `UPDATE_FRAMES=1 cargo test stopwatch_frames`.
+///
+/// Time is an event: the session posts its ticks itself. Its one real timer runs between
+/// `start` and `stop`, and its first tick only sets the clock, so a frame no posted tick
+/// explains means the loop was slow enough for a second tick: the session is run again (and
+/// fails if it never once runs clean).
+#[test]
+fn stopwatch_frames_conform_on_every_engine_and_match_the_fixture() {
+    use serde_json::json;
+    let click = |msg: &str| event(json!({"msg": msg, "value": null, "mods": ""}));
+    let tick = |t: f64| event(json!({"msg": "tick", "value": t}));
+    let events = vec![
+        click("start"),
+        click("stop"),
+        click("reset"),
+        tick(1000.0),
+        tick(1001.25),
+        click("lap"),
+        tick(1062.5),
+        click("lap"),
+        click("reset"),
+    ];
+    let clocks = ["00:00.00", "00:01.25", "01:02.50"];
+    // Every `mm:ss.cc` a session's frames show.
+    let shown = |s: &FrameSession| -> Vec<String> {
+        let all = s.frames.concat();
+        let b = all.as_bytes();
+        (0..b.len().saturating_sub(7))
+            .filter(|&i| {
+                let w = &b[i..i + 8];
+                w[2] == b':' && w[5] == b'.' && [0, 1, 3, 4, 6, 7].iter().all(|&j| w[j].is_ascii_digit())
+            })
+            .map(|i| all[i..i + 8].to_string())
+            .collect()
+    };
+    let s = frames_on_every_engine("the stopwatch", |env| {
+        for _ in 0..6 {
+            let s = frame_session(&["examples/apps/stopwatch.helix", "--port", "18961"], env, &events);
+            if shown(&s).iter().all(|c| clocks.contains(&c.as_str())) {
+                return s;
+            }
+        }
+        panic!("{env:?}: the stopwatch's real timer ticked twice before `stop` in six runs");
+    });
+    check_frame_session("the stopwatch", &events, &s);
+    // What the session shows: a start and a stop, laps inserted one at a time at the top, and a
+    // reset that removes them. `reset` after `stop` and the first tick change nothing on the
+    // screen, so they send nothing.
+    assert_eq!(s.per_event, [1, 1, 0, 0, 1, 1, 1, 1, 1], "frames per event");
+    let ops = |i: usize| -> Vec<String> {
+        let f: serde_json::Value = serde_json::from_str(&s.frames[i]).unwrap();
+        f["ops"].as_array().unwrap().iter().map(|o| o["op"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(ops(0), ["replace"]);
+    assert!(ops(1).contains(&"attrs".to_string()) && ops(1).contains(&"text".to_string()), "{:?}", ops(1));
+    assert_eq!(ops(4), ["insert"], "a lap is one insert");
+    assert_eq!(ops(6), ["insert"]);
+    assert!(ops(7).iter().filter(|o| *o == "remove").count() == 2, "{:?}", ops(7));
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames/stopwatch.frames.jsonl");
+    let jsonl = s.frames.iter().map(|f| format!("{f}\n")).collect::<String>();
+    if std::env::var("UPDATE_FRAMES").is_ok() {
+        std::fs::write(&fixture, &jsonl).unwrap();
+    }
+    let published = std::fs::read_to_string(&fixture).expect("tests/frames/stopwatch.frames.jsonl (UPDATE_FRAMES=1 writes it)");
+    if published != jsonl {
+        let line = published.lines().zip(jsonl.lines()).position(|(a, b)| a != b);
+        panic!(
+            "the stopwatch's frames are not the published fixture (first different line: {line:?}; {} lines published, {} sent). \
+             A native renderer's tests read that file: if the change is intended, rewrite it with UPDATE_FRAMES=1 and say so; \
+             a change that breaks a renderer is a new version of the protocol (docs/frames.md)",
+            published.lines().count(),
+            jsonl.lines().count()
+        );
+    }
+}
+
+/// The component gallery over its real wire, on every engine, with the events its page sends —
+/// fields with their `seq`, gestures with theirs, a resize, a drag, a drop, a design change that
+/// restyles the page: every frame passes the checker, builds the app's screen, and is the same
+/// on the three engines. Each toast is dismissed as soon as it shows, so its real one-second
+/// timer only ever stamps it, which changes nothing on the screen.
+#[test]
+fn gallery_frames_conform_on_every_engine() {
+    use serde_json::json;
+    let click = |msg: &str, value: serde_json::Value| event(json!({"msg": msg, "value": value, "mods": ""}));
+    let field = |msg: &str, value: serde_json::Value, n: u32| event(json!({"msg": msg, "value": value, "seq": format!("ftab0001:{n}")}));
+    let gesture = |mut ev: serde_json::Value, n: u32| {
+        ev["seq"] = json!(format!("tab0001:{n}"));
+        event(ev)
+    };
+    let events = vec![
+        event(json!({"msg": "submit", "value": {"name": "", "email": ""}})),
+        field("name", json!("A"), 1),
+        field("name", json!("Ada"), 2),
+        field("email", json!("ada@example.com"), 3),
+        field("agree", json!(true), 4),
+        event(json!({"msg": "submit", "value": {"name": "Ada", "email": "ada@example.com", "agree": "on"}})),
+        click("dismiss", json!("1")),
+        click("menu", json!(null)),
+        click("pick", json!("Archive")),
+        click("dismiss", json!("2")),
+        click("open-dialog", json!(null)),
+        click("confirm", json!(null)),
+        click("dismiss", json!("3")),
+        click("tab", json!("preferences")),
+        field("volume", json!(75), 5),
+        event(json!({"msg": "scroll", "value": 36000})),
+        click("reshuffle", json!(null)),
+        click("material", json!("glass")),
+        click("shape", json!("round")),
+        field("theme", json!(true), 6),
+        event(json!({"msg": "split", "value": 300, "done": true})),
+        gesture(json!({"msg": "order", "value": {"key": "test", "from": 2, "to": 0}}), 1),
+        gesture(json!({"msg": "order", "value": {"key": "nope", "from": 0, "to": 3}}), 2),
+        click("tree-toggle", json!("docs")),
+        click("tree-select", json!("docs/guide.md")),
+        click("section", json!("gestures")),
+        click("pop", json!(null)),
+        click("open-mail", json!("1")),
+        click("album", json!("2")),
+        gesture(json!({"msg": "mail-back", "value": null, "drag": {"dx": 140, "dy": 0, "vx": 900, "vy": 0}}), 3),
+        click("album-close", json!(null)),
+        gesture(json!({"msg": "swipe", "value": "n2", "drag": {"dx": -120, "dy": 0, "vx": -400, "vy": 0}}), 4),
+        gesture(json!({"msg": "card", "value": {"key": "c1", "from": 0, "to": 1, "from_list": "todo", "to_list": "doing"}}), 5),
+        gesture(json!({"msg": "bin", "value": "bin", "dropped": "c4"}), 6),
+        click("bell", json!(null)),
+        click("pick-item", json!(2)),
+        click("remove", json!(null)),
+        click("restore", json!("2")),
+        click("material", json!("tonal")),
+        field("theme", json!(false), 7),
+    ];
+    let s = frames_on_every_engine("the gallery", |env| frame_session(&["examples/apps/gallery.helix", "--port", "18962"], env, &events));
+    check_frame_session("the gallery", &events, &s);
+    let frames: Vec<serde_json::Value> = s.frames.iter().map(|f| serde_json::from_str(f).unwrap()).collect();
+    let kinds: std::collections::BTreeSet<&str> = frames.iter().flat_map(|f| f["ops"].as_array().unwrap()).map(|o| o["op"].as_str().unwrap()).collect();
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), ["attrs", "insert", "move", "remove", "replace", "text"], "the session uses every operation");
+    // Each edit and each gesture is acknowledged by the first frame after it — the stale reorder,
+    // which changes nothing, by a frame with no operations at all.
+    let acks: Vec<&str> = frames.iter().filter_map(|f| f.get("acks")).flat_map(|a| a.as_array().unwrap()).map(|a| a.as_str().unwrap()).collect();
+    let mut sent: Vec<String> = (1..=7).map(|n| format!("ftab0001:{n}")).chain((1..=6).map(|n| format!("tab0001:{n}"))).collect();
+    sent.sort();
+    let mut got: Vec<String> = acks.iter().map(|a| a.to_string()).collect();
+    got.sort();
+    assert_eq!(got, sent, "every seq is acknowledged once");
+    assert!(frames.iter().any(|f| f.get("acks").is_some() && f["ops"].as_array().unwrap().is_empty()), "an answer that changes nothing is still sent");
+    // A design that changes restyles the page: its stylesheet and effects ride on the frame.
+    assert!(frames[1..].iter().any(|f| f.get("css").is_some() && f.get("effects").is_some()), "a restyle carries the stylesheet");
+    assert!(frames[1..].iter().any(|f| f["theme"] == "dark"), "the theme follows the model");
+}
+
+/// The file manager over its real wire, on every engine, confined to a folder of its own (read-
+/// only, every time on it fixed and old so the screen does not depend on the day): browsing,
+/// previews, search with its `seq`s, the grid, the palette, a context menu, hidden files and the
+/// sidebar tree. Every frame passes the checker, builds the app's screen, and is the same on the
+/// three engines.
+#[test]
+fn file_manager_frames_conform_on_every_engine() {
+    use serde_json::json;
+    use std::fs;
+    let base = std::env::temp_dir().join(format!("helix_frames_files_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = base.join("root");
+    for d in ["Notes", "Photos", "Reports"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    fs::write(root.join("Notes/plan.md"), "# Plan\n\n- ship it\n").unwrap();
+    fs::write(root.join("Notes/ideas.txt"), "a\nb\n").unwrap();
+    fs::write(root.join("Reports/revenue.csv"), "region,revenue\nNorth,1200\nSouth,980\n").unwrap();
+    fs::write(root.join("readme.txt"), "hello").unwrap();
+    fs::write(root.join(".hidden-note"), "hidden").unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_923_200);
+    for p in ["Notes/plan.md", "Notes/ideas.txt", "Reports/revenue.csv", "readme.txt", ".hidden-note", "Notes", "Photos", "Reports", ""] {
+        fs::File::open(root.join(p)).unwrap().set_modified(old).unwrap();
+    }
+    let click = |msg: &str, value: serde_json::Value| event(json!({"msg": msg, "value": value, "mods": ""}));
+    let key = |chord: &str| event(json!({"msg": "key", "value": chord}));
+    let field = |msg: &str, value: &str, n: u32| event(json!({"msg": msg, "value": value, "seq": format!("ftab0002:{n}")}));
+    let events = vec![
+        click("sel", json!("readme.txt")),
+        event(json!({"msg": "open", "value": "Notes", "mods": ""})),
+        click("sel", json!("plan.md")),
+        key("ArrowDown"),
+        key("Backspace"),
+        field("query", "re", 1),
+        field("query", "", 2),
+        click("view", json!("grid")),
+        click("sel", json!("Reports")),
+        click("view", json!("list")),
+        key("Ctrl+K"),
+        field("palette-query", "no", 3),
+        event(json!({"msg": "palette-key", "value": "ArrowDown"})),
+        click("palette-close", json!(null)),
+        event(json!({"msg": "ctx", "value": {"value": "readme.txt", "x": 120, "y": 200}, "mods": ""})),
+        click("close-ctx", json!(null)),
+        key("Ctrl+H"),
+        click("tree-toggle", json!("Notes")),
+        click("tree-select", json!("Reports")),
+        click("sel", json!("revenue.csv")),
+        click("crumb", json!("0")),
+        event(json!({"msg": "side", "value": 300, "done": true})),
+        click("menu", json!(null)),
+        click("menu", json!(null)),
+        click("open", json!("../outside")),
+        key("End"),
+        key("Home"),
+    ];
+    let r = root.to_str().unwrap();
+    let s = frames_on_every_engine("the file manager", |env| frame_session(&["examples/apps/files.helix", "--root", r, "--port", "18963"], env, &events));
+    check_frame_session("the file manager", &events, &s);
+    assert!(s.per_event.iter().filter(|&&n| n > 0).count() >= 20, "the session changes the screen: {:?}", s.per_event);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 5, "a read-only session changed the folder");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// An app of its own for a wire test: `body` after `import std.ui`, in a fresh folder.
+fn wire_app(tag: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("helix_wire_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.helix");
+    std::fs::write(&app, format!("import std.ui\n{body}")).unwrap();
+    (dir, app)
+}
+
+const WIRE_ENGINES: [&[(&str, &str)]; 3] = [&[], &[("HELIX_NOJIT", "1")], &[("HELIX_NOVM", "1")]];
+
+/// A frame larger than its reader's socket buffers arrives WHOLE, with nothing sent after it.
+/// `send` writes what the kernel takes and keeps the rest; only the next `send` used to write
+/// that rest, and the loop's `wait` never woke for it, so an idle app's last frame stayed
+/// half-delivered for as long as the app had nothing new to say. Here the reader does not read
+/// at first and then reads slowly, and the screen must arrive in full though the app never
+/// sends again: 6 MB, where the rest used to wait for a frame that never came, and 12 MB, which
+/// used to be refused outright (the backlog was judged with the frame in it, so one frame past
+/// 4 MiB dropped a reader that was keeping up).
+#[test]
+fn a_frame_larger_than_its_readers_buffers_arrives_whole_without_another() {
+    use std::io::Read;
+    let (dir, app) = wire_app(
+        "big",
+        "fn main(size: Int = 6000000) = do {\n\
+           big = \"x\".repeat(size)\n\
+           ui.app({title: \"Big\", init: 0, update: (m, e) => m + 1, view: (m) => <div><p>{m}</p><pre>{big}</pre></div>, port: 18966})\n\
+         }\n",
+    );
+    for (env, size) in WIRE_ENGINES.iter().flat_map(|e| [(*e, 6_000_000usize), (*e, 12_000_000)]) {
+        let n = size.to_string();
+        let mut w = AppWire::start(&[app.to_str().unwrap(), "--size", &n], env);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        w.events.set_read_timeout(Some(std::time::Duration::from_millis(200))).ok();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut chunk = [0u8; 16384];
+        let frame = loop {
+            let _ = w.buf.head();
+            if let Some(f) = w.buf.event() {
+                break f;
+            }
+            assert!(std::time::Instant::now() < end, "{env:?} {size}: {} bytes of the first frame arrived, and no more\n{}", w.buf.len(), said(&w.log));
+            match w.events.read(&mut chunk) {
+                Ok(0) => panic!("{env:?} {size}: the subscription was closed after {} bytes\n{}", w.buf.len(), said(&w.log)),
+                Ok(n) => {
+                    w.buf.extend(&chunk[..n]);
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                }
+                Err(_) => {}
+            }
+        };
+        assert!(frame.len() > size, "{env:?} {size}: {}", frame.len());
+        let mut s = frames_check::Stream::new();
+        s.take(&frame).unwrap_or_else(|e| panic!("{env:?}: {e}"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A subscriber that does not read is not kept forever at the app's expense: once more than
+/// 4 MiB of earlier frames are waiting for it when the next is sent, its socket is closed — so
+/// what it is owed never grows past that, plus the frame being written and what the kernel's
+/// buffers hold — and the app goes on serving; the page reconnects and is sent the whole screen.
+#[test]
+fn a_subscriber_too_far_behind_is_dropped_and_comes_back() {
+    use std::io::Read;
+    // A 1 MB text that changes every 50 ms.
+    let (dir, app) = wire_app(
+        "behind",
+        "fn view(m) = <div><p>{m}</p><pre>{\"x{m % 10}\".repeat(500000)}</pre></div>\n\
+         ui.app({title: \"Behind\", init: 0, update: (m, e) => m + 1, view: view, subscriptions: (m) => [ui.every(50, \"tick\")], port: 18967})\n",
+    );
+    let wmem: usize = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_wmem").ok().and_then(|t| t.split_whitespace().nth(2)?.parse().ok()).unwrap_or(4 << 20);
+    let rmem: usize = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_rmem").ok().and_then(|t| t.split_whitespace().nth(1)?.parse().ok()).unwrap_or(128 << 10);
+    // The cap, the frame being written (1 MB and its framing), and the two sockets' buffers.
+    let most = (4 << 20) + (1 << 20) + 4096 + wmem + 2 * rmem;
+    for env in WIRE_ENGINES {
+        let mut w = AppWire::start(&[app.to_str().unwrap()], env);
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        w.events.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
+        let mut got = w.buf.len();
+        let mut chunk = [0u8; 65536];
+        loop {
+            match w.events.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                Err(e) => panic!("{env:?}: after {got} bytes the subscription was neither sending nor closed: {e}"),
+            }
+            assert!(got <= most, "{env:?}: {got} bytes, and still sending to a reader that never read (at most {most} were owed)");
+        }
+        // Still serving, and the page that comes back is sent the whole screen.
+        let back = w.probe();
+        frames_check::Stream::new().take(&back).unwrap_or_else(|e| panic!("{env:?}: {e}"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A theme is "light" or "dark" — what the page's stylesheet and `data-theme` know. Anything
+/// else an app's `theme` gives, or a `theme` that raises, is refused where it is met, as a
+/// failing view is: in the loop the round's events are undone, the error is logged naming
+/// `theme` and the value, and no frame is sent; at startup the app does not start. Before, the
+/// value went to the page as it was — into every frame, and unescaped into the page's `<html
+/// data-theme="…">`, where a string from the model could close the attribute.
+#[test]
+fn a_theme_that_is_not_light_or_dark_is_refused_like_a_failing_view() {
+    use serde_json::json;
+    let body = |init: &str, port: u16| {
+        format!(
+            "fn update(m, e) = match e.msg {{ \"set\" => {{...m, t: e.value}}, _ => m }}\n\
+             fn theme(m) = if m.t == \"raise\" then raise(\"no theme today\") else if m.t == \"num\" then 5 else m.t\n\
+             fn view(m) = <p>{{m.t}}</p>\n\
+             ui.app({{title: \"Themes\", init: {{t: \"{init}\"}}, update: update, view: view, theme: theme, port: {port}}})\n"
+        )
+    };
+    let (dir, app) = wire_app("theme", &body("light", 18968));
+    let set = |v: &str| event(json!({"msg": "set", "value": v}));
+    let events = [set("dark"), set("sepia"), set("num"), set("raise"), set("\"><img src=x>"), set("light")];
+    let mut first: Option<FrameSession> = None;
+    for env in WIRE_ENGINES {
+        let mut w = AppWire::start(&[app.to_str().unwrap()], env);
+        let mut s = FrameSession { frames: vec![w.subscribed()], per_event: vec![], probes: vec![], client: String::new() };
+        for e in &events {
+            w.post(e);
+            s.probes.push(w.probe());
+            let got = w.frames();
+            s.per_event.push(got.len());
+            s.frames.extend(got);
+        }
+        let page = w.ask(&format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {}\r\nConnection: close\r\n\r\n", w.port, w.cookie));
+        // What the app logged reaches the test through a pipe and a thread: wait for it.
+        let wanted = [r#"the app's `theme` returned "sepia""#, "the app's `theme` returned 5,", "the app's `theme` raised: no theme today"];
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !wanted.iter().all(|x| said(&w.log).contains(x)) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let log = said(&w.log);
+        assert_eq!(s.per_event, [1, 0, 0, 0, 0, 1], "{env:?}: a bad theme sends no frame\n{log}");
+        for f in s.frames.iter().chain(&s.probes) {
+            let v: serde_json::Value = serde_json::from_str(f).unwrap();
+            assert!(v["theme"] == "light" || v["theme"] == "dark", "{env:?}: {f}");
+        }
+        assert!(log.contains(r#"the app's `theme` returned "sepia", and a theme is "light" or "dark"; the events that led to it were undone"#), "{env:?}: {log}");
+        assert!(log.contains("the app's `theme` returned 5,") && log.contains("the app's `theme` raised: no theme today"), "{env:?}: {log}");
+        assert!(page.contains("data-theme=\"light\"") && !page.contains("<img src=x>"), "{env:?}");
+        s.client = page.split("data-client=\"").nth(1).and_then(|c| c.split('"').next()).unwrap_or("").to_string();
+        check_frame_session("the theme app", &events, &s);
+        match &first {
+            None => first = Some(s),
+            Some(f) => assert!(f == &s, "{env:?}: other frames than the JIT"),
+        }
+    }
+    // At startup a bad theme stops the app, as a view that fails on `init` does.
+    let (dir2, bad) = wire_app("theme_init", &body("sepia", 18969));
+    for env in WIRE_ENGINES {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_helix"));
+        cmd.args(["run", bad.to_str().unwrap()]).stdout(Stdio::null()).stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let code = loop {
+            if let Some(c) = child.try_wait().unwrap() {
+                break c.code();
+            }
+            if std::time::Instant::now() > end {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{env:?}: an app whose theme is \"sepia\" started");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let mut err = String::new();
+        std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+        assert_eq!(code, Some(1), "{env:?}: {err}");
+        assert!(err.contains(r#"the app's `theme` returned "sepia""#), "{env:?}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// An element's attribute names are unique (compared without case): a renderer keeps one value
+/// per name, and with two it was the order of application that decided which showed — an HTML
+/// parser keeps the first, `setAttribute` the last — while the diff compared only the first.
+/// `class` and `style` given both as props and in `attrs` are one attribute, joined (props
+/// first); any other name given twice is an error where the view is built.
+#[test]
+fn an_attribute_is_given_once() {
+    let src = "import std.ui\n\
+               print(ui.render(ui.el(\"div\", {class: \"a\", style: {color: \"red\"}, attrs: {class: \"b\", style: \"margin: 0\", title: \"t\"}}, [])))\n\
+               print(ui.render(ui.el(\"div\", {attrs: {class: \"b\"}}, [])))\n\
+               print(view_diff(ui.el(\"div\", {class: \"a\", attrs: {class: \"b\"}}, []), ui.el(\"div\", {class: \"a\", attrs: {class: \"c\"}}, [])))\n\
+               fn tried(what, node) = do {\n\
+                 r = try ui.render(node)\n\
+                 \"{what} {r.ok} {r.error}\"\n\
+               }\n\
+               print(tried(\"id\", ui.el(\"div\", {id: \"x\", attrs: {id: \"y\"}}, [])))\n\
+               print(tried(\"case\", ui.el(\"button\", {click: \"go\", attrs: {\"DATA-CLICK\": \"no\"}}, [])))\n\
+               print(tried(\"aria\", ui.el(\"div\", {aria: {label: \"a\"}, attrs: {\"aria-label\": \"b\"}}, [])))\n\
+               print(tried(\"data\", ui.el(\"div\", {data: {x: 1}, attrs: {\"data-x\": \"2\"}}, [])))\n\
+               print(tried(\"hook\", ui.el(\"div\", {data: {onscreen: \"true\"}}, [])))\n\
+               print(ui.render(ui.el(\"div\", {onscreen: true, roving: true}, [])))\n";
+    let mut seen: Option<String> = None;
+    for env in WIRE_ENGINES {
+        let (out, err, code) = run_source(src, env, "attr_once");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], r#"<div class="a b" style="color: red; margin: 0" title="t"></div>"#, "{env:?}");
+        assert_eq!(lines[1], r#"<div class="b"></div>"#);
+        assert_eq!(lines[2], r#"[{op: "attrs", path: [], remove: [], set: [["class", "a c"]]}]"#, "{env:?}");
+        assert!(lines[3].starts_with("id false") && lines[3].contains("<div> is given the attribute `id` twice"), "{env:?}: {}", lines[3]);
+        assert!(lines[4].starts_with("case false") && lines[4].contains("`DATA-CLICK` twice"), "{env:?}: {}", lines[4]);
+        assert!(lines[5].starts_with("aria false") && lines[5].contains("`aria-label` twice"), "{env:?}: {}", lines[5]);
+        // A design system's `data:` is checked by the same rule, and can never forge a hook.
+        assert!(lines[6].starts_with("data false") && lines[6].contains("`data-x` twice"), "{env:?}: {}", lines[6]);
+        assert!(lines[7].starts_with("hook false") && lines[7].contains("`data-onscreen` is one of the runtime's own attributes (set by the `onscreen` prop)"), "{env:?}: {}", lines[7]);
+        assert_eq!(lines[8], r#"<div data-onscreen="true" data-roving="true"></div>"#, "{env:?}");
+        match &seen {
+            None => seen = Some(out),
+            Some(s) => assert_eq!(s, &out, "{env:?} disagrees"),
+        }
+    }
+}
+
+/// "The first frame after `update` took an event lists its `seq`" holds for EVERY subscriber,
+/// including one whose subscription is served in the same round as the event — a page that
+/// reconnects, a second tab. Its first frame acknowledges that round's events; before, only
+/// the subscribers already there were told, and the new one could wait forever for an answer
+/// to an edit it had sent.
+#[test]
+fn a_subscriber_of_the_same_round_is_sent_its_acks() {
+    use std::io::Write;
+    let (dir, app) = wire_app(
+        "acks",
+        "fn update(m, e) = if e.msg == \"slow\" then do {\n  s = sleep(400)\n  m + 1\n} else m\n\
+         fn view(m) = <p>{m}</p>\n\
+         ui.app({title: \"Acks\", init: 0, update: update, view: view, port: 18970})\n",
+    );
+    let mut first: Option<Vec<String>> = None;
+    for env in WIRE_ENGINES {
+        let mut w = AppWire::start(&[app.to_str().unwrap()], env);
+        let main0 = w.subscribed();
+        let sync = |w: &AppWire| w.ask(&format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {}\r\nConnection: close\r\n\r\n", w.port, w.cookie));
+        // Two connections, accepted in this order before either says anything: the event's,
+        // then the subscription's. (A connection is accepted one per round, in order, so a page
+        // load answered after each one means it is held.)
+        let mut post = std::net::TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+        sync(&w);
+        let mut sub = std::net::TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+        sync(&w);
+        // The event first; its `update` takes 400 ms, and the subscription arrives meanwhile, so
+        // both are served in the same round.
+        let body = r#"{"msg":"slow","value":null,"seq":"ftab0003:1"}"#;
+        let p = w.port;
+        post.write_all(format!("POST /event HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\nOrigin: http://127.0.0.1:{p}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", w.cookie, body.len()).as_bytes()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        sub.write_all(format!("GET /events HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\n\r\n", w.cookie).as_bytes()).unwrap();
+        let joined = AppWire::first_event(&mut sub, &mut SseBuf::new(true), &w.log);
+        let probe = w.probe();
+        let later = w.frames();
+        let v: serde_json::Value = serde_json::from_str(&joined).unwrap();
+        assert_eq!(v["acks"], serde_json::json!(["ftab0003:1"]), "{env:?}: the new subscriber's first frame: {joined}");
+        assert_eq!(later.len(), 1, "{env:?}");
+        let old: serde_json::Value = serde_json::from_str(&later[0]).unwrap();
+        assert_eq!(old["acks"], serde_json::json!(["ftab0003:1"]), "{env:?}: and the subscriber that was there");
+        let mut s = frames_check::Stream::new();
+        s.take(&joined).unwrap_or_else(|e| panic!("{env:?}: {e}"));
+        let mut m = frames_check::Stream::new();
+        for f in [&main0, &later[0]] {
+            m.take(f).unwrap_or_else(|e| panic!("{env:?}: {e}"));
+        }
+        assert!(m.tree().unwrap().same(s.tree().unwrap()), "{env:?}: both subscribers show the same screen");
+        frames_check::Stream::new().take(&probe).unwrap();
+        let all = vec![main0, joined, later[0].clone()];
+        match &first {
+            None => first = Some(all),
+            Some(f) => assert_eq!(f, &all, "{env:?}: other frames than the JIT"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Hot reload (ADR 0055): `helix run --watch` restarts an app when a file it loads changes
 /// and still checks, keeping its model and session. Clicked to 2, the view is edited and a
 /// field added to `init`: the page shows the new view, the count is still 2 (with the new
@@ -5462,7 +6439,7 @@ impl LiveApp {
     /// The page's stylesheet (`<style id="hx-style">`).
     fn css(&self) -> String {
         let page = self.page();
-        page.split("<style id=\"hx-style\">").nth(1).and_then(|s| s.split("</style>").next()).unwrap_or_else(|| panic!("no stylesheet in {page}")).to_string()
+        page.split("<style id=\"hx-style\"").nth(1).and_then(|s| s.split_once('>')).and_then(|(_, s)| s.split("</style>").next()).unwrap_or_else(|| panic!("no stylesheet in {page}")).to_string()
     }
 
     fn post(&self, body: &str) -> String {
@@ -6362,7 +7339,7 @@ fn an_apps_utility_classes_are_generated_as_its_view_uses_them() {
         ask(format!("POST /event HTTP/1.0\r\nHost: {host}\r\n{cookie}Content-Length: {}\r\n\r\n{body}", body.len()))
     };
     let page = ask(format!("GET / HTTP/1.0\r\nHost: {host}\r\n{cookie}\r\n"));
-    let util = page.split("<style id=\"hx-util\">").nth(1).and_then(|s| s.split("</style>").next()).unwrap_or("").to_string();
+    let util = page.split("<style id=\"hx-util\"").nth(1).and_then(|s| s.split_once('>')).and_then(|(_, s)| s.split("</style>").next()).unwrap_or("").to_string();
     assert!(util.contains(".p-4 { padding: calc(var(--spacing) * 4); }"), "{util}");
     assert!(util.contains(".rounded-card { border-radius: calc(var(--r-card) * var(--smooth, 1)); corner-shape: var(--corner, round); }") && util.contains(".text-sm {"), "{util}");
     assert!(!util.contains("text-2xl"), "only the classes the view uses");
@@ -6394,7 +7371,7 @@ fn an_apps_utility_classes_are_generated_as_its_view_uses_them() {
     let after = read_for(&mut events, 800);
     assert!(after.contains("data: ") && !after.contains("\"util\":"), "no utility to add, so no stylesheet: {after}");
     let page = ask(format!("GET / HTTP/1.0\r\nHost: {host}\r\n{cookie}\r\n"));
-    let util = page.split("<style id=\"hx-util\">").nth(1).and_then(|s| s.split("</style>").next()).unwrap_or("");
+    let util = page.split("<style id=\"hx-util\"").nth(1).and_then(|s| s.split_once('>')).and_then(|(_, s)| s.split("</style>").next()).unwrap_or("");
     assert!(!util.contains("display:none") && !util.contains("red;"), "the attack never reaches the stylesheet: {util}");
     assert!(!page.contains("<script>alert") && page.contains("&lt;script&gt;alert"), "and is only ever text in an attribute");
     drop(run);
@@ -7668,7 +8645,14 @@ fn no_new_panicking_calls_on_user_reachable_paths() {
         // `request.borrow_mut()` in `poll_request` and `reply.borrow_mut()` in `respond`. Each
         // is a one-expression borrow of a cell only that arm touches, released before any
         // other call — the reply closure runs AFTER `take()` has ended the borrow.
-        ("src/serve.rs", 25),
+        // 25 -> 29 (a streaming backlog drains from `wait`): `pending.borrow()` (does it have a
+        // backlog), `stream.borrow()` (held across `poll`, as before), and in the flush after
+        // it `stream.borrow_mut()`, `pending.borrow_mut()` and `abandon(&mut pending.borrow_mut())`.
+        // The poll's guards are all shared and end with their block, before the flush; each
+        // flush guard lives for one connection's turn, `stream` and `pending` are distinct
+        // cells, and the leaves called (`flush_backlog`, `abandon`) touch only what they are
+        // handed, never the interpreter — so nothing can re-enter and borrow a cell held.
+        ("src/serve.rs", 29),
         ("src/cookiejar.rs", 7),
         ("src/autodiff.rs", 13),
         ("src/regexes.rs", 2),

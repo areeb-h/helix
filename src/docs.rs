@@ -4104,7 +4104,7 @@ pub static METHOD_DOCS: &[(&str, DocEntry)] = &[
             doc: "Blocks until a client arrives, any conn in conns is readable, or the timeout ends.",
             example: "listener.wait(conns, 50)",
             example_out: "",
-            notes: "",
+            notes: "Pass the STREAMING conns too (those `sse()` or `stream()` started): one whose reader was slower than a `send` keeps the rest in a backlog, and `wait` also wakes when that backlog can move and writes it before returning — so the last frame of an idle stream arrives whole without another `send`. A streaming conn is watched for room to write only while it has a backlog, never for reading. A reader still more than 4 MiB behind on earlier output when the next `send` comes is dropped: its socket closes and that `send` returns `false` (one large piece to a reader that keeps up is never a reason). Keywords: poll, event loop, backpressure, slow client, sse.",
         },
     ),
     (

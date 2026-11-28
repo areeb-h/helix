@@ -152,8 +152,10 @@ const MAX_HEADER_COUNT: usize = 1000;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Cap on a streaming connection's un-drained backlog. A client more than this far
-/// behind on an SSE stream is treated as gone (and `send` returns false), so one slow
-/// reader can never grow memory without bound or wedge the shard's event loop.
+/// behind on an SSE stream when the next piece is sent is treated as gone (its socket is
+/// closed and `send` returns false), so one slow reader can never grow memory past this plus
+/// the piece being written, nor wedge the shard's event loop. A subscriber dropped this way
+/// reconnects and is sent the whole screen.
 const MAX_PENDING: usize = 4 << 20; // 4 MiB
 
 /// Bound on how long a one-shot `respond` write may block on a slow reader — without it,
@@ -562,27 +564,37 @@ fn finish_connection(
 
 /// Append `bytes` to a streaming connection's backlog and drain as much as the kernel
 /// will take **without blocking**. Returns whether the connection is still usable:
-/// `false` if the peer is gone (broken pipe / reset) or the backlog passed
-/// [`MAX_PENDING`] (a client too slow to keep up — dropped); `true` otherwise (fully
-/// sent, or partially sent with the remainder buffered for a later `send`). Never blocks
-/// and never splits a frame mid-write, so one slow client can't stall the shard.
+/// `false` if the peer is gone (broken pipe / reset) or the reader is too far behind
+/// (dropped); `true` otherwise (fully sent, or partially sent with the remainder buffered,
+/// which `wait` writes as the reader makes room). Never blocks and never splits a frame
+/// mid-write, so one slow client can't stall the shard.
+///
+/// TOO FAR BEHIND is judged on what was ALREADY waiting when these bytes came: more than
+/// [`MAX_PENDING`] of this connection's earlier output, or more than [`SSE_GLOBAL_PENDING`]
+/// across the shard. Judging the backlog with the new bytes in it, as this once did, dropped
+/// a reader that was keeping up whenever ONE frame was larger than the cap and the kernel's
+/// buffers together — it reconnected, was sent the same whole screen, and was dropped again.
+/// A connection therefore holds at most the cap plus the one piece being written.
 fn push_and_flush(stream: &mut TcpStream, pending: &mut Vec<u8>, bytes: &[u8]) -> bool {
     let before = pending.len();
-    pending.extend_from_slice(bytes);
-    let mut written = 0;
-    while written < pending.len() {
-        match stream.write(&pending[written..]) {
-            Ok(0) => break, // the send buffer is full right now
-            Ok(n) => written += n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break, // full — keep remainder
-            Err(_) => {
-                // Peer gone: release this connection's whole backlog from the shard total,
-                // since the connection is about to be dropped.
-                SSE_PENDING.with(|c| c.set(c.get().saturating_sub(before)));
-                return false;
-            }
-        }
+    if before > MAX_PENDING || SSE_PENDING.with(|c| c.get()) > SSE_GLOBAL_PENDING {
+        // Behind: the connection is dropped, and what it was owed can never be sent.
+        SSE_PENDING.with(|c| c.set(c.get().saturating_sub(before)));
+        pending.clear();
+        return false;
     }
+    pending.extend_from_slice(bytes);
+    let written = match write_backlog(stream, pending) {
+        Some(n) => n,
+        None => {
+            // Peer gone: release this connection's whole backlog from the shard total,
+            // since the connection is about to be dropped — and empty it, so the handle's
+            // `Drop` does not release the same bytes a second time.
+            SSE_PENDING.with(|c| c.set(c.get().saturating_sub(before)));
+            pending.clear();
+            return false;
+        }
+    };
     if written > 0 {
         pending.drain(..written);
     }
@@ -590,13 +602,41 @@ fn push_and_flush(stream: &mut TcpStream, pending: &mut Vec<u8>, bytes: &[u8]) -
     // new one (`total - before + now`). A drop later releases whatever remains (see NetHandle's
     // Drop impl).
     let now = pending.len();
-    let total = SSE_PENDING.with(|c| {
-        let t = c.get().saturating_sub(before) + now;
-        c.set(t);
-        t
-    });
-    // Usable unless this client alone is too far behind, or the whole shard's backlog is.
-    now <= MAX_PENDING && total <= SSE_GLOBAL_PENDING
+    SSE_PENDING.with(|c| c.set(c.get().saturating_sub(before) + now));
+    true
+}
+
+/// Write as much of `pending` as the kernel takes now: how many bytes, or `None` if the peer
+/// is gone. Never blocks on a non-blocking socket.
+fn write_backlog(stream: &mut TcpStream, pending: &[u8]) -> Option<usize> {
+    let mut written = 0;
+    while written < pending.len() {
+        match stream.write(&pending[written..]) {
+            Ok(0) => break, // the send buffer is full right now
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break, // full — keep remainder
+            Err(_) => return None,
+        }
+    }
+    Some(written)
+}
+
+/// Write what a streaming connection's backlog can now take, from `wait`. Only a peer that is
+/// gone makes this `false`: a reader still working through one large frame is not behind.
+fn flush_backlog(stream: &mut TcpStream, pending: &mut Vec<u8>) -> bool {
+    let before = pending.len();
+    match write_backlog(stream, pending) {
+        Some(n) => {
+            pending.drain(..n);
+            SSE_PENDING.with(|c| c.set(c.get().saturating_sub(n)));
+            true
+        }
+        None => {
+            SSE_PENDING.with(|c| c.set(c.get().saturating_sub(before)));
+            pending.clear();
+            false
+        }
+    }
 }
 
 /// `conn.request()` — the parsed request record for this connection.
@@ -1209,11 +1249,22 @@ pub fn is_open(handle: &Rc<NetHandle>, line: usize, col: usize) -> Result<Value,
 }
 
 /// `listener.wait(conns, timeout_ms)` — block until the listener has a pending connection, OR
-/// any connection in `conns` has readable data, OR `timeout_ms` elapses. This is the readiness
-/// primitive (`poll(2)`) that turns the cooperative event loop from a busy-spin (100% CPU) into
-/// a sleep-until-ready loop: at full load `poll` returns immediately (work is waiting) so
+/// any connection in `conns` has readable data, OR a STREAMING connection in `conns` with a
+/// backlog can take more of it, OR `timeout_ms` elapses. This is the readiness primitive
+/// (`poll(2)`) that turns the cooperative event loop from a busy-spin (100% CPU) into a
+/// sleep-until-ready loop: at full load `poll` returns immediately (work is waiting) so
 /// throughput is unaffected, but an idle server blocks here instead of spinning — ~0% CPU. The
 /// small timeout also bounds the rare case of an already-buffered pipelined request.
+///
+/// A streaming connection (`sse`/`stream`) is a write-only conversation: `send` writes what
+/// the kernel takes and keeps the rest in `pending`. Before, only the NEXT `send` wrote that
+/// rest, so a frame larger than the socket's buffers stayed half-delivered for as long as
+/// nothing else was sent — an idle app's last screen never fully arrived. Such a connection is
+/// polled for WRITABILITY only while it has a backlog (never for reading: a subscriber that
+/// closed would read as ready forever, and the loop would spin), and whatever it can take is
+/// written here, before `wait` returns. A reader that takes nothing keeps `poll` asleep; one
+/// that is gone is closed here; one too far behind is dropped by the next `send` (the bound in
+/// [`push_and_flush`]).
 pub fn wait(
     handle: &Rc<NetHandle>,
     conns: &Value,
@@ -1229,17 +1280,27 @@ pub fn wait(
     if !matches!(&**handle, NetHandle::Listener(_)) {
         return Err(HelixError::new("`wait` works on a listener from `listen(port)`", line, col));
     }
+    let values: std::borrow::Cow<'_, [Value]> = if let Value::Array(arr) = conns { arr.to_values() } else { std::borrow::Cow::Borrowed(&[]) };
+    // What each connection is waited for: a request to read, or room for its backlog.
+    let interest = |h: &NetHandle| -> Option<bool> {
+        match h {
+            NetHandle::Conn { stream_mode, pending, .. } if stream_mode.get() != Streaming::No => {
+                (!pending.borrow().is_empty()).then_some(true)
+            }
+            NetHandle::Conn { .. } => Some(false),
+            _ => None,
+        }
+    };
     #[cfg(unix)]
     {
         use rustix::event::{PollFd, PollFlags};
         // The connections' sockets stay borrowed for the call, so the kernel is never asked
         // about a descriptor that was closed and reused meanwhile.
-        let values: std::borrow::Cow<'_, [Value]> = if let Value::Array(arr) = conns { arr.to_values() } else { std::borrow::Cow::Borrowed(&[]) };
-        let streams: Vec<std::cell::Ref<'_, Option<TcpStream>>> = values
+        let streams: Vec<(std::cell::Ref<'_, Option<TcpStream>>, bool)> = values
             .iter()
             .filter_map(|v| match v {
-                Value::Net(h) => match &**h {
-                    NetHandle::Conn { stream, .. } => Some(stream.borrow()),
+                Value::Net(h) => match (&**h, interest(h)) {
+                    (NetHandle::Conn { stream, .. }, Some(out)) => Some((stream.borrow(), out)),
                     _ => None,
                 },
                 _ => None,
@@ -1251,8 +1312,10 @@ pub fn wait(
         if let NetHandle::Listener(l) = &**handle {
             fds.push(PollFd::new(l, PollFlags::IN));
         }
-        for s in streams.iter().filter_map(|s| s.as_ref()) {
-            fds.push(PollFd::new(s, PollFlags::IN));
+        for (s, out) in streams.iter() {
+            if let Some(s) = s.as_ref() {
+                fds.push(PollFd::new(s, if *out { PollFlags::OUT } else { PollFlags::IN }));
+            }
         }
         let ms = timeout_ms.clamp(0, i32::MAX as i64);
         let t = rustix::event::Timespec { tv_sec: ms / 1000, tv_nsec: ((ms % 1000) * 1_000_000) as rustix::event::Nsecs };
@@ -1261,10 +1324,38 @@ pub fn wait(
     }
     #[cfg(not(unix))]
     {
-        let _ = conns;
         std::thread::sleep(Duration::from_millis(timeout_ms.clamp(0, 1000) as u64));
     }
+    // Write what each backlog can now take. The socket is non-blocking, so this never waits.
+    for v in values.iter() {
+        if let Value::Net(h) = v
+            && interest(h) == Some(true)
+            && let NetHandle::Conn { stream, pending, .. } = &**h
+        {
+            let mut g = stream.borrow_mut();
+            let alive = match g.as_mut() {
+                Some(st) => flush_backlog(st, &mut pending.borrow_mut()),
+                None => false,
+            };
+            if !alive {
+                // Gone: the socket is closed, and the next `send` reports it.
+                *g = None;
+                abandon(&mut pending.borrow_mut());
+            }
+        }
+    }
     Ok(Value::Unit)
+}
+
+/// Release a closed connection's backlog: it can never be sent, so it leaves both the
+/// connection and the shard-wide budget ([`SSE_PENDING`]) now, rather than when the handle
+/// drops.
+fn abandon(pending: &mut Vec<u8>) {
+    let n = pending.len();
+    if n > 0 {
+        pending.clear();
+        SSE_PENDING.with(|c| c.set(c.get().saturating_sub(n)));
+    }
 }
 
 /// A built HTTP response: status code, header `(name, value)` pairs (always carrying a
@@ -1683,5 +1774,90 @@ fn reason_phrase(status: i64) -> &'static str {
         s if (300..400).contains(&s) => "Redirect",
         s if (400..500).contains(&s) => "Client Error",
         _ => "Server Error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A streaming connection on a real socket, as `accept_poll` makes one, and its client.
+    fn streaming_pair() -> (Rc<NetHandle>, Rc<NetHandle>, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");
+        let client = TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (server, peer) = listener.accept().expect("accept");
+        server.set_nonblocking(true).unwrap();
+        // Small socket buffers, so what the kernel takes at once is far less than a frame here.
+        rustix::net::sockopt::set_socket_send_buffer_size(&server, 64 << 10).unwrap();
+        rustix::net::sockopt::set_socket_recv_buffer_size(&client, 64 << 10).unwrap();
+        let conn = Rc::new(NetHandle::Conn {
+            request: Value::Missing,
+            stream: RefCell::new(Some(server)),
+            pending: RefCell::new(Vec::new()),
+            inbuf: RefCell::new(Vec::new()),
+            open: Cell::new(true),
+            event: Cell::new(true),
+            persist: Cell::new(false),
+            stream_mode: Cell::new(Streaming::No),
+            peer: peer_value(&peer),
+        });
+        sse(&conn, 0, 0).unwrap();
+        (Rc::new(NetHandle::Listener(listener)), conn, client)
+    }
+
+    fn backlog(conn: &NetHandle) -> usize {
+        match conn {
+            NetHandle::Conn { pending, .. } => pending.borrow().len(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// The exact interleaving behind an app's half-delivered last frame: one `send` the kernel
+    /// cannot take whole, a reader that reads only afterwards, and NO later `send`. Only `wait`
+    /// runs from then on, as an idle app's loop does — and it must deliver every byte. (Before,
+    /// `wait` polled a stream for nothing and only the next `send` wrote its backlog, so this
+    /// never finished.) A reader that has caught up leaves nothing to write, and then `wait` does
+    /// not watch the stream at all.
+    ///
+    /// Two sizes: 2 MiB, whose backlog is under the 4 MiB bound (only the writing by `wait` was
+    /// missing), and 24 MiB, whose backlog is over it — a reader that keeps up is never dropped
+    /// for one large frame (the bound is judged on what was already waiting).
+    #[test]
+    fn a_streaming_backlog_is_written_by_wait_alone() {
+        for size in [2 << 20, 24 << 20] {
+            delivered_by_wait(size);
+        }
+    }
+
+    fn delivered_by_wait(size: usize) {
+        use std::io::Read;
+        let (listener, conn, mut client) = streaming_pair();
+        let frame = "x".repeat(size);
+        assert!(matches!(send(&conn, &Value::Str(Rc::new(frame.clone())), 0, 0), Ok(Value::Bool(true))), "{size}: the reader was dropped for one frame");
+        assert!(backlog(&conn) > 0, "{size}: the kernel took the whole frame at once");
+        let want = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n".len() + frame.len() + 8;
+        let reader = std::thread::spawn(move || {
+            client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let mut got = 0usize;
+            let mut chunk = [0u8; 1 << 16];
+            while got < want {
+                match client.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n,
+                }
+            }
+            got
+        });
+        let conns = Value::array(vec![Value::Net(conn.clone())]);
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while backlog(&conn) > 0 && std::time::Instant::now() < end {
+            wait(&listener, &conns, 1000, 0, 0).unwrap();
+        }
+        assert_eq!(backlog(&conn), 0, "{size}: `wait` left the backlog unwritten");
+        assert_eq!(reader.join().unwrap(), want, "{size}: the reader got the whole frame");
+        // Nothing left to write: a `wait` with only this stream sleeps its whole timeout.
+        let t = std::time::Instant::now();
+        wait(&listener, &conns, 200, 0, 0).unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(150), "{size}: a stream with no backlog woke `wait`");
     }
 }

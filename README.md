@@ -380,6 +380,9 @@ More in [`examples/`](examples/), the full [stdlib reference](docs/reference.md)
 - **Native app bundles**: `helix build app.helix --app` (from a `--features desktop` build)
   makes the platform's app bundle; its permissions are inferred from the code, printed, and
   enforced by the capability gate.
+- **A specified wire**: what the runtime sends a renderer (frames of patch operations) and what
+  comes back (events) is a versioned protocol, [docs/frames.md](docs/frames.md), checked on
+  every frame of real sessions in CI — enough to write another renderer from.
 - **Testable without a browser**: `ui.replay(spec, events)` returns every screen as HTML, the
   same on all three engines. The library is compiled into `helix`, so a 10-line app runs from
   any directory:

@@ -3950,7 +3950,10 @@ impl Parser {
                 return Err(HelixError::new("the attribute is `class`", a.line, a.col)
                     .hint("write `class=\"…\"`: Helix markup is HTML's names, so `class` and `for`."));
             }
-            if lower.len() > 2 && lower.starts_with("on") && lower[2..].chars().all(|c| c.is_ascii_alphabetic()) && lower != "open" {
+            // One of Helix's own props, spelled exactly (`onscreen`, not `onScreen`), is not an
+            // attribute at all: it is written as `data-onscreen`, and a raw `on…` attribute is
+            // refused again where the view is built.
+            if lower.len() > 2 && lower.starts_with("on") && lower[2..].chars().all(|c| c.is_ascii_alphabetic()) && lower != "open" && !MARKUP_PROPS.contains(&name) {
                 return Err(HelixError::new(format!("`{name}` would be a script handler, which a view cannot carry"), a.line, a.col)
                     .hint(event_hint(&lower[2..])));
             }

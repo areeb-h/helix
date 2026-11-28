@@ -208,6 +208,8 @@ const RUNTIME_DATA: &[(&str, &str)] = &[
     ("scroll-step", "`ui.carousel`"), ("scroll-index", "`ui.carousel`"),
     ("theme", "the runtime, from the app's `theme:`"), ("effects", "the runtime, from the design's `effects`"),
     ("perf", "the runtime"), ("transport", "the runtime"), ("client", "the runtime"), ("version", "the runtime"), ("gesture", "the runtime"),
+    ("onscreen", "the `onscreen` prop"), ("roving", "the `roving` prop"), ("tree-select", "the `tree_select` prop"),
+    ("tree-toggle", "the `tree_toggle` prop"), ("stopped", "the runtime"), ("hash", "the runtime, on its stylesheets"),
 ];
 
 /// Why `data-<name>` cannot be a view's own data attribute, with what to write instead; `None`
@@ -252,7 +254,7 @@ fn shape_err(what: &str, line: usize, col: usize) -> HelixError {
 /// THE list of what a node's props can say. Markup's attribute names (`parser::MARKUP_PROPS`)
 /// and `helix check --lint`'s check of a props record (`NODE_PROPS`) are derived from it, so
 /// a prop added here is one both know; `every_prop_parse_reads_is_listed` holds `parse` to it.
-const RENDERED_PROPS: [(&str, &str); 29] = [
+const RENDERED_PROPS: [(&str, &str); 33] = [
     ("class", "class"),
     ("id", "id"),
     ("role", "role"),
@@ -300,6 +302,14 @@ const RENDERED_PROPS: [(&str, &str); 29] = [
     // columns), and a node with `drop` names the message a row let go over it sends.
     ("reorder_group", "data-reorder-group"),
     ("drop", "data-drop"),
+    // Focus and place (docs/frames.md, "Runtime hooks"): `onscreen: true` keeps a node placed
+    // at the pointer inside the window, `roving: true` makes siblings one tab stop the arrow
+    // keys move, and in a `role="treeitem"` `tree_select` marks its row and `tree_toggle` what
+    // opens and closes it.
+    ("onscreen", "data-onscreen"),
+    ("roving", "data-roving"),
+    ("tree_select", "data-tree-select"),
+    ("tree_toggle", "data-tree-toggle"),
 ];
 
 /// The props markup's attribute names map to directly: the rendered ones, then `style` (a
@@ -433,19 +443,62 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
     // `disabled=""`), `disabled: false` is absent — `disabled="false"` would still disable.
     if let Some(raw) = props.get("attrs").as_ref().and_then(pairs) {
         for (k, v) in raw {
-            match v {
-                Value::Bool(false) | Value::Missing => {}
-                Value::Bool(true) => attrs.push((k, String::new())),
-                v => attrs.push((k, text_of(&v, line, col)?)),
-            }
+            let v = match v {
+                Value::Bool(false) | Value::Missing => continue,
+                Value::Bool(true) => String::new(),
+                v => text_of(&v, line, col)?,
+            };
+            add_raw(tag.as_str(), &mut attrs, k, v, line, col)?;
         }
     }
+    unique(tag.as_str(), &attrs, line, col)?;
     guard(tag.as_str(), &mut attrs, line, col)?;
     let mut kids = Vec::new();
     if let Some(Value::Array(a)) = get(v, "children") {
         children(&a.to_values(), &mut kids, line, col)?;
     }
     Ok(Node::El { tag: tag.as_str().to_string(), key, attrs, kids })
+}
+
+/// A raw attribute (`attrs: {…}`), beside the ones the props made. A node's attribute names
+/// are UNIQUE — compared without case, as an HTML document compares them — because a renderer
+/// keeps one value per name, and two would leave which one shows to the order it applied them
+/// in (an HTML parser keeps the first, `setAttribute` the last), and a diff that compares
+/// attributes by name would compare one of them. So `class` and `style`, the two a component
+/// composes, given both ways are ONE attribute: the class lists joined, the declarations
+/// joined, the props' first. Any other name given twice is refused.
+fn add_raw(tag: &str, attrs: &mut Vec<(String, String)>, k: String, v: String, line: usize, col: usize) -> Result<(), HelixError> {
+    let Some((have, value)) = attrs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&k)) else {
+        attrs.push((k, v));
+        return Ok(());
+    };
+    let join = match k.as_str() {
+        "class" if *have == "class" => " ",
+        "style" if *have == "style" => "; ",
+        _ => return Err(twice(tag, &k, line, col)),
+    };
+    if !v.trim().is_empty() {
+        if !value.is_empty() {
+            value.push_str(join);
+        }
+        value.push_str(&v);
+    }
+    Ok(())
+}
+
+/// Every attribute name once (see [`add_raw`]).
+fn unique(tag: &str, attrs: &[(String, String)], line: usize, col: usize) -> Result<(), HelixError> {
+    for (i, (k, _)) in attrs.iter().enumerate() {
+        if attrs[..i].iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            return Err(twice(tag, k, line, col));
+        }
+    }
+    Ok(())
+}
+
+fn twice(tag: &str, k: &str, line: usize, col: usize) -> HelixError {
+    HelixError::new(format!("<{tag}> is given the attribute `{k}` twice (names are compared without case)"), line, col)
+        .hint("give each attribute once: through its prop (`id:`, `click:`, `aria: {…}`) or in `attrs`, not both. Only `class` and `style` may come both ways; they are joined.")
 }
 
 /// A node's children, as markup writes them (ADR 0061): a string or a number is text, a list
@@ -857,6 +910,24 @@ mod tests {
         let t = el("g", vec![("attrs", dict)], vec![]);
         let Value::Str(h) = view_html(&t, 0, 0).expect("render") else { panic!() };
         assert_eq!(h.as_str(), "<g clip-path=\"url(#p)\"></g>");
+    }
+
+    /// An element's attribute names are unique: `class` and `style` from both the props and
+    /// `attrs` are one attribute each, joined; any other name given twice (without regard to
+    /// case) is refused, so a diff that compares attributes by name compares the only one.
+    #[test]
+    fn an_attribute_name_is_given_once() {
+        let t = el("div", vec![("class", s("a")), ("style", rec(vec![("color", s("red"))])), ("attrs", rec(vec![("class", s("b")), ("style", s("margin: 0"))]))], vec![]);
+        let Value::Str(h) = view_html(&t, 0, 0).expect("render") else { panic!() };
+        assert_eq!(h.as_str(), "<div class=\"a b\" style=\"color: red; margin: 0\"></div>");
+        for t in [
+            el("div", vec![("id", s("x")), ("attrs", rec(vec![("id", s("y"))]))], vec![]),
+            el("div", vec![("attrs", rec(vec![("title", s("y")), ("TITLE", s("z"))]))], vec![]),
+            el("p", vec![("click", s("go")), ("attrs", rec(vec![("data-click", s("other"))]))], vec![]),
+        ] {
+            let Err(e) = view_html(&t, 0, 0) else { panic!("a repeated attribute was accepted") };
+            assert!(e.message.contains("twice"), "{}", e.message);
+        }
     }
 
     /// `Props` is a faster way to ask [`get`] the same question, so it must give the same

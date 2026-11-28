@@ -4,6 +4,43 @@
 
 ### Added
 
+- **A stylesheet rides with its hash.** Frames carry `css_hash` with `css` and `util_hash` with
+  `util` (SHA-256), a new top-level field, compatible within version 1 of the frame protocol; the
+  page's `<style>` elements carry the hash of the sheet they hold, and the page script replaces
+  a sheet only when the hash differs, so a reconnect or an unchanged restyle no longer makes it
+  compare or re-read 70 KB of CSS. A native renderer can skip re-parsing the same way. The sheet
+  is still SENT on every first frame: what a renderer needs never depends on what it says it
+  kept (docs/frames.md, "Stylesheets").
+- **The runtime hooks are public API, versioned with the frames.** The attributes the page
+  script gives behaviour to — events, gestures, motion, focus, dialogs, scrolling — are listed in
+  docs/frames.md ("Runtime hooks") and `helix describe hooks`, and are part of the frame
+  protocol's version: one may be added within a version, none changed or removed without a new
+  one, and a test holds the page script to exactly that list. The page script no longer finds
+  anything by std.ui's class names: a menu kept on screen is `data-onscreen` (was
+  `.context-menu`), a tree's row and its open/close control are `data-tree-select` and
+  `data-tree-toggle` (were `.tree-row` and `.tree-twisty:not(.none)`), and a chart's bands are a
+  `data-roving` group (were `.band`) — so the same behaviour works on any markup, and std.ui's
+  components set the attributes. Each of those four has a prop (`onscreen`, `roving`,
+  `tree_select`, `tree_toggle`; in markup `onscreen`, `tree-select`…), and every hook and every
+  attribute the page sets on itself is reserved: a view's `data:` cannot set one.
+- **The frame protocol is specified and versioned** (ADR 0069 D1, step 1): `docs/frames.md`
+  states what an app's runtime sends a renderer and what it sends back — every top-level field
+  of a frame and when it appears, the six patch operations and exactly how their paths and
+  indices resolve, the node wire, the attributes a renderer reads, the events and their `seq`
+  acknowledgements, and the requests over TCP and over the in-process link — precisely enough
+  to write a renderer from. Every frame now carries `"v": 1`. Within a version a new top-level
+  field may appear and is ignored by a consumer that does not know it; a new operation or a
+  changed or removed field is a new version. The page script checks both: before, a frame with
+  an operation it did not know was applied without it, silently, leaving a screen that was
+  neither the old one nor the app's; now such a frame, or one of a version it does not read, is
+  not applied at all — the page logs it by name, stops applying frames and sending events, and
+  marks itself `data-stopped`. A conformance checker (`tests/frames/check.rs`, the accepted set
+  as one source, its digest pinned per version) drives the stopwatch, the component gallery and
+  the file manager over their real wire on all three engines and checks every frame: fields,
+  operations, node shape, every path applied to a mirror of the tree, and that tree equal to
+  the app's screen after every event; the three engines' streams must be byte-identical. The
+  stopwatch's frames are published as `tests/frames/stopwatch.frames.jsonl` for native
+  renderers' tests (rewritten with `UPDATE_FRAMES=1`).
 - **`smooth:`, the smooth corner on any radius** (ADR 0060): `smooth:rounded-[20px]`,
   `smooth:rounded-xl`, `smooth:rounded-tl-card`. It writes `corner-shape: superellipse(1.5)` —
   a curve that eases in from the edge, as Apple's continuous corners do — with the radius scaled
@@ -173,6 +210,34 @@
 
 ### Fixed
 
+- **An app's last frame could stay half-delivered.** A frame larger than its reader's socket
+  buffers was written as far as the kernel took it and the rest kept for the next frame — and
+  the loop's `wait` never woke for it, so an app with nothing new to say left the page short of
+  its screen indefinitely. `listener.wait` now also watches each streaming connection that has
+  a backlog for room to write (and only then: never for reading, so a closed subscriber cannot
+  make the loop spin) and writes it before returning; `std.ui` hands it its subscriptions. A
+  reader is now judged too slow by what was already waiting for it when the next frame comes
+  (more than 4 MiB), not by that backlog with the new frame in it — which had dropped a reader
+  keeping up whenever one frame was larger than 4 MiB and the buffers, in a reconnect loop. A
+  dropped subscriber's socket is closed and its backlog released at once; it reconnects and is
+  sent the whole screen. (A connection that failed mid-write also released its backlog from the
+  shard's budget twice.)
+- **A theme other than `"light"` or `"dark"` reached the page as it was** — into every frame,
+  and unescaped into the page's `<html data-theme="…">`, where a string from the model could
+  close the attribute; a `theme` that raised was silently `"light"`. Now anything else an app's
+  `theme` gives, or a `theme` that raises, is refused like a failing view: the round's events
+  are undone, the error names `theme` and what it returned, and no frame is sent; at startup
+  the app does not start. The page script refuses such a frame too.
+- **An element could carry one attribute name twice** — a `class` prop and `attrs.class`, an
+  `id` both ways, `aria: {label}` and `attrs["aria-label"]` — and which one showed depended on
+  the renderer (an HTML parser keeps the first, `setAttribute` the last) while the diff compared
+  only the first. Attribute names are now unique, compared without case: `class` and `style`
+  given both ways are joined into one (the prop's first), and any other name given twice is an
+  error in the view. The frame checker refuses a duplicate.
+- **A page that subscribed in the same round as an event was never told it was answered.** The
+  round's `acks` went only to the subscribers already there; a reconnecting page or a second tab
+  could wait forever for the acknowledgement of an edit. A first frame now carries its round's
+  `acks` too.
 - **std.ui: the rows of a list inside a card were rounder than the list.** A card's nested
   surface was `max(4, card − padding)` — 8 px in the default design — while the rows of a list
   there were rounded against a card-radius list (18 px), so the corners nested inside out.

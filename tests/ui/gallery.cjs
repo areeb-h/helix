@@ -47,7 +47,7 @@ async function main() {
       try { await session(browser, url, motion); } finally { app.kill(); }
     }
     const { app, url } = await start(PORT + 2);
-    try { await touch(browser, url); } finally { app.kill(); }
+    try { await protocol(browser, url); await hooks(browser, url); await touch(browser, url); } finally { app.kill(); }
   } finally {
     await browser.close();
   }
@@ -572,6 +572,100 @@ async function session(browser, url, motion) {
   }
 
   check(errors.length === 0, `no page errors (${errors.join('; ')})`);
+  await ctx.close();
+}
+
+// The frame protocol (docs/frames.md): a frame the page cannot read is never applied, not even
+// in part. The page's subscription is answered here instead of by the app, with one frame each
+// time: one it reads, one with an operation it does not know, one of a version it does not.
+async function protocol(browser, url) {
+  console.log('\n— the frame protocol');
+  const replace = { op: 'replace', path: [], node: ['p', [['id', 'replaced']], ['replaced']] };
+  const cases = [
+    ['a frame it reads', { v: 1, theme: 'light', ops: [replace] }, null],
+    ['an operation it does not know', { v: 1, theme: 'light', ops: [replace, { op: 'swap', path: [] }] }, '"swap"'],
+    ['a version it does not read', { v: 2, theme: 'light', ops: [replace] }, 'version 2'],
+    ['a frame without a version', { theme: 'light', ops: [replace] }, 'version undefined'],
+    ['a theme that is not light or dark', { v: 1, theme: '"><b>', ops: [replace] }, 'theme is'],
+  ];
+  for (const [what, frame, why] of cases) {
+    const ctx = await browser.newContext();
+    const p = await ctx.newPage();
+    const logged = [];
+    p.on('console', (m) => { if (m.type() === 'error') logged.push(m.text()); });
+    let posted = 0;
+    await p.route('**/events', (r) => r.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: 'data: ' + JSON.stringify(frame) + '\n\n' }));
+    // An event, not the environment report every page sends as it loads.
+    await p.route('**/event', (r) => { if (JSON.parse(r.request().postData()).msg != null) posted += 1; return r.fulfill({ status: 204, body: '' }); });
+    await p.goto(url);
+    if (why == null) {
+      await p.waitForSelector('#replaced', { timeout: 10000 });
+      check(await p.evaluate(() => document.documentElement.dataset.stopped === undefined), `${what}: applied`);
+    } else {
+      // Stopped, or (the bug this guards against) applied as far as it was understood.
+      await p.waitForFunction(() => document.documentElement.dataset.stopped !== undefined || document.getElementById('replaced'), null, { timeout: 10000 });
+      const stopped = await p.evaluate(() => document.documentElement.dataset.stopped ?? '(not stopped)');
+      check(stopped.includes(why), `${what}: the page stops and says so (${stopped})`);
+      check(await p.evaluate(() => !document.getElementById('replaced')), `${what}: nothing of the frame is applied`);
+      check(logged.some((l) => l.includes(why)), `${what}: the error is logged by name`);
+      check(await p.evaluate(() => document.getElementById('root').inert), `${what}: the stale screen takes no input`);
+      await p.evaluate(() => { const b = document.querySelector('[data-click]'); if (b) b.click(); });
+      await p.waitForTimeout(200);
+      check(posted === 0, `${what}: no event is sent after it`);
+    }
+    await ctx.close();
+  }
+  // A stylesheet is read only when its hash is not the one the page holds.
+  const sha = (t) => require('crypto').createHash('sha256').update(t).digest('hex');
+  const ctx = await browser.newContext();
+  const p = await ctx.newPage();
+  const same = { v: 1, theme: 'light', ops: [replace], css: '/* a */', css_hash: sha('/* a */') };
+  const body = [same, { ...same, ops: [], css: '/* another text, the same hash */' }].map((f) => 'data: ' + JSON.stringify(f) + '\n\n').join('');
+  await p.route('**/events', (r) => r.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body }));
+  await p.goto(url);
+  await p.waitForSelector('#replaced', { timeout: 10000 });
+  await p.waitForTimeout(300);
+  const st = await p.evaluate(() => { const e = document.getElementById('hx-style'); return [e.textContent, e.dataset.hash]; });
+  check(st[0] === '/* a */' && st[1] === sha('/* a */'), `a sheet is replaced by a new hash and skipped for the same one (${st[0].slice(0, 40)})`);
+  await ctx.close();
+}
+
+// The runtime hooks are public: markup that is not std.ui's gets their behaviour from the same
+// documented attributes, with none of std.ui's classes. One frame of plain markup, and what the
+// page does with it.
+async function hooks(browser, url) {
+  console.log('\n— runtime hooks on plain markup');
+  const ctx = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const p = await ctx.newPage();
+  const posted = [];
+  const span = (id, tab) => ['span', [['id', id], ['data-roving', 'true'], ['tabindex', tab]], [id]];
+  const node = ['div', [], [
+    ['div', [['id', 'menu'], ['data-onscreen', 'true'], ['style', 'position: fixed; left: 2000px; top: 10px; width: 120px; height: 20px']], ['menu']],
+    ['div', [], [span('r0', '0'), span('r1', '-1'), span('r2', '-1')]],
+    ['ul', [['role', 'tree']], [
+      ['li', [['id', 'item'], ['role', 'treeitem'], ['aria-expanded', 'false'], ['tabindex', '0']], [
+        ['div', [['data-tree-select', 'true'], ['data-click', 'select']], [
+          ['span', [['data-tree-toggle', 'true'], ['data-click', 'toggle']], ['>']], 'Folder']],
+      ]],
+    ]],
+  ]];
+  const frame = { v: 1, theme: 'light', ops: [{ op: 'replace', path: [], node }] };
+  await p.route('**/events', (r) => r.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: 'data: ' + JSON.stringify(frame) + '\n\n' }));
+  await p.route('**/event', (r) => { const ev = JSON.parse(r.request().postData()); if (ev.msg != null) posted.push(ev.msg); return r.fulfill({ status: 204, body: '' }); });
+  await p.goto(url);
+  await p.waitForSelector('#item', { timeout: 10000 });
+  await p.waitForTimeout(100);
+  check(await p.evaluate(() => document.getElementById('menu').getBoundingClientRect().right <= innerWidth), 'data-onscreen keeps a node inside the window');
+  await p.focus('#r0');
+  await p.keyboard.press('ArrowRight');
+  check(await p.evaluate(() => document.activeElement.id === 'r1' && document.getElementById('r1').tabIndex === 0 && document.getElementById('r0').tabIndex === -1), 'data-roving: → moves the focus and the tab stop');
+  await p.keyboard.press('End');
+  check(await p.evaluate(() => document.activeElement.id === 'r2'), 'data-roving: End goes to the last');
+  await p.focus('#item');
+  await p.keyboard.press('ArrowRight');
+  await p.keyboard.press('Enter');
+  await p.waitForTimeout(200);
+  check(posted.join(' ') === 'toggle select', `data-tree-toggle opens a closed item on →, data-tree-select selects on Enter (${posted.join(' ')})`);
   await ctx.close();
 }
 
