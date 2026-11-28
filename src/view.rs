@@ -243,6 +243,96 @@ fn shape_err(what: &str, line: usize, col: usize) -> HelixError {
         .hint("build views with `ui.el(tag, props, children)` and `ui.text(s)`.")
 }
 
+/// The props the runtime knows, in a fixed order so a tree renders to one string. The
+/// event props (`click`, `input`, `change`, `submit`, `dismiss`, `scroll`) name the message
+/// the event sends, and `value` is what a click sends with it; `enter`/`exit` name a motion
+/// preset the client plays when the node arrives or leaves, and `layout` asks it to animate
+/// the node to its new position (FLIP).
+///
+/// THE list of what a node's props can say. Markup's attribute names (`parser::MARKUP_PROPS`)
+/// and `helix check --lint`'s check of a props record (`NODE_PROPS`) are derived from it, so
+/// a prop added here is one both know; `every_prop_parse_reads_is_listed` holds `parse` to it.
+const RENDERED_PROPS: [(&str, &str); 29] = [
+    ("class", "class"),
+    ("id", "id"),
+    ("role", "role"),
+    ("key", "data-key"),
+    ("click", "data-click"),
+    ("value", "data-value"),
+    ("input", "data-input"),
+    ("change", "data-change"),
+    ("submit", "data-submit"),
+    ("dismiss", "data-dismiss"),
+    ("scroll", "data-scroll"),
+    ("enter", "data-enter"),
+    ("exit", "data-exit"),
+    ("layout", "data-layout"),
+    // A shared element: two nodes with the same `share` name, in one frame and the next,
+    // are one thing moving — the client morphs the new one from where and how big the old
+    // one was (a row growing into its detail, a selection gliding between options).
+    ("share", "data-share"),
+    // A desktop app's gestures. `dblclick` and `contextmenu` name the message a double
+    // click or a right click (or the menu key) sends, with the node's `value`; `keydown`
+    // names the message a key in `shortcuts` (space-separated chords: "Enter Ctrl+K /")
+    // sends from inside the node, carrying the chord. `reveal: true` scrolls the node into
+    // view when it becomes the one revealed, and `copy` is text a click puts on the
+    // clipboard. All are data the page's own script reads: none is a handler.
+    ("dblclick", "data-dblclick"),
+    ("contextmenu", "data-contextmenu"),
+    ("keydown", "data-keydown"),
+    ("shortcuts", "data-shortcuts"),
+    ("reveal", "data-reveal"),
+    ("copy", "data-copy"),
+    // Gestures (the page's script does the dragging; the app hears the outcome). `drag`
+    // names the message a node sends when it is let go, with `drag: {dx, dy, vx, vy}`;
+    // `drag_axis` is "x", "y", "both" or a direction ("down", "left"…), and `drag_commit`
+    // the distance (px) a throw must reach to be sent at all. `reorder` on a container
+    // names the message its keyed children send when dragged into a new order (`{key,
+    // from, to}`); `resize` on a divider names the message that carries the size of the
+    // pane before it. `handle: true` marks the part of a draggable node that grabs it.
+    ("drag", "data-drag"),
+    ("drag_axis", "data-drag-axis"),
+    ("drag_commit", "data-drag-commit"),
+    ("reorder", "data-reorder"),
+    ("resize", "data-resize"),
+    ("handle", "data-drag-handle"),
+    // Between containers: containers with the same `reorder_group` trade rows (a board's
+    // columns), and a node with `drop` names the message a row let go over it sends.
+    ("reorder_group", "data-reorder-group"),
+    ("drop", "data-drop"),
+];
+
+/// The props markup's attribute names map to directly: the rendered ones, then `style` (a
+/// record, or a string of declarations) and `transition`, which `parse` writes into `style`.
+pub const DIRECT_PROPS: [&str; RENDERED_PROPS.len() + 2] = {
+    let mut out = [""; RENDERED_PROPS.len() + 2];
+    let mut i = 0;
+    while i < RENDERED_PROPS.len() {
+        out[i] = RENDERED_PROPS[i].0;
+        i += 1;
+    }
+    out[i] = "style";
+    out[i + 1] = "transition";
+    out
+};
+
+/// Every prop a node's props record can carry and the renderer reads: [`DIRECT_PROPS`], plus
+/// `aria` (a record of ARIA attributes), `data` (a record of the view's own `data-*` attributes,
+/// checked by [`data_name_problem`]) and `attrs` (raw HTML attributes). Any other field is
+/// ignored when the node is rendered.
+pub const NODE_PROPS: [&str; DIRECT_PROPS.len() + 3] = {
+    let mut out = [""; DIRECT_PROPS.len() + 3];
+    let mut i = 0;
+    while i < DIRECT_PROPS.len() {
+        out[i] = DIRECT_PROPS[i];
+        i += 1;
+    }
+    out[i] = "aria";
+    out[i + 1] = "data";
+    out[i + 2] = "attrs";
+    out
+};
+
 fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
     if !matches!(v, Value::Record(_) | Value::Dict(_)) {
         return Err(shape_err(&format!("found {}", crate::value::with_article(v.type_name())), line, col));
@@ -262,60 +352,7 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
     let props = Props::of(&props);
     let key = props.get("key").map(|k| text_of(&k, line, col)).transpose()?;
     let mut attrs: Vec<(String, String)> = Vec::new();
-    // The props the runtime knows, in a fixed order so a tree renders to one string. The
-    // event props (`click`, `input`, `change`, `submit`, `dismiss`, `scroll`) name the message
-    // the event sends, and `value` is what a click sends with it; `enter`/`exit` name a motion
-    // preset the client plays when the node arrives or leaves, and `layout` asks it to animate
-    // the node to its new position (FLIP).
-    for (prop, out) in [
-        ("class", "class"),
-        ("id", "id"),
-        ("role", "role"),
-        ("key", "data-key"),
-        ("click", "data-click"),
-        ("value", "data-value"),
-        ("input", "data-input"),
-        ("change", "data-change"),
-        ("submit", "data-submit"),
-        ("dismiss", "data-dismiss"),
-        ("scroll", "data-scroll"),
-        ("enter", "data-enter"),
-        ("exit", "data-exit"),
-        ("layout", "data-layout"),
-        // A shared element: two nodes with the same `share` name, in one frame and the next,
-        // are one thing moving — the client morphs the new one from where and how big the old
-        // one was (a row growing into its detail, a selection gliding between options).
-        ("share", "data-share"),
-        // A desktop app's gestures. `dblclick` and `contextmenu` name the message a double
-        // click or a right click (or the menu key) sends, with the node's `value`; `keydown`
-        // names the message a key in `shortcuts` (space-separated chords: "Enter Ctrl+K /")
-        // sends from inside the node, carrying the chord. `reveal: true` scrolls the node into
-        // view when it becomes the one revealed, and `copy` is text a click puts on the
-        // clipboard. All are data the page's own script reads: none is a handler.
-        ("dblclick", "data-dblclick"),
-        ("contextmenu", "data-contextmenu"),
-        ("keydown", "data-keydown"),
-        ("shortcuts", "data-shortcuts"),
-        ("reveal", "data-reveal"),
-        ("copy", "data-copy"),
-        // Gestures (the page's script does the dragging; the app hears the outcome). `drag`
-        // names the message a node sends when it is let go, with `drag: {dx, dy, vx, vy}`;
-        // `drag_axis` is "x", "y", "both" or a direction ("down", "left"…), and `drag_commit`
-        // the distance (px) a throw must reach to be sent at all. `reorder` on a container
-        // names the message its keyed children send when dragged into a new order (`{key,
-        // from, to}`); `resize` on a divider names the message that carries the size of the
-        // pane before it. `handle: true` marks the part of a draggable node that grabs it.
-        ("drag", "data-drag"),
-        ("drag_axis", "data-drag-axis"),
-        ("drag_commit", "data-drag-commit"),
-        ("reorder", "data-reorder"),
-        ("resize", "data-resize"),
-        ("handle", "data-drag-handle"),
-        // Between containers: containers with the same `reorder_group` trade rows (a board's
-        // columns), and a node with `drop` names the message a row let go over it sends.
-        ("reorder_group", "data-reorder-group"),
-        ("drop", "data-drop"),
-    ] {
+    for (prop, out) in RENDERED_PROPS {
         if let Some(v) = props.get(prop) {
             let t = if prop == "class" { class_of(&v, line, col)? } else { text_of(&v, line, col)? };
             if prop == "class" && t.is_empty() {
@@ -685,6 +722,29 @@ mod tests {
             Value::Array(a) => a.to_values().iter().map(|o| format!("{o}")).collect(),
             other => panic!("not an array: {other}"),
         }
+    }
+
+    /// `NODE_PROPS` is what `helix check --lint` holds a props record to, so a prop `parse`
+    /// reads that is not in it would be reported as a mistake on every correct use. Every
+    /// `props.get("…")` in `parse` is a prop the list names, and markup's list is the
+    /// renderer's direct props, in order.
+    #[test]
+    fn every_prop_parse_reads_is_listed() {
+        let src = include_str!("view.rs");
+        let from = src.find("fn parse(v: &Value").unwrap();
+        let to = src[from..].find("\nfn children(").unwrap() + from;
+        let mut read = 0;
+        for piece in src[from..to].split("props.get(\"").skip(1) {
+            let name = &piece[..piece.find('"').unwrap()];
+            assert!(NODE_PROPS.contains(&name), "`parse` reads the prop `{name}`, which NODE_PROPS does not list");
+            read += 1;
+        }
+        assert!(read >= 5, "found only {read} literal prop reads; did `parse` move?");
+        for (prop, _) in RENDERED_PROPS {
+            assert!(DIRECT_PROPS.contains(&prop) && NODE_PROPS.contains(&prop));
+        }
+        assert_eq!(&NODE_PROPS[..DIRECT_PROPS.len()], &DIRECT_PROPS[..]);
+        assert!(!NODE_PROPS.contains(&""));
     }
 
     #[test]

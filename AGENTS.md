@@ -96,6 +96,11 @@ fn main(replay: Bool = false, port: Int = 8080) = if replay then ui.replay(spec,
   `shadow-1`. Dark mode is `theme: (m) => if m.dark then "dark" else "light"` and the tokens
   follow it. An unknown class renders nothing, silently — `helix check --lint` names the ones
   that look like utilities but are not.
+- **A props key the renderer does not read is ignored, silently** (`aira:`, `onclick:`,
+  `className:`, `href:` outside `attrs`). `helix check --lint` names each one written
+  literally in `ui.el(tag, {…}, kids)`, `ui.with_props(node, {…})` or a `{tag, props, children}`
+  record, with the fix markup gives (`aria`, `click: "save"`, `class`, `attrs: {href: …}`); a
+  props record built at run time, or a spread's fields, is not checked.
 - **The cascade, and a design system's own look:** the page's CSS is `@layer hx-components,
   hx-utilities;`, then std.ui's tokens and components in `hx-components`, then the app's `style:`
   UNLAYERED (it beats both), and the utilities in `hx-utilities` (they beat components, whatever
@@ -171,7 +176,11 @@ cmp a.out b.out && cmp a.out c.out
 - Imports are `import lib.stats` (for `lib/stats.helix`), `import lib.stats as st`, or
   `import lib.stats.{mean, sd}` to bring names in unqualified. Not `use`, not
   `from … import …`. **Only `export fn` / `export` names can be imported**: mark what a
-  test file or another module needs (`export fn total(xs) = …`). **`import std.ui`** is built in (bound as `ui`): the app library —
+  test file or another module needs (`export fn total(xs) = …`). A module CONSTANT is
+  `export NAME = value` (`export STYLE = """…"""`, `export N = 3`), imported like a
+  function: `import lib.theme.{STYLE}`, or `th.STYLE` after `import lib.theme as th`.
+  A library from another directory or repository is a dependency, not a path: see
+  Packaging. **`import std.ui`** is built in (bound as `ui`): the app library —
   `helix describe app` for the whole surface, `examples/apps/gallery.helix` for every component.
 - **A `for` loop is a fold: only names bound before it survive it.** `for x in xs { total += x }`
   is notation the parser turns into `xs.reduce(…)` (ADR 0066), so nothing is mutated and all
@@ -244,10 +253,37 @@ The `helix` floor is the field to always set: an older binary opening the projec
 sixty confusing ways on syntax it doesn't know. Dependencies are hash-pinned in
 `helix.lock` (`helix sync` / `helix verify`).
 
+**A library is used as a dependency — THE way, not `HELIX_PATH`.** Declare it, then sync:
+
+```toml
+[dependencies]
+rm = { path = "../rm" }               # a checkout beside this project
+# or a release on GitHub: the archive of a tag, pinned by the tarball's sha256
+# rm = { url = "https://github.com/OWNER/rm/archive/refs/tags/v0.3.0.tar.gz", sha256 = "<64 hex>" }
+```
+
+`helix add rm --path ../rm` (or `--url <tarball>`, which downloads it once and writes the
+`sha256` for you) edits the manifest; `helix sync` writes `helix.lock`. The key is the
+package's own `name` (`helix add` refuses a mismatch). It is the first segment of every
+import of the library, from any file in the project, with no environment variable:
+
+- `import rm` loads the package's `rm.helix`; `rm.button(…)`, `rm.STYLE`;
+- `import rm.widgets.button.{button}` loads `widgets/button.helix` inside it;
+- markup reads it as std.ui reads: `<rm.Button variant="primary">Save</rm.Button>`.
+
+A `url` download is refused unless its bytes match the `sha256`, and the lockfile pins
+both kinds by content, so a changed dependency is an error (`helix verify` says which)
+rather than a silently different program. A GitHub archive's single top folder
+(`rm-0.3.0/`) is the package root. `HELIX_PATH` is for developing the toolchain's
+own `std/`, not for libraries.
+
 ## For contributors
 
 - Gate before any commit: `bash scripts/gate.sh < /dev/null` (the stdin redirect is
-  mandatory). **Never run `cargo fmt`.**
+  mandatory). **Never run `cargo fmt`.** Mid-change, `bash scripts/gate.sh --quick < /dev/null`
+  runs clippy, the unit tests, `helix check`/`fmt --check` on the changed `.helix` files and
+  the CLI tests related to the changed files (by a table of name words in the script) in a
+  few minutes. It is NOT the merge bar and says so.
 - Every fix ships with a regression test confirmed to FAIL on the previous binary
   first, on all three engines.
 - Design decisions live in `docs/adr/`; read the ADR before changing a semantics.

@@ -13,14 +13,26 @@
 # this is a faithful gate; `release` is only needed to validate the actual shipped
 # binary.
 #
-#   Usage: scripts/gate.sh [gate|dev|release]     (default: gate)
+#   Usage: scripts/gate.sh [--quick] [gate|dev|release]     (default: gate)
 #     gate    - opt-3, no LTO (fast + full-speed tests)   <- use this normally
 #     dev     - unoptimized crate (fastest compile; slower fuzzers)
 #     release - the real shipping build (fat-LTO, slow)   <- pre-ship only
+#     --quick - the mid-iteration loop (see QUICK below). NOT the merge bar.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-PROFILE="${1:-gate}"
+QUICK=0
+ARGS=()
+for a in "$@"; do
+  case "$a" in
+    --quick) QUICK=1 ;;
+    *) ARGS+=("$a") ;;
+  esac
+done
+# GATE_QUICK=1 is the older spelling of --quick.
+if [ "${GATE_QUICK:-0}" = "1" ]; then QUICK=1; fi
+
+PROFILE="${ARGS[0]:-gate}"
 case "$PROFILE" in
   # `postgres` is built into the gate (2026-09-04) so its wire-protocol tests — a fake
   # server proving what the client sends — run in every gate. It was the one feature whose
@@ -46,14 +58,103 @@ log() {
   PHASE_T=$SECONDS
 }
 
-# GATE_QUICK=1: the mid-iteration loop — clippy + lib tests only. LOUDLY not
-# the merge bar (no CLI suite, no parity diff, no checkall); the full gate is
-# still the only thing allowed to call a change done.
-if [ "${GATE_QUICK:-0}" = "1" ]; then
-  echo "== QUICK LOOP: lib tests only — NOT the merge bar =="
-  cargo clippy --all-targets --features postgres -- -D warnings 2>&1 | tail -2 || rc=1
-  cargo test "${TEST_ARGS[@]}" --lib 2>&1 | grep -E "test result:|FAILED|panicked" | tail -6 || rc=1
-  echo "QUICK_RC=$rc (run the full gate before calling it done)"
+# QUICK: the mid-iteration loop, in minutes rather than the full gate's 6-20. LOUDLY not the
+# merge bar: no full CLI suite, no dual-engine campaign, no dfdiff, no vmparity, no checkall.
+# It runs
+#   1. clippy, exactly as the full gate does (`--all-targets -D warnings`);
+#   2. the unit tests, through the BIN target (`--bin helix`), never `--lib`. `src/lib.rs` is an
+#      empty file (kept for ADR 0069), so `--lib` builds an empty library and runs ZERO tests
+#      while reporting success: every unit test lives in main.rs's module tree. The old
+#      GATE_QUICK=1 loop ran exactly that, so it could not fail; GATE_QUICK=1 now means --quick;
+#   3. `helix check` and `helix fmt --check` on the .helix files that changed;
+#   4. the CLI tests whose NAMES contain a word the table below gives for a changed file, plus
+#      every CLI test whose `fn` line the diff adds. That table is the whole mapping: a test
+#      runs because its name contains `markup`, not because anything inferred a dependency.
+#      A change the table does not cover runs no CLI test, and says so.
+# "Changed" is the diff from where this branch left origin/main (or HEAD when there is no
+# origin/main), committed or not, plus untracked files.
+if [ "$QUICK" = "1" ]; then
+  echo "== QUICK GATE — NOT the merge bar: run 'bash scripts/gate.sh < /dev/null' before calling a change done =="
+  BASE=$(git merge-base HEAD origin/main 2>/dev/null || git rev-parse HEAD)
+  mapfile -t CHANGED < <( { git diff --name-only "$BASE"; git ls-files --others --exclude-standard; } | sort -u)
+  echo "changed since ${BASE:0:12}: ${#CHANGED[@]} file(s)"
+
+  # changed-file pattern -> words a related CLI test's name contains.
+  words_for() {
+    case "$1" in
+      src/markup.rs|src/parser.rs|src/lexer.rs) echo "markup parse syntax" ;;
+      src/module.rs|src/pkg.rs|src/registry.rs) echo "import module depend package lock manifest workspace" ;;
+      src/main.rs|src/climain.rs) echo "check lint cli help version args" ;;
+      src/types.rs|src/types/*) echo "check type" ;;
+      src/fold/*) echo "fold" ;;
+      src/view.rs|std/ui.helix|src/style.rs|src/style_palette.rs|src/uidocs.rs) echo "ui_ view app markup style" ;;
+      src/serve.rs|src/http.rs|src/net.rs|src/localnet.rs|src/cookiejar.rs) echo "http serve" ;;
+      src/vm.rs|src/vm/*|src/bytecode.rs|src/bytecode/*|src/interp.rs|src/interp/*|src/jit.rs|src/jit/*|src/value.rs|tests/corpus/*) echo "engine corpus" ;;
+      src/docs.rs|src/syntaxdocs.rs|src/apisearch.rs|src/envdocs.rs|docs/reference.md) echo "describe doc search reference" ;;
+      src/fmt.rs) echo "fmt format" ;;
+      src/emit_rust.rs) echo "emit rust" ;;
+      src/effects.rs|src/capability.rs) echo "effects capab" ;;
+      src/doctest.rs) echo "test_ doc" ;;
+      src/dataframe.rs|src/backend/*|src/framefmt.rs) echo "dataframe frame csv" ;;
+      src/db.rs|src/pg/*) echo "db sql postgres" ;;
+      src/python.rs|src/managed.rs) echo "python" ;;
+      src/tape.rs|src/devwatch.rs) echo "replay watch" ;;
+      src/bundle.rs|src/hbc.rs|src/appbuild.rs) echo "build bundle" ;;
+      src/jitexplain.rs) echo "explain" ;;
+    esac
+  }
+  WORDS=()
+  HELIX_CHANGED=()
+  for f in "${CHANGED[@]}"; do
+    for w in $(words_for "$f"); do WORDS+=("$w"); done
+    case "$f" in
+      tests/corpus/*) ;;  # negative fixtures that must NOT check; the corpus test pins them
+      *.helix) [ -f "$f" ] && HELIX_CHANGED+=("$f") ;;
+    esac
+  done
+  # The CLI tests this diff adds or edits the `fn` line of, by name.
+  while read -r t; do WORDS+=("$t"); done < <(git diff "$BASE" -- tests/cli.rs | sed -n 's/^+fn \([a-z0-9_]*\)(.*/\1/p')
+  mapfile -t WORDS < <(printf '%s\n' "${WORDS[@]}" | sed '/^$/d' | sort -u)
+
+  log "clippy (--all-targets -D warnings)"
+  CLOG=$(mktemp)
+  cargo clippy --all-targets --features postgres -- -D warnings >"$CLOG" 2>&1 || rc=1
+  grep -E "^error|^warning:" "$CLOG" | tail -8 || true
+  tail -1 "$CLOG"
+  rm -f "$CLOG"
+
+  log "unit tests (--bin helix, $PROFILE)"
+  TLOG=$(mktemp)
+  cargo test "${TEST_ARGS[@]}" --bin helix >"$TLOG" 2>&1 || rc=1
+  grep -E "test result:|FAILED|error\[|panicked" "$TLOG" | cut -c1-240 | tail -12
+  # A run that ran nothing is a failure, not a pass — the trap the `--lib` loop fell into.
+  if ! grep -qE "test result: (ok|FAILED)\. [1-9][0-9]* passed" "$TLOG"; then
+    echo "the unit-test step ran no test — that is a failure, not a pass"
+    rc=1
+  fi
+  rm -f "$TLOG"
+
+  log "helix check + fmt --check on ${#HELIX_CHANGED[@]} changed .helix file(s)"
+  cargo build "${TEST_ARGS[@]}" >/dev/null 2>&1 || rc=1
+  if [ "${#HELIX_CHANGED[@]}" -gt 0 ]; then
+    "$BIN" check "${HELIX_CHANGED[@]}" 2>&1 | tail -6 || rc=1
+    "$BIN" fmt --check "${HELIX_CHANGED[@]}" 2>&1 | tail -6 || rc=1
+  else
+    echo "(none)"
+  fi
+
+  log "related CLI tests"
+  if [ "${#WORDS[@]}" -gt 0 ]; then
+    echo "names containing: ${WORDS[*]}"
+    TLOG=$(mktemp)
+    cargo test "${TEST_ARGS[@]}" --test cli -- "${WORDS[@]}" >"$TLOG" 2>&1 || rc=1
+    grep -E "test result:|FAILED|error\[|panicked" "$TLOG" | cut -c1-240 | tail -12
+    rm -f "$TLOG"
+  else
+    echo "no changed file is in the table in scripts/gate.sh, so no CLI test ran"
+  fi
+
+  log "QUICK_RC=$rc — NOT the merge bar: the full gate is 'bash scripts/gate.sh < /dev/null'"
   exit "$rc"
 fi
 

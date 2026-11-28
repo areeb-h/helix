@@ -791,6 +791,47 @@ impl Loader {
                         "expected `{}` beside this file or under the project root; {anchor}",
                         rel.display()
                     );
+                    // A DEPENDENCY'S MODULE IS LOOKED FOR IN THE DEPENDENCY. The hint above was
+                    // about the project root, which is not where `import rm.widgets.x` looks when
+                    // `rm` is declared in `[dependencies]`: the reader was sent to the wrong
+                    // directory. Name the manifest that declared it and the file that is not there.
+                    if let Some(d) = self.deps.get(&segments[0]) {
+                        let first = &segments[0];
+                        let inside = if segments.len() == 1 {
+                            PathBuf::from(format!("{}.helix", segments[0]))
+                        } else {
+                            import_rel_path(&segments[1..])
+                        };
+                        hint = format!(
+                            "`{first}` is the dependency declared in `{}`, whose source is `{}`, and it has no \
+                             `{}`{}",
+                            self.project_root.join("helix.toml").display(),
+                            d.display(),
+                            inside.display(),
+                            if segments.len() == 1 {
+                                format!(" (`import {first}` loads the package's own `{first}.helix`)")
+                            } else {
+                                String::new()
+                            },
+                        );
+                    } else if segments[0] != "std"
+                        && !self.store.is_file(&dir.join(format!("{}.helix", segments[0])))
+                        && !dir.join(&segments[0]).exists()
+                        && !self.project_root.join(&segments[0]).exists()
+                    {
+                        // Nothing called `rmx` is anywhere near, so it may be a library — which
+                        // is a dependency, not a path to find.
+                        let manifest = if self.anchored_by_manifest {
+                            format!("`{}`", self.project_root.join("helix.toml").display())
+                        } else {
+                            "a `helix.toml` (`helix new <name>` writes one)".to_string()
+                        };
+                        hint.push_str(&format!(
+                            ".\nnote: if `{0}` is a library, it is a dependency: declare it under \
+                             `[dependencies]` in {manifest} (`helix add {0} --path <dir>`) and run `helix sync`",
+                            segments[0]
+                        ));
+                    }
                     // THE DOUBLED-SEGMENT CASE, which is the one a multi-package repo hits.
                     // With a manifest in `ui/`, `import ui.parse` written inside `ui/`
                     // resolves to `ui/ui/parse.helix`. The first segment matching the root's
@@ -1269,6 +1310,21 @@ fn rw(e: &mut Expr, ctx: &Ctx, bound: &HashSet<String>) -> Result<(), HelixError
     // because they replace the whole node. The member must be exported by the module.
     if let Expr::Method { recv, name, args, named, line, col, .. } = e
         && let Some(dep) = module_of(recv, ctx, bound) {
+            // A COMPONENT, BY ITS TAG'S SPELLING (ADR 0061). Markup writes `<rm.Card>` as a call
+            // of `rm.Card`, because only this module knows which of `Card` and `card` the module
+            // defines — the parser, seeing one file, used to snake-case it and so could not call a
+            // library's `fn Card`. A capitalised member the module does not export is its
+            // snake-case export when that exists (`<ui.TextInput>` is `ui.text_input`), as a
+            // capitalised tag is in a single file. Every other name resolves as written.
+            if name.starts_with(|c: char| c.is_ascii_uppercase())
+                && let Some(exports) = ctx.import_exports.get(&dep)
+                && !exports.contains(name.as_str())
+            {
+                let snake = crate::parser::snake_case(name);
+                if exports.contains(&snake) {
+                    *name = snake;
+                }
+            }
             check_exported(ctx, recv, &dep, name, *line, *col)?;
             for a in args.iter_mut() {
                 rw(a, ctx, bound)?;

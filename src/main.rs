@@ -117,6 +117,7 @@ mod sam {
     }
 }
 mod serve;
+mod shadow;
 mod simd;
 mod stats;
 mod view;
@@ -3134,6 +3135,7 @@ fn check_file_structured(path: &std::path::Path) -> Result<module::Loaded, modul
 fn structured_diag(mut e: HelixError, loaded: &module::Loaded) -> module::Diag {
     let (src, filename, local_line) = module::locate(&loaded.spans, e.line);
     e.line = local_line;
+    shadow::refine_not_callable(&mut e, src);
     let rendered = if loaded.multi_module {
         // The multi-module rewrite prefixes every imported name with `m<N>$` so two
         // modules can define `double`. That prefix is an implementation detail, and
@@ -3724,8 +3726,93 @@ fn lint_source(shown: &str, src: &str) -> Vec<String> {
     if let Ok(toks) = crate::lexer::lex(src)
         && let Ok(stmts) = crate::parser::parse(toks)
     {
+        // A parameter or local that hides a module-level function and is then CALLED: the
+        // call reaches the local (`fn menu(label, icon = missing) = … icon(label) …`). One
+        // note per binding, at its first such call; the same analysis names the shadow in
+        // the run-time error (`shadow::refine_not_callable`).
+        let mut shadow_seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for sh in crate::shadow::shadowed_calls(&stmts) {
+            if shadow_seen.insert((format!("{:?}", sh.binder), sh.name.clone())) {
+                notes.push((sh.line, format!("{shown}:{}: {}", sh.line, sh.note())));
+            }
+        }
+        // Where a props record reaches a view node, so its literal keys can be held to what
+        // the renderer reads (`view::NODE_PROPS`): `ui.el(tag, {…}, kids)` and
+        // `ui.with_props(node, {…})` through an `import std.ui` (or those names imported from
+        // it unqualified, unless this file defines its own), and a literal node record
+        // `{tag: "…", props: {…}, children: …}`, which is also what markup builds.
+        let mut ui_aliases: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut ui_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for s in &stmts {
+            if let crate::ast::Stmt::Import { segments, alias, names, .. } = s
+                && segments.len() == 2
+                && segments[0] == "std"
+                && segments[1] == "ui"
+            {
+                match names {
+                    crate::ast::ImportNames::Module => {
+                        ui_aliases.insert(alias.as_str());
+                    }
+                    crate::ast::ImportNames::Selected(ns) => {
+                        ui_names.extend(ns.iter().map(|n| n.as_str()).filter(|n| *n == "el" || *n == "with_props"));
+                    }
+                    crate::ast::ImportNames::Glob { except } => {
+                        ui_names.extend(["el", "with_props"].into_iter().filter(|n| !except.iter().any(|x| x == n)));
+                    }
+                }
+            }
+        }
+        for s in &stmts {
+            if let crate::ast::Stmt::Func { name, .. } = s {
+                ui_names.remove(name.as_str());
+            }
+        }
         for s in &stmts {
             crate::visit::walk_stmt(s, &mut |e| {
+                // A props record's literal keys (a field beside a spread is literal too; the
+                // spread's own fields are not seen, so a record built at run time is never
+                // judged). A key the renderer does not read is ignored when the node renders.
+                let props: Option<(&Expr, usize)> = match e {
+                    Expr::Record(fields)
+                        if matches!(fields.iter().find(|(k, _)| k == "tag"), Some((_, Expr::Str(_))))
+                            && fields.iter().any(|(k, _)| k == "children") =>
+                    {
+                        let at = crate::visit::expr_pos(e).map(|(l, _)| l).unwrap_or(0);
+                        fields.iter().find(|(k, _)| k == "props").map(|(_, v)| (v, at))
+                    }
+                    Expr::Method { recv, name, args, named, line, .. }
+                        if (name == "el" || name == "with_props")
+                            && matches!(&**recv, Expr::Ident { name: a, .. } if ui_aliases.contains(a.as_str())) =>
+                    {
+                        let key = if name == "el" { "props" } else { "extra" };
+                        args.get(1).or_else(|| named.iter().find(|(k, _)| k == key).map(|(_, v)| v)).map(|v| (v, *line))
+                    }
+                    Expr::Call { name, args, line, .. } if ui_names.contains(name.as_str()) => args.get(1).map(|v| (v, *line)),
+                    _ => None,
+                };
+                if let Some((p, at)) = props {
+                    let keys: Vec<(&str, &Expr)> = match p {
+                        Expr::Record(fields) => fields.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+                        Expr::RecordUpdate { parts, .. } => parts
+                            .iter()
+                            .filter_map(|part| match part {
+                                crate::ast::RecordPart::Field(k, v) => Some((k.as_str(), v)),
+                                crate::ast::RecordPart::Spread(_) => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    for (k, v) in keys {
+                        if let Some(problem) = crate::parser::prop_key_problem(k) {
+                            let line = crate::visit::expr_pos(v).map(|(l, _)| l).filter(|l| *l > 0).unwrap_or(at);
+                            if line > 0 {
+                                notes.push((line, format!("{shown}:{line}: {problem}")));
+                            } else {
+                                notes.push((0, format!("{shown}: {problem}")));
+                            }
+                        }
+                    }
+                }
                 // HTML that nests what it cannot: a browser repairs it in ways the view did not
                 // say, and a screen reader reads a button full of list items as one blob. Only
                 // literal tags are checked (markup's), and only the rules that always hold.
@@ -4413,6 +4500,9 @@ fn run_program(program: &mut Vec<ast::Stmt>, spans: &[module::Span], multi: bool
 fn render_err(mut e: HelixError, spans: &[module::Span], multi: bool) -> String {
     let (src, filename, local_line) = module::locate(spans, e.line);
     e.line = local_line;
+    // Every engine's error, and the checker's, passes through here, so naming a shadow in a
+    // "… is not a function" hint keeps all three byte-identical.
+    shadow::refine_not_callable(&mut e, src);
     let r = e.render(src, filename);
     if multi { strip_mangling(&r) } else { r }
 }

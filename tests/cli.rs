@@ -20291,3 +20291,252 @@ fn an_unannotated_main_parameter_binds_as_its_default_s_type() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The three engines, as `helix` selects them.
+const LIB_DX_ENGINES: [&[(&str, &str)]; 3] = [&[], &[("HELIX_NOJIT", "1")], &[("HELIX_NOVM", "1")]];
+
+/// A fresh temp directory holding `files` (paths may have `/`), for the library tests.
+fn lib_dx_tree(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("helix_libdx_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (name, src) in files {
+        let p = dir.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, src).unwrap();
+    }
+    dir
+}
+
+/// `export NAME = value` is how a library exports a constant (a stylesheet, a size), and it
+/// imports exactly as a function does: by name, or through an alias. An exported function may
+/// use the module's constants, private ones included; a private constant is refused at the
+/// import. `helix describe export` documents the form (it had no entry).
+#[test]
+fn exported_constants_import_like_functions() {
+    let lib = "export STYLE = \"\"\".btn { color: red }\"\"\"\nexport N = 3\nSECRET = 7\n\
+               export fn styled(s) = \"{STYLE}|{s}|{N}|{SECRET}\"\n";
+    let dir = lib_dx_tree(
+        "consts",
+        &[
+            ("lib/theme.helix", lib),
+            ("sel.helix", "import lib.theme.{STYLE, N, styled}\nprint(STYLE)\nprint(N + 1)\nprint(styled(\"x\"))\n"),
+            ("alias.helix", "import lib.theme as th\nprint(th.STYLE)\nprint(th.N * 2)\nprint(th.styled(\"y\"))\n"),
+            ("private.helix", "import lib.theme.{SECRET}\nprint(SECRET)\n"),
+            ("private_q.helix", "import lib.theme as th\nprint(th.SECRET)\n"),
+        ],
+    );
+    let p = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    for env in LIB_DX_ENGINES {
+        let (out, err, code) = run(&[&p("sel.helix")], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, ".btn { color: red }\n4\n.btn { color: red }|x|3|7\n", "{env:?}");
+        let (out, err, code) = run(&[&p("alias.helix")], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, ".btn { color: red }\n6\n.btn { color: red }|y|3|7\n", "{env:?}");
+    }
+    let (out, err, code) = run(&["check", &p("sel.helix"), &p("alias.helix")], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    for f in ["private.helix", "private_q.helix"] {
+        let (_, err, code) = run(&[&p(f)], &[], "");
+        assert_ne!(code, Some(0), "{f}");
+        assert!(err.contains("`SECRET` is not exported by module"), "{f}: {err}");
+    }
+    let (out, err, code) = run(&["describe", "export"], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("export NAME = value") && out.contains("import lib.theme.{STYLE"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// THE way to use a library: a `helix.toml` path dependency and `helix sync`, after which the
+/// dependency's name starts every import of it — the package's own module, a nested one, a
+/// constant, and its components in markup (a lower-case `fn button` and a `fn Card`), on all
+/// three engines and under `helix check`, with no `HELIX_PATH`. A module the dependency does
+/// not have names the manifest that declared it, not the project root it was never looked for in.
+#[test]
+fn a_library_is_a_path_dependency() {
+    let dir = lib_dx_tree(
+        "dep",
+        &[
+            ("rm/helix.toml", "[package]\nname = \"rm\"\nversion = \"0.1.0\"\n"),
+            (
+                "rm/rm.helix",
+                "export STYLE = \"\"\".rm-btn { color: red }\"\"\"\n\
+                 export fn button(variant = \"secondary\", children = []) = {tag: \"button\", props: {class: \"rm-btn {variant}\"}, children: children}\n\
+                 export fn Card(title, children = []) = {tag: \"section\", props: {class: \"rm-card\"}, children: [{tag: \"h2\", props: {}, children: [title]}, ...children]}\n",
+            ),
+            ("rm/widgets/chip.helix", "export fn chip(label) = {tag: \"span\", props: {class: \"chip\"}, children: [label]}\n"),
+            ("app/helix.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrm = { path = \"../rm\" }\n"),
+            (
+                "app/main.helix",
+                "import std.ui\nimport rm\nimport rm.widgets.chip.{chip}\nprint(rm.STYLE)\n\
+                 print(view_html(<rm.Button variant=\"primary\">Save</rm.Button>))\n\
+                 print(view_html(<rm.Card title=\"Plan\"><p>{chip(\"pro\")}</p></rm.Card>))\n",
+            ),
+            ("app/missing.helix", "import rm.widgets.nope\nprint(1)\n"),
+        ],
+    );
+    let app = dir.join("app");
+    let (out, err, code) = run_in(&app, &["sync"], &[], "");
+    assert_eq!(code, Some(0), "sync: {out}{err}");
+    let want = ".rm-btn { color: red }\n<button class=\"rm-btn primary\">Save</button>\n\
+                <section class=\"rm-card\"><h2>Plan</h2><p><span class=\"chip\">pro</span></p></section>\n";
+    for env in LIB_DX_ENGINES {
+        let (out, err, code) = run_in(&app, &["main.helix"], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, want, "{env:?}");
+    }
+    let (out, err, code) = run_in(&app, &["check", "main.helix"], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (_, err, code) = run_in(&app, &["missing.helix"], &[], "");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("`rm` is the dependency declared in") && err.contains("helix.toml"), "{err}");
+    assert!(err.contains("it has no `widgets/nope.helix`") || err.contains("it has no `widgets\\nope.helix`"), "{err}");
+    assert!(!err.contains("under the project root"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ADR 0061 markup for an imported user module reads as std.ui does: `<rm.Button …>` with
+/// `import lib.rm as rm`, props and children, a component the module defines capitalised
+/// (`fn Card`, which the parser used to snake-case to `card` and so could not call) and one it
+/// defines lower-case, on all three engines and `helix check`.
+#[test]
+fn markup_calls_an_imported_modules_components() {
+    let rm = "export fn button(caption = \"\", variant = \"secondary\", children = []) = \
+              {tag: \"button\", props: {class: \"btn {variant}\", aria: {label: caption}}, children: children}\n\
+              export fn Card(title, children = []) = {tag: \"section\", props: {}, children: [{tag: \"h2\", props: {}, children: [title]}, ...children]}\n";
+    let main = "import std.ui\nimport lib.rm as rm\n\
+                print(view_html(<rm.Button variant=\"primary\" caption=\"Save it\">Save <b>now</b></rm.Button>))\n\
+                print(view_html(<rm.Card title=\"T\"><rm.Button>Go</rm.Button></rm.Card>))\n\
+                print(view_html(<ui.Badge s=\"x\" tone=\"ok\" />) == view_html(ui.badge(\"x\", \"ok\")))\n";
+    let sel = "import std.ui\nimport lib.rm.{button}\nprint(view_html(<Button caption=\"x\" />))\n";
+    let dir = lib_dx_tree("markup", &[("lib/rm.helix", rm), ("main.helix", main), ("sel.helix", sel)]);
+    let entry = dir.join("main.helix");
+    let entry = entry.to_str().unwrap();
+    let want = "<button class=\"btn primary\" aria-label=\"Save it\">Save <b>now</b></button>\n\
+                <section><h2>T</h2><button class=\"btn secondary\" aria-label=\"\">Go</button></section>\ntrue\n";
+    for env in LIB_DX_ENGINES {
+        let (out, err, code) = run(&[entry], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, want, "{env:?}");
+    }
+    let (out, err, code) = run(&["check", entry], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    // A component imported by name is not a tag, and the hint says why (it pointed at std.ui).
+    let (_, err, code) = run(&[dir.join("sel.helix").to_str().unwrap()], &[], "");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("`button` is imported by name") && err.contains("<m.Button>"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A parameter (or local) that hides a module-level function and is then called: the run
+/// fails with "`icon` is a Missing, not a function", and the hint now says WHY — on all three
+/// engines alike, and from `helix check` when the checker or the fold meets it. `--lint` notes
+/// it before anything runs. A call of a local that hides nothing keeps the generic hint.
+#[test]
+fn a_parameter_that_hides_a_function_is_named() {
+    let single = "fn icon(n) = \"<{n}>\"\nfn menu(label, icon = missing) = \"{label} {icon(label)}\"\n\
+                  fn main(who: String = \"a\") = print(menu(who))\n";
+    let local = "fn icon(n) = \"<{n}>\"\nfn menu(label) = do {\n  icon = \"star\"\n  icon(label)\n}\n\
+                 fn main(who: String = \"a\") = print(menu(who))\n";
+    let lib = "export fn icon(n) = \"<{n}>\"\n";
+    let imported = "import lib.icons.{icon}\nexport fn menu(label, icon = missing) = icon(label)\n";
+    let entry = "import lib.menu as m\nfn main(who: String = \"a\") = print(m.menu(who))\n";
+    let plain = "fn menu(label, f = missing) = f(label)\nfn main(who: String = \"a\") = print(menu(who))\n";
+    let dir = lib_dx_tree(
+        "shadow",
+        &[
+            ("single.helix", single),
+            ("local.helix", local),
+            ("lib/icons.helix", lib),
+            ("lib/menu.helix", imported),
+            ("entry.helix", entry),
+            ("plain.helix", plain),
+        ],
+    );
+    let p = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    let param_hint = "`icon` here is the parameter `icon` of `menu`, which hides the function `icon` (line 1)";
+    for env in LIB_DX_ENGINES {
+        let (_, err, code) = run(&[&p("single.helix")], env, "");
+        assert_ne!(code, Some(0));
+        assert!(err.contains("`icon` is a Missing, not a function"), "{env:?}: {err}");
+        assert!(err.contains(param_hint), "{env:?}: {err}");
+        let (_, err, _) = run(&[&p("entry.helix")], env, "");
+        assert!(
+            err.contains("`icon` here is the parameter `icon` of `menu`, which hides the `icon` imported from `lib.icons`"),
+            "{env:?}: {err}"
+        );
+        assert!(err.contains("menu.helix:2"), "{env:?}: {err}");
+        let (_, err, _) = run(&[&p("plain.helix")], env, "");
+        assert!(err.contains("`f` is a Missing, not a function") && !err.contains("hides"), "{env:?}: {err}");
+    }
+    // The three engines say it byte for byte alike.
+    let outs: Vec<String> = LIB_DX_ENGINES.iter().map(|env| run(&[&p("single.helix")], env, "").1).collect();
+    assert!(outs.iter().all(|o| *o == outs[0]), "{outs:?}");
+    // The checker refuses the local one before it runs, with the same hint.
+    let (_, err, code) = run(&["check", &p("local.helix")], &[], "");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("`icon` here is a local `icon` bound in `menu`, which hides the function `icon` (line 1)"), "{err}");
+    // `--lint`: a note, never a failure.
+    let (out, err, code) = run(&["check", "--lint", &p("single.helix"), &p("entry.helix"), &p("plain.helix")], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("single.helix:2: `icon(…)` calls the parameter `icon` of `menu`, which hides the function `icon` (line 1)"),
+        "{out}"
+    );
+    assert!(out.contains("menu.helix:2: `icon(…)` calls the parameter `icon` of `menu`, which hides the `icon` imported from `lib.icons`"), "{out}");
+    assert!(!out.contains("`f(…)`"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A props record is data the renderer reads by name, so a key it does not know (`aira:` for
+/// `aria:`, React's `onclick`/`className`/`htmlFor`, an HTML attribute outside `attrs`) is
+/// silently ignored. `helix check --lint` names each literal one with the fix markup gives for
+/// the same mistake; correct props, markup, a props record built at run time and a file's own
+/// `el` are left alone, and the program runs exactly as before.
+#[test]
+fn lint_names_a_props_key_the_renderer_ignores() {
+    let src = "import std.ui\n\
+               fn el(a, b, c) = [a, b, c]\n\
+               base = {class: \"x\"}\n\
+               v = ui.el(\"button\", {aira: {label: \"Close\"}, onclick: \"close\", className: \"b\", clik: \"s\", href: \"/\"}, [])\n\
+               w = ui.el(\"label\", {...base, htmlFor: \"name\", tabIndex: \"0\"}, [])\n\
+               ok = ui.el(\"div\", {class: \"a\", id: \"b\", click: \"go\", value: 1, aria: {label: \"x\"}, attrs: {href: \"/\"}, style: {color: \"red\"}}, [])\n\
+               m = <div class=\"a\" aria-label=\"y\" data-row=\"1\" click=\"go\">hi</div>\n\
+               dynamic = ui.el(\"div\", base, [])\n\
+               mine = el(\"div\", {nope: 1}, [])\n\
+               node = {tag: \"p\", props: {onClick: \"go\"}, children: []}\n\
+               print(view_html(v))\n\
+               print(view_html(<li data-row-id={7}>x</li>))\n\
+               print(view_html(ui.el(\"li\", {data: {row_id: 7}}, [\"x\"])))\n\
+               print(view_html({tag: \"li\", props: {data_row: 1}, children: []}))\n";
+    let dir = lib_dx_tree("props", &[("props.helix", src)]);
+    let f = dir.join("props.helix");
+    let f = f.to_str().unwrap();
+    let (out, err, code) = run(&["check", "--lint", f], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let notes: Vec<&str> = out.lines().filter(|l| l.starts_with("lint ")).collect();
+    for want in [
+        "props.helix:4: `aira` is not a prop a view node reads; did you mean `aria`?",
+        "props.helix:4: `onclick` would be a script handler, which a view cannot carry",
+        "`click: \"save\"` posts {msg: \"save\"} to `update`",
+        "props.helix:4: `className` is `class` in Helix",
+        "props.helix:4: `clik` is not a prop a view node reads; did you mean `click`?",
+        "props.helix:4: `href` is the HTML attribute `href`, which goes in `attrs: {href: …}`",
+        "props.helix:5: `htmlFor` is the HTML attribute `for`, which goes in `attrs: {for: …}`",
+        "props.helix:5: `tabIndex` is the HTML attribute `tabindex`",
+        "`onClick` would be a script handler",
+        "a view's data attributes are one record, `data: {row: …}`, not `data_row`",
+    ] {
+        assert!(notes.iter().any(|n| n.contains(want)), "missing {want:?} in:\n{out}");
+    }
+    // `data` is a prop (markup's `data-row-id` and a record's `data: {row_id: …}` alike): no note.
+    assert_eq!(notes.len(), 9, "{out}");
+    assert!(!out.contains("`nope`"), "{out}");
+    // A lint changes nothing a program does.
+    for env in LIB_DX_ENGINES {
+        let (out, err, code) = run(&[f], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, "<button></button>\n<li data-row-id=\"7\">x</li>\n<li data-row-id=\"7\">x</li>\n<li></li>\n", "{env:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

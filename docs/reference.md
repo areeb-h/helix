@@ -2189,11 +2189,26 @@ Bring in another module: whole, aliased, specific names, or every export.
 
 `import lib.stats as st`
 
-**Note:** `import lib.stats` for `lib/stats.helix`, `as st` to alias, `import lib.stats.{mean, sd}` to bring names in unqualified, or `import lib.stats.*` for every export — `import lib.stats.* except {mean}` declines some. A glob name that is a builtin is refused unless the file also imports it by name or declines it; an `except` name must be an export. Not `use`, not `from … import …`. Keywords: module, use, require, include, package, library, namespace, dependency, glob, star, wildcard.
+**Note:** `import lib.stats` for `lib/stats.helix`, `as st` to alias, `import lib.stats.{mean, sd}` to bring names in unqualified, or `import lib.stats.*` for every export — `import lib.stats.* except {mean}` declines some. A glob name that is a builtin is refused unless the file also imports it by name or declines it; an `except` name must be an export. Not `use`, not `from … import …`. A LIBRARY is a dependency, not a path: declare it in `helix.toml` (`[dependencies] rm = { path = "../rm" }`, or a `url` tarball pinned by its `sha256`), run `helix sync`, and its name starts every import of it from any file — `import rm` (the package's `rm.helix`), `import rm.widgets.button.{button}`, and `<rm.Button>` in markup — with no `HELIX_PATH`. Keywords: module, use, require, include, package, library, namespace, dependency, glob, star, wildcard, helix.toml.
 
 ```
 >>> print(1)
 1
+```
+
+### `export`
+
+Make a function or a constant importable: only `export` names cross a module boundary.
+
+`export fn total(xs) = xs.sum()`
+
+**Note:** `export fn name(…) = …` for a function and `export NAME = value` for a module constant (`export STYLE = """…"""`, `export SIZES = [8, 12, 16]`). Both import the same way: `import lib.theme.{STYLE, twice}`, or `th.STYLE` after `import lib.theme as th`. A name without `export` is private to its file, and importing it is refused at the import, naming the module. An exported function may use the file's private names. Keywords: export, public, pub, visibility, constant, const, module constant, library, api.
+
+```
+>>> export N = 3
+>>> export fn twice(x) = x * 2
+>>> print(twice(N))
+6
 ```
 
 ### `app`

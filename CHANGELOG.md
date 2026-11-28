@@ -4,6 +4,35 @@
 
 ### Added
 
+- **`export NAME = value` is documented as how a module exports a constant** (a stylesheet, a
+  size table), and pinned by a test: it imports as a function does, by name
+  (`import lib.theme.{STYLE}`) or through an alias (`th.STYLE`); an exported function may use
+  the module's private constants; a private one is refused at the import, naming the module.
+  `helix describe export` (and `helix search export`) now answer: there was no entry.
+- **A parameter that hides a function is named.** `fn menu(label, icon = missing) = … icon(label)`,
+  in a file that defines (or imports by name) `fn icon`, failed with "`icon` is a Missing, not a
+  function" and the generic hint. The hint now says "`icon` here is the parameter `icon` of `menu`,
+  which hides the function `icon` (line 1) …" — identically on all three engines, and from
+  `helix check` when the checker or the fold meets it — and only when that is what happened.
+  `helix check --lint` notes such a call before anything runs (a note, never a failure).
+- **`helix check --lint` names a props key the renderer ignores.** `ui.el("button", {aira: …,
+  onclick: "close", className: "b", href: "/"}, [])` rendered without a word. Each literal key in
+  `ui.el(tag, {…}, kids)`, `ui.with_props(node, {…})` or a `{tag, props, children}` record that a
+  node does not read gets a note with markup's own correction: `did you mean \`aria\`?`, the
+  `click: "save"` a handler name stands for, `class`, `attrs: {for: …}`. A record built at run
+  time, or a spread's fields, is not judged. What a node reads is now ONE list in `src/view.rs`
+  (`NODE_PROPS`); markup's attribute names are derived from it instead of being a second copy.
+- **`bash scripts/gate.sh --quick < /dev/null`**: clippy, the unit tests, `helix check`/`fmt
+  --check` on the changed `.helix` files and the CLI tests a table in the script relates to the
+  changed files (by words in their names), in minutes. It prints that it is NOT the merge bar.
+  The old `GATE_QUICK=1` loop it replaces ran `cargo test --lib`, and the crate's library target
+  is empty, so it ran no unit test at all.
+- **A library is a dependency, documented as THE way to use one.** `[dependencies] rm = { path =
+  "../rm" }` (or a GitHub tag archive as a `url`, pinned by its `sha256`) and `helix sync`, then
+  `import rm`, `import rm.widgets.button.{button}` and `<rm.Button>` resolve from any file with
+  no `HELIX_PATH` (AGENTS.md "Packaging", README, `helix describe import`). An end-to-end test
+  covers a path dependency's own module, a nested module, a constant and its components in
+  markup on all three engines and `helix check`.
 - **`ui.app({stylesheet: "full" | "tokens" | "none"})`: a design system brings its own look.**
   std.ui always put its whole sheet on the page — tokens, reset, page look and every component —
   so a design system built on Helix had to fight it. `"tokens"` keeps only std.ui's custom
@@ -136,6 +165,21 @@
 
 ### Fixed
 
+- **A module a dependency does not have names the dependency.** `import rm.widgets.nope` with
+  `rm` in `[dependencies]` said "expected `rm/widgets/nope.helix` beside this file or under the
+  project root" — a directory it was never looked for in. It now says "`rm` is the dependency
+  declared in `<root>/helix.toml`, whose source is `<dir>`, and it has no `widgets/nope.helix`".
+  An import whose first name is nothing nearby adds that a library is a dependency, and how to
+  declare one.
+- **Markup calls a library's capitalised components.** `<rm.Card>` with a module that defines
+  `fn Card` failed ("`card` is not exported by module `rm`"): the parser snake-cased every
+  qualified tag. On an imported module a tag now keeps its spelling and the loader calls `Card`
+  when the module exports it, else `card`, so a library reads as std.ui does
+  (`<rm.Button variant="primary">Save</rm.Button>`). Tested with a path dependency and with
+  `import lib.rm as rm`, props and children, three engines and `helix check`. A component
+  imported by name (`import rm.{badge}` then `<Badge>`) is still not a tag — a selectively
+  imported function takes no named arguments — and the error now says so instead of pointing
+  at std.ui's `<ui.Badge>`.
 - **Recording killed programs that ran cleanly without it.** With `HELIX_RECORD` set, every
   taped call is fingerprinted by its arguments — a write method's receiver among them — and
   the fingerprint was a hash of the arguments written out as JSON. A value that holds one part

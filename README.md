@@ -430,6 +430,11 @@ end-to-end in pure Helix.
   [docs/memory-safety.md](docs/memory-safety.md).
 
 ### Packaging & interop
+- **A library is a dependency.** `[dependencies] rm = { path = "../rm" }` in `helix.toml` (or
+  `{ url = "https://github.com/…/archive/refs/tags/v0.3.0.tar.gz", sha256 = "…" }`, refused unless
+  the download matches the hash), then `helix sync` pins it in `helix.lock`. `import rm`,
+  `import rm.widgets.button.{button}` and `<rm.Button>Save</rm.Button>` then resolve from any file
+  in the project, with no `HELIX_PATH`.
 - **`helix build`** copies the interpreter and appends your program as an overlay → a standalone
   executable that runs with no toolchain and no Helix on `PATH`.
 - **`.hbc` (Helix Bytecode Container)** — `helix emit-hbc` lowers a program's core subset to a

@@ -94,6 +94,10 @@ example parity diff). Its current shape as of 0.13.1-dev (2026-11-07): **621 lib
 406 CLI tests + 3 other integration tests**, plus **32 dual-engine tests**, and **168
 programs** run under both DataFrame backends by `scripts/dfdiff.sh` — which needs the `dataframes`
 feature, since polars is the oracle rather than the default now.
+`bash scripts/gate.sh --quick < /dev/null` is the loop for the middle of a change: clippy, the
+unit tests (`--bin helix`), `helix check` and `fmt --check` on the changed `.helix` files, and
+the CLI tests whose names contain a word a small table in the script gives for each changed file
+(plus any test whose `fn` line the diff adds). It is not the merge bar, and prints so.
 Five pieces worth knowing about:
 
 - **The differential DataFrame suite** (`src/backend/native/tests.rs`): the same data

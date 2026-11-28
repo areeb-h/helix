@@ -1053,11 +1053,8 @@ fn reject_do_binding_over_mut_global(
 /// at parse time rather than producing a clean error.
 /// The props markup's attribute names map to directly; any other attribute is an HTML
 /// attribute (`attrs`), `aria-*` is `aria` and `data-*` is `data`. A `-` in a name is `_` (`drag-axis`).
-const MARKUP_PROPS: [&str; 31] = [
-    "class", "id", "role", "key", "click", "value", "input", "change", "submit", "dismiss", "scroll", "enter", "exit",
-    "layout", "share", "dblclick", "contextmenu", "keydown", "shortcuts", "reveal", "copy", "drag", "drag_axis",
-    "drag_commit", "reorder", "resize", "handle", "reorder_group", "drop", "style", "transition",
-];
+/// The renderer's own list (`view::DIRECT_PROPS`), so a prop it learns is one markup knows.
+const MARKUP_PROPS: [&str; crate::view::DIRECT_PROPS.len()] = crate::view::DIRECT_PROPS;
 
 /// HTML's own attribute names (lower case), so a name that is one of them is never mistaken
 /// for a typo of one of Helix's props, and a React spelling of one (`tabIndex`) is named.
@@ -1083,37 +1080,125 @@ const DOM_EVENTS: &[&str] = &[
     "dragleave", "load", "unload", "animationend", "transitionend", "select", "paste", "cut", "beforeinput",
 ];
 
+/// Where a prop is being written, for the hint that spells it: markup's attribute
+/// (`click="save"`) or a props record's field (`click: "save"`).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum PropForm {
+    Markup,
+    Record,
+}
+
 /// What to write instead of `on<event>` (or a bare event name Helix does not have).
 fn event_hint(ev: &str) -> String {
-    let send = |prop: &str, what: &str| format!("a view sends a message instead: `{prop}=\"save\"` posts {{msg: \"save\"}} to `update` {what}.");
+    event_hint_as(ev, PropForm::Markup)
+}
+
+/// [`event_hint`], spelled for `form`.
+fn event_hint_as(ev: &str, form: PropForm) -> String {
+    let kv = |k: &str, v: &str| match form {
+        PropForm::Markup => format!("{k}=\"{v}\""),
+        PropForm::Record => format!("{k}: \"{v}\""),
+    };
+    let send = |prop: &str, what: &str| format!("a view sends a message instead: `{}` posts {{msg: \"save\"}} to `update` {what}.", kv(prop, "save"));
+    let value = match form {
+        PropForm::Markup => "`value={…}`",
+        PropForm::Record => "`value: …`",
+    };
+    let autofocus = match form {
+        PropForm::Markup => "`autofocus` on the element",
+        PropForm::Record => "`attrs: {autofocus: true}` on the element",
+    };
+    let sep = match form {
+        PropForm::Markup => " ",
+        PropForm::Record => ", ",
+    };
     match ev {
-        "click" => send("click", "on a click (with `value={…}` as its payload)"),
+        "click" => send("click", &format!("on a click (with {value} as its payload)")),
         "doubleclick" | "dblclick" => send("dblclick", "on a double click"),
         "contextmenu" => send("contextmenu", "on a right click, with where it was"),
-        "change" => "for a text field, React's `onChange` is Helix's `input=\"…\"` (every keystroke, with the text as `value`); \
-             `change=\"…\"` is sent when a field is committed (a checkbox, a select)."
-            .to_string(),
+        "change" => format!(
+            "for a text field, React's `onChange` is Helix's `{}` (every keystroke, with the text as `value`); \
+             `{}` is sent when a field is committed (a checkbox, a select).",
+            kv("input", "…"),
+            kv("change", "…")
+        ),
         "input" => send("input", "on every keystroke, with the text as `value`"),
         "submit" => send("submit", "when the form is submitted, with its named fields as `value`"),
         "scroll" => send("scroll", "as the node scrolls"),
-        "keydown" | "keyup" | "keypress" => "keys are `keydown=\"key\" shortcuts=\"Enter Escape Ctrl+K ArrowUp\"`: the chords listed are sent \
-             as `value` (\"Ctrl+K\", \"Space\", \"ArrowDown\"); there is no key-up event."
-            .to_string(),
-        "blur" | "focusout" | "focus" | "focusin" => "Helix sends no focus events. To close or cancel something when the person clicks away or \
-             presses Escape, use `dismiss=\"msg\"`; to put focus somewhere, use `autofocus` on the element (re-key it to move focus again)."
-            .to_string(),
+        "keydown" | "keyup" | "keypress" => format!(
+            "keys are `{}{sep}{}`: the chords listed are sent \
+             as `value` (\"Ctrl+K\", \"Space\", \"ArrowDown\"); there is no key-up event.",
+            kv("keydown", "key"),
+            kv("shortcuts", "Enter Escape Ctrl+K ArrowUp")
+        ),
+        "blur" | "focusout" | "focus" | "focusin" => format!(
+            "Helix sends no focus events. To close or cancel something when the person clicks away or \
+             presses Escape, use `{}`; to put focus somewhere, use {autofocus} (re-key it to move focus again).",
+            kv("dismiss", "msg")
+        ),
         "mouseover" | "mouseout" | "mouseenter" | "mouseleave" | "hover" | "mousemove" | "pointerenter" | "pointerleave" | "pointermove" => {
             "Helix sends no hover events: a hover look is a utility (`hover:bg-hover`, `group-hover:opacity-100`), and a tooltip is `ui.tooltip`.".to_string()
         }
         "mousedown" | "mouseup" | "pointerdown" | "pointerup" | "touchstart" | "touchend" | "touchmove" | "dragstart" | "dragend"
-        | "dragover" | "dragenter" | "dragleave" | "drag" | "drop" => {
-            "gestures are props: `drag=\"moved\"` (sent when let go, with `drag: {dx, dy, vx, vy}`), `reorder=\"msg\"` on a list, `drop=\"msg\"` on a target."
-                .to_string()
-        }
+        | "dragover" | "dragenter" | "dragleave" | "drag" | "drop" => format!(
+            "gestures are props: `{}` (sent when let go, with `drag: {{dx, dy, vx, vy}}`), `{}` on a list, `{}` on a target.",
+            kv("drag", "moved"),
+            kv("reorder", "msg"),
+            kv("drop", "msg")
+        ),
         _ => "Helix's events are `click`, `dblclick`, `contextmenu`, `input`, `change`, `submit`, `dismiss`, `scroll` and \
               `keydown` (with `shortcuts`), plus the gestures `drag`, `reorder`, `resize` and `drop`: `helix describe events`."
             .to_string(),
     }
+}
+
+/// What is wrong with `key` as a field of a view node's props record, or `None` when the
+/// renderer reads it (`view::NODE_PROPS`). `helix check --lint` reports it; a run is
+/// unchanged, since the renderer ignores a prop it does not read.
+///
+/// It answers from markup's own tables, so a mistake gets the same correction whether it
+/// was written as an attribute or as a record field: `onclick` and the other handler names
+/// (`event_hint`), an event Helix does not send (`DOM_EVENTS`), React's `className` and
+/// `htmlFor`, an HTML attribute that belongs in `attrs` (`HTML_ATTRS`), and a near miss of a
+/// prop by one edit (`error::suggest`, as markup's `clik=` is caught).
+pub(crate) fn prop_key_problem(key: &str) -> Option<String> {
+    if crate::view::NODE_PROPS.contains(&key) {
+        return None;
+    }
+    let lower = key.to_ascii_lowercase();
+    let ignored = "the renderer ignores it";
+    if key == "className" || key == "class_name" {
+        return Some(format!("`{key}` is `class` in Helix: `class: \"…\"` ({ignored})."));
+    }
+    if lower.len() > 2 && lower.starts_with("on") && lower[2..].chars().all(|c| c.is_ascii_alphabetic()) && lower != "open" {
+        return Some(format!(
+            "`{key}` would be a script handler, which a view cannot carry ({ignored}): {}",
+            event_hint_as(&lower[2..], PropForm::Record)
+        ));
+    }
+    if DOM_EVENTS.contains(&lower.as_str()) {
+        return Some(format!("Helix has no `{lower}` event ({ignored}): {}", event_hint_as(&lower, PropForm::Record)));
+    }
+    if let Some(rest) = key.strip_prefix("aria_").filter(|r| !r.is_empty()) {
+        return Some(format!("ARIA is one record, `aria: {{{rest}: …}}`, not `{key}` ({ignored})."));
+    }
+    if let Some(rest) = key.strip_prefix("data_").filter(|r| !r.is_empty()) {
+        return Some(format!("a view's data attributes are one record, `data: {{{rest}: …}}`, not `{key}` ({ignored})."));
+    }
+    let html = if key == "htmlFor" { Some("for") } else { HTML_ATTRS.iter().copied().find(|h| *h == lower) };
+    if let Some(h) = html {
+        return Some(format!(
+            "`{key}` is the HTML attribute `{h}`, which goes in `attrs: {{{h}: …}}` ({ignored})."
+        ));
+    }
+    if let Some(p) = crate::error::suggest(key, &crate::view::NODE_PROPS) {
+        return Some(format!("`{key}` is not a prop a view node reads; did you mean `{p}`? ({ignored})."));
+    }
+    Some(format!(
+        "`{key}` is not a prop a view node reads, so the renderer ignores it: HTML attributes go in \
+         `attrs: {{…}}`, ARIA in `aria: {{…}}` and the view's own data attributes in `data: {{…}}` \
+         (`helix doc view_html` lists the props)."
+    ))
 }
 
 /// Elements whose `value` attribute is HTML's, not a click's payload.
@@ -4041,9 +4126,12 @@ impl Parser {
         }
         let parts: Vec<&str> = tag.split('.').collect();
         match parts.as_slice() {
+            // On an imported module the tag keeps its spelling, and the loader calls `Card` when
+            // the module exports it, else `card` (`module::rw`): which one a library defines is
+            // something only the loader can see.
             [module, f] => Ok(Expr::Method {
                 recv: Box::new(Expr::Ident { name: (*module).to_string(), line, col }),
-                name: snake_case(f),
+                name: if self.imports.contains(*module) { (*f).to_string() } else { snake_case(f) },
                 args: vec![],
                 named,
                 ufcs: None,
@@ -4055,6 +4143,13 @@ impl Parser {
                 if !self.fn_sigs.contains_key(&name) && !crate::registry::is_builtin_name(&name) {
                     let known: Vec<&str> = self.fn_sigs.keys().map(|k| k.as_str()).collect();
                     let hint = match crate::error::suggest(&name, &known) {
+                        // Imported by name, so its parameter names are not visible here and its
+                        // attributes could not be matched to them: the module's name can.
+                        _ if self.selected_imports.contains(&name) || self.selected_imports.contains(*f) => format!(
+                            "`{}` is imported by name, and a tag passes its attributes by name, which only a call \
+                             through the module can resolve: `import` the module and write `<m.{tag}>` (`m` its name).",
+                            if self.selected_imports.contains(*f) { *f } else { name.as_str() }
+                        ),
                         Some(n) => format!("did you mean `<{}>`, the function `{n}`?", pascal_case(&n)),
                         None if crate::uidocs::find(&name).is_some() => {
                             format!("`{name}` is in the app library: write `<ui.{tag}>` (with `import std.ui`).")
