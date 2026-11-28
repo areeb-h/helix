@@ -49,7 +49,7 @@ Status hues are fixed, so red means danger in every design.
 derived as `inner = max(4, outer − padding)`; a capsule stays a capsule at any size. The rule
 covers these pairs:
 
-- card → its contents;
+- card → its contents (but see below);
 - list → its rows;
 - overlay → its items;
 - sheet → its controls;
@@ -59,6 +59,14 @@ In the **soft** shape the outer radii are derived from the controls: a card's ra
 control's plus the card's padding, so a button against a card's edge is exactly concentric with
 it. **Round** makes controls capsules, as Apple's current controls are. **Sharp** keeps small
 corners and lets the floor win. Density changes the paddings, and the radii follow them.
+
+**A list inside a card** (amended 2026-11-28). A card's padding is usually larger than its
+radius, so `card − padding` falls to the floor, while the rows of a list there were rounded
+against a card-radius list: rows of 18 px in a list of 8 px, rounder than what holds them. So a
+card's nested surface (`in_card`) is never less round than a control plus a list's inset, and
+never rounder than the card; and a list inside a card rounds its rows against that surface
+(`row_in_card = max(4, in_card − list padding)`, `--r-row-in-card`). In the soft shape the
+rows then come out exactly as round as the controls.
 
 ### 3. Materials are token sets
 

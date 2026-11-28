@@ -6364,7 +6364,7 @@ fn an_apps_utility_classes_are_generated_as_its_view_uses_them() {
     let page = ask(format!("GET / HTTP/1.0\r\nHost: {host}\r\n{cookie}\r\n"));
     let util = page.split("<style id=\"hx-util\">").nth(1).and_then(|s| s.split("</style>").next()).unwrap_or("").to_string();
     assert!(util.contains(".p-4 { padding: calc(var(--spacing) * 4); }"), "{util}");
-    assert!(util.contains(".rounded-card { border-radius: var(--r-card); }") && util.contains(".text-sm {"), "{util}");
+    assert!(util.contains(".rounded-card { border-radius: calc(var(--r-card) * var(--smooth, 1)); corner-shape: var(--corner, round); }") && util.contains(".text-sm {"), "{util}");
     assert!(!util.contains("text-2xl"), "only the classes the view uses");
     assert!(page.contains("@layer hx-components, hx-utilities;"), "utilities come after the components");
 

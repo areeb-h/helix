@@ -105,7 +105,7 @@ ICONS = {
   heart: ["M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.3a4.3 4.3 0 0 1 7.5 2.5C19.5 15.4 12 20 12 20z"],
   trash: ["M4 7h16", "M9.5 7V4.5h5V7", "M6.5 7l.9 12.5a1 1 0 0 0 1 .9h7.2a1 1 0 0 0 1-.9L17.5 7"],
   pen: ["M15.5 4.5l4 4L9 19H5v-4z"],
-  copy: ["M9 9h10.5v10.5H9z", "M15 9V4.5H4.5V15H9"],
+  copy: ["M11.5 9h6a2.5 2.5 0 0 1 2.5 2.5v6a2.5 2.5 0 0 1-2.5 2.5h-6a2.5 2.5 0 0 1-2.5-2.5v-6a2.5 2.5 0 0 1 2.5-2.5z", "M15 6.5A2.5 2.5 0 0 0 12.5 4h-6A2.5 2.5 0 0 0 4 6.5v6A2.5 2.5 0 0 0 6.5 15"],
   share: ["M12 15V4", "M8 7.5 12 3.5l4 4", "M5 12v6.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V12"],
   download: ["M12 4v11", "M8 11l4 4 4-4", "M5 19.5h14"],
   upload: ["M12 15V4", "M8 8l4-4 4 4", "M5 19.5h14"],
@@ -121,14 +121,14 @@ ICONS = {
   sparkle: ["M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9z", "M18.5 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"],
   clock: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7.5V12l3 2"],
   filter: ["M4 5.5h16l-6.2 7.3V19l-3.6-1.6v-4.6z"],
-  grid: ["M4.5 4.5h6v6h-6z", "M13.5 4.5h6v6h-6z", "M4.5 13.5h6v6h-6z", "M13.5 13.5h6v6h-6z"],
+  grid: ["M6 4.5h3a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-3a1.5 1.5 0 0 1-1.5-1.5v-3a1.5 1.5 0 0 1 1.5-1.5z", "M15 4.5h3a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-3a1.5 1.5 0 0 1-1.5-1.5v-3a1.5 1.5 0 0 1 1.5-1.5z", "M6 13.5h3a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-3a1.5 1.5 0 0 1-1.5-1.5v-3a1.5 1.5 0 0 1 1.5-1.5z", "M15 13.5h3a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-3a1.5 1.5 0 0 1-1.5-1.5v-3a1.5 1.5 0 0 1 1.5-1.5z"],
   list: ["M8.5 6h11", "M8.5 12h11", "M8.5 18h11", "M4.5 6h.01", "M4.5 12h.01", "M4.5 18h.01"],
   info: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 11v5.5", "M12 7.8h.01"],
   warning: ["M12 4 2.8 19.5h18.4z", "M12 10v4.5", "M12 17.2h.01"],
   sun: ["M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M12 2.5v2", "M12 19.5v2", "M2.5 12h2", "M19.5 12h2", "M5.3 5.3l1.4 1.4", "M17.3 17.3l1.4 1.4", "M5.3 18.7l1.4-1.4", "M17.3 6.7l1.4-1.4"],
   moon: ["M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10z"],
   code: ["M8.5 7.5 4 12l4.5 4.5", "M15.5 7.5 20 12l-4.5 4.5", "M13.5 5l-3 14"],
-  archive: ["M4 5h16v4H4z", "M5.5 9v10h13V9", "M10 13h4"],
+  archive: ["M5.5 5h13a1.5 1.5 0 0 1 1.5 1.5v1a1.5 1.5 0 0 1-1.5 1.5h-13a1.5 1.5 0 0 1-1.5-1.5v-1a1.5 1.5 0 0 1 1.5-1.5z", "M5.5 9v8.5A1.5 1.5 0 0 0 7 19h10a1.5 1.5 0 0 0 1.5-1.5V9", "M10 13h4"],
   link: ["M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1", "M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"],
   arrow_left: ["M19 12H5", "M11 6l-6 6 6 6"],
   arrow_right: ["M5 12h14", "M13 6l6 6-6 6"],
@@ -137,10 +137,12 @@ ICONS = {
   eye: ["M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z", "M12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"],
   film: ["M5 4.5h14A1.5 1.5 0 0 1 20.5 6v12a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18V6A1.5 1.5 0 0 1 5 4.5z", "M8 4.5v15", "M16 4.5v15", "M3.5 9.5H8", "M16 9.5h4.5", "M3.5 14.5H8", "M16 14.5h4.5"],
   music: ["M9 18V6l11-2v12", "M6.5 15.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z", "M17.5 13.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"],
-  lock: ["M6 10.5h12v9.5H6z", "M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3"],
+  lock: ["M8 10.5h8a2 2 0 0 1 2 2v5.5a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-5.5a2 2 0 0 1 2-2z", "M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3"],
   command: ["M9 6v12", "M15 6v12", "M6 9h12", "M6 15h12"],
 }
 
+# Icons share one drawing language: a 24-unit grid, 1.8 strokes with round caps and joins, and
+# boxes with rounded corners (2–2.5 units, 1.5 for small ones), like the components around them.
 export fn icon_names() = ICONS.keys()
 # One of the library's icons by name (`ui.icon_names()` lists them: home, search, plus, close,
 # check, star, heart, trash, pen, doc, folder, clock, bell, settings, user, sun, moon, …). `size`
@@ -164,6 +166,11 @@ fn glyph(g, size = "md") = if ICONS.get(g).is_missing() then el("span", {class: 
 export fn button(caption, msg, variant = "default", value = missing, disabled = false, label = missing, icon = missing) =
   el("button", {class: "btn {variant_class(variant)}", click: msg, value: value, aria: {label: label}, attrs: {type: "button", disabled: disabled}},
     present([if icon.is_missing() then missing else glyph(icon, "sm"), text(caption)]))
+# The chevron a button that opens something carries: a drawn icon, not a typed "▾", which each
+# platform's fonts draw differently (or not at all). A helper, because `menu()`'s and
+# `popover()`'s `icon` parameter shadows the `icon` function.
+fn caret() = el("span", {class: "caret", aria: {hidden: true}}, [icon("chevron_down", "xs")])
+
 export fn icon_button(icon, label, msg, value = missing, variant = "ghost") =
   el("button", {class: "btn {variant_class(variant)} icon", click: msg, value: value, aria: {label: label}, attrs: {type: "button", title: label}}, [glyph(icon)])
 # The one primary action of a screen, floating at its corner.
@@ -381,7 +388,7 @@ export fn tabs(id, selected, items, msg, label = missing) = el("div", {class: "t
 export fn menu(id, caption, open, toggle, items, icon = missing, align = "start") = do {
   trigger = if icon.is_missing() then el("button", {id: "{id}-button", class: "btn default", click: toggle,
     aria: {haspopup: "menu", expanded: open, controls: if open then "{id}-menu" else missing},
-    attrs: {type: "button"}}, [text(caption), el("span", {class: "caret", aria: {hidden: true}}, [text("▾")])])
+    attrs: {type: "button"}}, [text(caption), caret()])
     else el("button", {id: "{id}-button", class: "btn ghost icon", click: toggle,
       aria: {label: caption, haspopup: "menu", expanded: open, controls: if open then "{id}-menu" else missing},
       attrs: {type: "button", title: caption}}, [glyph(icon)])
@@ -398,7 +405,7 @@ export fn dialog(id, open, title, children, close, actions = []) = el("dialog", 
   id: id, class: "dialog mat-overlay", dismiss: close, aria: {labelledby: "{id}-title"},
   attrs: {"data-modal": "true", "data-open": if open then "true" else "false"},
   }, [
-    el("header", {class: "dialog-head"}, [el("h2", {id: "{id}-title"}, [text(title)]), icon_button("✕", "Close", close)]),
+    el("header", {class: "dialog-head"}, [el("h2", {id: "{id}-title"}, [text(title)]), icon_button("close", "Close", close)]),
     el("div", {class: "dialog-body"}, children),
   ].concat(if actions.count() == 0 then [] else [el("footer", {class: "dialog-actions"}, actions)]))
 
@@ -673,7 +680,7 @@ fn tree_items(id, nodes, open, selected, focus_key, toggle, select, level) = nod
 # anchored to it. Opened, focus goes into it; Escape or a press outside sends `toggle`.
 export fn popover(id, caption, open, toggle, content, icon = missing, align = "start", title = missing) = do {
   trigger = if icon.is_missing() then el("button", {id: "{id}-button", class: "btn default", click: toggle,
-    aria: {haspopup: "dialog", expanded: open, controls: if open then "{id}-pop" else missing}, attrs: {type: "button"}}, [text(caption), el("span", {class: "caret", aria: {hidden: true}}, [text("▾")])])
+    aria: {haspopup: "dialog", expanded: open, controls: if open then "{id}-pop" else missing}, attrs: {type: "button"}}, [text(caption), caret()])
     else el("button", {id: "{id}-button", class: "btn ghost icon", click: toggle,
       aria: {label: caption, haspopup: "dialog", expanded: open, controls: if open then "{id}-pop" else missing}, attrs: {type: "button", title: caption}}, [glyph(icon)])
   panel = if not open then [] else [el("div", {key: "{id}-pop", id: "{id}-pop", role: "dialog", class: "popover mat-overlay {align}", enter: "pop", exit: "fade",
@@ -1532,17 +1539,23 @@ fn type_tokens(density) = do {
   [["t-xs", "caption"], ["t-sm", "callout"], ["t-md", "body"], ["t-lg", "title-2"], ["t-xl", "title-1"], ["t-2xl", "large-title"]].reduce(styles, (d, p) => d.insert(p[0], "{pick(p[1])}px"))
 }
 
-# The radii and paddings of one shape and density, as numbers — `{ctl, card, in_card, list,
-# row, overlay, item, sheet, in_sheet, window, in_window, seg, ...}`. `ui.geometry` answers it so
-# a test can check the nesting rule itself.
+# The radii and paddings of one shape and density, as numbers — `{ctl, card, in_card,
+# row_in_card, list, row, overlay, item, sheet, in_sheet, window, in_window, seg, ...}`.
+# `ui.geometry` answers it so a test can check the nesting rule itself.
 export fn geometry(shape, density) = do {
   b = SHAPE_BASE.get(shape)
   sp = SPACING.get(density)
   card = b.card ?? b.ctl + sp.card
   sheet = b.sheet ?? b.ctl + sp.sheet
+  # Inside a card the padding is usually bigger than the card's radius, so `card - padding` falls
+  # to the floor, and the rows of a list there (rounded against the list's own radius) came out
+  # rounder than the list holding them. A nested surface is never less round than a control plus
+  # a list's inset — so the rows inside it come out exactly as round as the controls — and never
+  # rounder than the card that holds it.
+  in_card = if card >= CAPSULE then inner(card, sp.card) else max(inner(card, sp.card), min(card, b.ctl + sp.list))
   {
     ctl: b.ctl, field: b.field, chip: b.chip, tip: b.tip,
-    card: card, pad_card: sp.card, in_card: inner(card, sp.card),
+    card: card, pad_card: sp.card, in_card: in_card, row_in_card: inner(in_card, sp.list),
     list: card, pad_list: sp.list, row: inner(card, sp.list),
     overlay: b.overlay, pad_overlay: sp.overlay, item: inner(b.overlay, sp.overlay),
     sheet: sheet, pad_sheet: sp.sheet, in_sheet: inner(sheet, sp.sheet),
@@ -1560,7 +1573,7 @@ fn geometry_tokens(shape, density) = do {
   scale = range(1, 7).reduce({"s-1": "{g.scale[0]}px"}, (d, i) => d.insert("s-{i + 1}", "{g.scale[i]}px"))
   merge(scale, {
     "r-ctl": px_of(g.ctl), "r-btn": px_of(g.ctl), "r-field": px_of(g.field), "r-chip": px_of(g.chip), "r-tip": px_of(g.tip),
-    "r-card": px_of(g.card), "pad-card": px_of(g.pad_card), "r-in-card": px_of(g.in_card),
+    "r-card": px_of(g.card), "pad-card": px_of(g.pad_card), "r-in-card": px_of(g.in_card), "r-row-in-card": px_of(g.row_in_card),
     "r-list": px_of(g.list), "pad-list": px_of(g.pad_list), "r-row": px_of(g.row),
     "r-overlay": px_of(g.overlay), "pad-overlay": px_of(g.pad_overlay), "r-item": px_of(g.item),
     "r-sheet": px_of(g.sheet), "pad-sheet": px_of(g.pad_sheet), "r-in-sheet": px_of(g.in_sheet),
@@ -1646,8 +1659,12 @@ export fn tokens(d, format = "json", mode = "dark") = do {
   }
 }
 
-# The stylesheet a design sets on the page: both modes' tokens.
-fn design_css(d) = ":root {{ {decls(d.light, "")} }} :root[data-theme=\"dark\"] {{ {decls(d.dark, "")} }}"
+# The stylesheet a design sets on the page: both modes' tokens. Where the pointer is a finger,
+# controls are at least 44px tall (WCAG 2.5.5, and both platforms' guidance), whatever the
+# density, and a capsule's resting radius grows with them. The rule names the dark mode's
+# selector too: a rule on `:root` alone loses to it, and would hold only in the light.
+fn design_css(d) = ":root {{ {decls(d.light, "")} }} :root[data-theme=\"dark\"] {{ {decls(d.dark, "")} }} {coarse_css(":root, :root[data-theme=\"dark\"]", d.light.get("ctl-h"), d.light.get("r-ctl"))}"
+fn coarse_css(selectors, ctl_h, r_ctl) = "@media (pointer: coarse) {{ {selectors} {{ --ctl-h: max(44px, {ctl_h}); --r-ctl-px: min({r_ctl}, calc(var(--ctl-h) / 2)); }} }}"
 
 # A part of a view in its own design: both modes' tokens travel on the node (as `--l-*` and
 # `--d-*`) and the stylesheet picks the mode's set, so the scope follows the page's light or
@@ -1659,7 +1676,7 @@ fn scope_css(d) = do {
   names = d.light.keys()
   light = names.map((k) => "--{k}: var(--l-{k});").join(" ")
   dark = names.map((k) => "--{k}: var(--d-{k});").join(" ")
-  ".hx-scope {{ {light} }} :root[data-theme=\"dark\"] .hx-scope {{ {dark} }}"
+  ".hx-scope {{ {light} }} :root[data-theme=\"dark\"] .hx-scope {{ {dark} }} {coarse_css(".hx-scope, :root[data-theme=\"dark\"] .hx-scope", "var(--l-ctl-h)", "var(--l-r-ctl)")}"
 }
 
 # Built when an app starts, not when the module loads: a program that imports `std.ui` only
@@ -1789,6 +1806,9 @@ h2 { font: var(--type-headline); letter-spacing: var(--track-headline); color: v
   box-shadow: var(--e-1), inset 0 1px 0 var(--glass-edge); contain: layout paint; }
 .card > h2 { margin: 0; }
 .card .list, .card .table-wrap, .card .inset { border-radius: var(--r-in-card); }
+/* A list inside a card is the card's nested surface, so its rows (and their leading tiles)
+   nest inside it, not inside a card-radius list. */
+.card .list { --r-row: var(--r-row-in-card); }
 .stat { display: flex; justify-content: space-between; padding: var(--s-2) 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .stat:last-child { border-bottom: 0; }
 .stat-name { color: var(--muted); }
@@ -1821,7 +1841,7 @@ h2 { font: var(--type-headline); letter-spacing: var(--track-headline); color: v
 .btn.icon:hover { color: var(--fg); }
 .btn[disabled] { opacity: var(--state-disabled); cursor: not-allowed; transform: none; border-radius: var(--r-ctl-px); }
 .btn[disabled]::after { opacity: 0; }
-.caret { font-size: var(--t-xs); color: var(--muted); }
+.caret { display: inline-grid; color: var(--muted); }
 .badge, .tip, .kbd, .rail-label, .table th { letter-spacing: var(--track-caption); }
 .meta, .hint, .error, .field-label, .li-trail, .crumbs, .delta, .seg, .chip, .table { letter-spacing: var(--track-footnote); }
 .btn.primary .caret { color: inherit; }
@@ -1845,9 +1865,13 @@ h2 { font: var(--type-headline); letter-spacing: var(--track-headline); color: v
 .input:focus-visible { outline: none; border-color: var(--focus); box-shadow: 0 0 0 4px color-mix(in srgb, var(--focus) 24%, transparent); }
 .field.invalid .input { border-color: var(--danger); }
 textarea.input { resize: vertical; height: auto; padding-top: 8px; padding-bottom: 8px; }
-select.input { appearance: none; padding-right: 32px; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
-  linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 18px) 55%, calc(100% - 13px) 55%;
-  background-size: 5px 5px; background-repeat: no-repeat; }
+/* The chevron the other menus carry, not a filled triangle: two 1.6px diagonal strokes meeting
+   in a V (each stroke is the band across one square's diagonal), so it needs no image and
+   every renderer draws it. */
+select.input { appearance: none; padding-right: 32px;
+  background-image: linear-gradient(45deg, transparent calc(50% - .8px), var(--muted) calc(50% - .8px), var(--muted) calc(50% + .8px), transparent calc(50% + .8px)),
+    linear-gradient(135deg, transparent calc(50% - .8px), var(--muted) calc(50% - .8px), var(--muted) calc(50% + .8px), transparent calc(50% + .8px));
+  background-position: calc(100% - 18px) 50%, calc(100% - 13px) 50%; background-size: 5px 5px; background-repeat: no-repeat; }
 .search { display: flex; align-items: center; gap: 8px; height: var(--ctl-h); padding: 0 6px 0 calc(var(--ctl-h) * .3); min-width: 0;
   border-radius: var(--r-field); background: var(--surface-2); color: var(--muted); border: 1px solid transparent; transition: border-color var(--fx-fast), box-shadow var(--fx); }
 .search:focus-within { border-color: var(--focus); box-shadow: 0 0 0 4px color-mix(in srgb, var(--focus) 24%, transparent); }
@@ -2204,7 +2228,11 @@ THEME_LOOK_3 = """
 .swipe-list { gap: 0; padding: 0; overflow: hidden; }
 .swipe-row { position: relative; overflow: hidden; }
 .swipe-row + .swipe-row { border-top: 1px solid var(--line); }
-.swipe-actions { position: absolute; inset: 0 0 0 auto; display: flex; }
+/* The actions show only while the row is open, dragged, focused on them or springing back
+   closed: otherwise the row's anti-aliased edge lets them through as a coloured fringe.
+   Opacity, not visibility, so Tab still reaches them (and focus on one opens the row). */
+.swipe-actions { position: absolute; inset: 0 0 0 auto; display: flex; opacity: 0; transition: opacity 0s linear .5s; }
+.swipe-row.open > .swipe-actions, .swipe-row:focus-within:not(:has(> .swipe-fg:focus-within)) > .swipe-actions, .swipe-row:has(> .hx-dragged) > .swipe-actions { opacity: 1; transition-delay: 0s; }
 .swipe-act { appearance: none; border: 0; width: 76px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; font: var(--type-caption); font-weight: 600; cursor: pointer; color: #fff; background: var(--muted); }
 .swipe-act.danger { background: var(--danger); color: var(--surface); } .swipe-act.accent { background: var(--accent); color: var(--accent-fg); } .swipe-act.warning { background: var(--warning); color: var(--surface); }
 .swipe-fg { position: relative; background: var(--surface); touch-action: pan-y; }
@@ -2218,6 +2246,9 @@ THEME_LOOK_3 = """
 .board-cards { display: flex; flex-direction: column; gap: var(--s-2); min-height: 56px; border-radius: max(4px, calc(var(--r-in-card) - var(--s-2))); }
 .board-card { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: max(4px, calc(var(--r-in-card) - var(--s-2))); cursor: grab; outline-offset: 2px;
   transition: box-shadow var(--fx), scale var(--sp-fast); }
+/* A card is raised from its column, and in the dark a raised surface is a lighter one: the
+   card's own surface is darker than the column's. */
+:root[data-theme="dark"] .board-card.mat-card { background: var(--surface-3); }
 .board-card.hx-dragged { box-shadow: var(--e-3); scale: 1.03; rotate: -1.5deg; }
 .board-card-title { font-weight: 550; color: var(--fg); }
 [data-drop] { transition: background-color var(--fx-fast), box-shadow var(--fx-fast), scale var(--sp-fast); }

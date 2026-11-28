@@ -56,8 +56,8 @@ border-line -> .border-line { --tw-border: var(--line); border-color: var(--line
 bg-card -> .bg-card { background-color: var(--card-bg); }
 bg-surface-2 -> .bg-surface-2 { background-color: var(--surface-2); }
 text-danger -> .text-danger { color: var(--danger); }
-rounded-card -> .rounded-card { border-radius: var(--r-card); }
-rounded-control -> .rounded-control { border-radius: var(--r-ctl); }
+rounded-card -> .rounded-card { border-radius: calc(var(--r-card) * var(--smooth, 1)); corner-shape: var(--corner, round); }
+rounded-control -> .rounded-control { border-radius: calc(var(--r-ctl) * var(--smooth, 1)); corner-shape: var(--corner-ctl, round); }
 p-card -> .p-card { padding: var(--pad-card); }
 shadow-2 -> .shadow-2 { --tw-shadow: var(--e-2); box-shadow: var(--tw-inset-shadow, 0 0 #0000), var(--tw-inset-ring-shadow, 0 0 #0000), var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow, 0 0 #0000); }
 text-title-2 -> .text-title-2 { font: var(--type-title-2); letter-spacing: var(--track-title-2); }
@@ -89,6 +89,10 @@ top-[calc(100%_-_2px)] -> .top-\[calc\(100\%_-_2px\)\] { top: calc(100% - 2px); 
 text-[15px] -> .text-\[15px\] { font-size: 15px; }
 text-[#333] -> .text-\[\#333\] { color: #333; }
 attacks producing CSS: 0 of 13
+smooth:rounded-[20px] -> @supports (corner-shape: superellipse(1.5)) { :root { --tw-smooth: 1.35; } } .smooth\:rounded-\[20px\] { border-radius: calc(20px * var(--tw-smooth, 1)); corner-shape: superellipse(1.5); }
+smooth:rounded-xl -> @supports (corner-shape: superellipse(1.5)) { :root { --tw-smooth: 1.35; } } .smooth\:rounded-xl { border-radius: calc(0.75rem * var(--tw-smooth, 1)); corner-shape: superellipse(1.5); }
+smooth:rounded-tl-card -> @supports (corner-shape: superellipse(1.5)) { :root { --tw-smooth: 1.35; } } .smooth\:rounded-tl-card { border-top-left-radius: calc(var(--r-card) * var(--tw-smooth, 1)); corner-top-left-shape: superellipse(1.5); }
+smooth: producing CSS where it must not: 0 of 10
 [true, true, true, true, true, true, true, true, true]
 ["card", "p-4", "text-sm"]
 --- stderr ---

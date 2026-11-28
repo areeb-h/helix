@@ -25,12 +25,21 @@ print([d.light.get("accent"), d.light.get("accent-fg"), d.dark.get("accent"), d.
 
 # --- Geometry. -------------------------------------------------------------------------------
 fn concentric(g) = [
-  [g.card, g.pad_card, g.in_card], [g.list, g.pad_list, g.row], [g.overlay, g.pad_overlay, g.item],
+  [g.in_card, g.pad_list, g.row_in_card], [g.list, g.pad_list, g.row], [g.overlay, g.pad_overlay, g.item],
   [g.sheet, g.pad_sheet, g.in_sheet], [g.window, g.inset, g.in_window],
 ].filter((t) => t[2] != (if t[0] >= 999.0 then 999.0 else max(4.0, t[0] - t[1]))).count() == 0
 ["sharp", "soft", "round"].map((shape) => ["comfortable", "compact"].map((density) => do {
   g = ui.geometry(shape, density)
   print("{shape}/{density}: card {g.card} row {g.row} item {g.item} sheet {g.sheet} ctl {g.ctl} concentric {concentric(g)}")
+}))
+# A list inside a card is the card's nested surface: never rounder than the card, never less
+# round than a control plus the list's inset. Its rows nest inside IT — they once took the
+# corner of a card-radius list, and came out rounder than the list that held them.
+["sharp", "soft", "round"].map((shape) => ["comfortable", "compact"].map((density) => do {
+  g = ui.geometry(shape, density)
+  row = g.get("row_in_card") ?? g.row
+  fits = row == (if g.in_card >= 999.0 then 999.0 else max(4.0, g.in_card - g.pad_list))
+  print("{shape}/{density}: a list in a card {g.in_card}, its rows {row}, nested {fits}, within the card {g.in_card <= g.card and g.in_card >= max(4.0, g.card - g.pad_card)}")
 }))
 soft = ui.geometry("soft", "comfortable")
 print("soft cards derive from controls: {soft.card == soft.ctl + soft.pad_card}")
@@ -49,6 +58,14 @@ print(view_html(ui.sheet("s", false, "Share", [], "close")))
 print(view_html(ui.toasts([{id: 1, text: "Removed", action: {label: "Undo", msg: "undo", value: "3"}}], "dismiss")).contains("data-click=\"undo\" data-value=\"3\""))
 print(view_html(ui.avatar("Ada Lovelace")))
 print(view_html(ui.icon("check", label: "Done")).take(60))
+# The icon set draws its boxes with rounded corners, like the components around it: no icon is
+# a closed shape of straight horizontal and vertical lines alone (a square-cornered box, which
+# `copy`, `grid`, `archive` and `lock` once were).
+fn square_box(d) = do {
+  cmds = d.chars().filter((ch) => "MmLlHhVvCcSsQqTtAaZz".contains(ch))
+  d.ends_with("z") and cmds.drop(1).all((ch) => "HhVvZz".contains(ch)) and d.drop(1).split(cmds[1])[0].split(" ").count() == 2
+}
+print("icons drawn as square boxes: {ui.icon_names().filter((n) => view_html(ui.icon(n)).split("d=\"").drop(1).any((s) => square_box(s.split("\"")[0])))}")
 print(view_html(ui.scoped(ui.design({hue: 30, effects: "light"}), ui.text("x"))).take(80))
 
 fn refused(name, f) = do {

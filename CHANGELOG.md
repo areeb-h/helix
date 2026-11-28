@@ -4,6 +4,14 @@
 
 ### Added
 
+- **`smooth:`, the smooth corner on any radius** (ADR 0060): `smooth:rounded-[20px]`,
+  `smooth:rounded-xl`, `smooth:rounded-tl-card`. It writes `corner-shape: superellipse(1.5)` —
+  a curve that eases in from the edge, as Apple's continuous corners do — with the radius scaled
+  by 1.35 where the browser has `corner-shape`, so the corner is as deep as the circle it
+  replaces; elsewhere it is that circle. A capsule (`rounded-full`, a control's token) stays one
+  and `rounded-none` has no corner, so `smooth:` on those, on anything that is not a radius, or
+  on an arbitrary value that is not one plain length (`[50%]`, `[calc(…)]`, `[var(--x)]`)
+  produces nothing.
 - **`export NAME = value` is documented as how a module exports a constant** (a stylesheet, a
   size table), and pinned by a test: it imports as a function does, by name
   (`import lib.theme.{STYLE}`) or through an alias (`th.STYLE`); an exported function may use
@@ -165,6 +173,38 @@
 
 ### Fixed
 
+- **std.ui: the rows of a list inside a card were rounder than the list.** A card's nested
+  surface was `max(4, card − padding)` — 8 px in the default design — while the rows of a list
+  there were rounded against a card-radius list (18 px), so the corners nested inside out.
+  `ui.geometry()` now gives a card's nested surface at least a control's radius plus a list's
+  inset (never more than the card's: 14 px by default) and adds `row_in_card`, its rows' radius,
+  which a list inside a card uses (`--r-row-in-card`). Surfaces nested in a card (its lists,
+  tables, insets, board columns, stacks, carousels) are rounder by that much. ADR 0056 amended.
+- **std.ui: icons that were characters.** The dialog's close button was a "✕", the caret of a
+  menu's or popover's button a "▾", and the gallery's copy and more buttons ("⧉", "⋯") and the
+  file manager's command-palette button ("⌘") were text, drawn by whatever font the platform
+  has (a different shape on each, or a missing-glyph box). They are the icon set's `close`,
+  `chevron_down`, `copy`, `more_h` and `command`.
+- **std.ui: four icons had square corners.** `copy`, `grid`, `archive` and `lock` were drawn as
+  square-cornered boxes in an icon set whose boxes are rounded; they are redrawn with rounded
+  corners.
+- **std.ui: controls on a touch screen were 38 px tall.** Where the pointer is coarse, controls
+  are now at least 44 px tall (WCAG 2.5.5 and both platforms' guidance), in the dark as in the
+  light — the rule names the dark mode's selector, which a rule on `:root` alone loses to — and
+  in a `ui.scoped` design; a capsule's resting radius grows with the height, so it stays one.
+- **std.ui: a swipe row's actions showed as a coloured fringe** at the edge of the closed row,
+  through its anti-aliased corner. They are transparent until the row is open, dragged, focused
+  on one of them, or springing back (opacity, so Tab still reaches them).
+- **std.ui: a select's arrow was a filled triangle**, the one menu that did not carry the stroked
+  chevron the others do. It is now two strokes meeting in a V, centred on the field.
+- **std.ui: board cards were darker than their columns in the dark**, where a raised surface is a
+  lighter one. A board card is now `--surface-3` on its `--surface-2` column in the dark.
+- **Utility classes: `rounded-card` and the other geometry radii lacked the components' corner
+  shape.** They now carry it as std.ui's own components do — the design's `--corner` (a
+  control's `--corner-ctl`) with the radius scaled by its `--smooth` — so `rounded-card` has
+  the corners of a `ui.card` whatever the design's corners are; per-side and per-corner forms set
+  the matching `corner-*-shape`. A design that sets neither (the default) has round corners, as
+  before. Tailwind's own sizes are unchanged. The gallery's check compares against a real card.
 - **A module a dependency does not have names the dependency.** `import rm.widgets.nope` with
   `rm` in `[dependencies]` said "expected `rm/widgets/nope.helix` beside this file or under the
   project root" — a directory it was never looked for in. It now says "`rm` is the dependency

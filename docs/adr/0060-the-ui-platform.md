@@ -93,7 +93,13 @@ Variants:
 - `dark:`;
 - breakpoints `sm:` … `2xl:` and `max-*:`, and container queries `@sm:` …;
 - `data-[state=open]:` and `data-active:`, `aria-selected:` and the other ARIA states;
-- `motion-safe:`/`motion-reduce:`, `contrast-more:` and `print:`.
+- `motion-safe:`/`motion-reduce:`, `contrast-more:` and `print:`;
+- `smooth:` (Helix's), the smooth corner on a radius: `smooth:rounded-[20px]`,
+  `smooth:rounded-xl`, `smooth:rounded-card`. It writes `corner-shape: superellipse(1.5)` and
+  scales the radius by 1.35 where the browser has `corner-shape` (so the corner is as deep at 45°
+  as the circle it replaces); elsewhere it is the plain circle of the same radius. A capsule
+  (`full`, a control's token) stays one and `none` has no corner, so those are not utilities, and
+  an arbitrary radius must be one plain length (`[20px]`, `[1.5rem]`).
 
 Also `!` for important and a leading `-` for negative values.
 
@@ -101,7 +107,10 @@ Also `!` for important and a leading `-` for negative values.
 app's design, light and dark, as the components do:
 - colours: `bg-accent`, `text-muted`, `border-line`, `bg-surface-2`, `text-danger`,
   `bg-card` (material-aware) and the other roles;
-- the concentric radii and paddings: `rounded-card`, `rounded-control`, `p-card`;
+- the concentric radii and paddings: `rounded-card`, `rounded-control`, `p-card` — a radius
+  token with the corners of std.ui's own components: the design's corner shape (`--corner`,
+  `--corner-ctl`), with the radius scaled by the design's `--smooth`; round, factor 1, in a
+  design that sets neither;
 - elevations: `shadow-1` to `shadow-3`;
 - type styles: `text-title-2` and the others;
 - springs: `ease-spring`.

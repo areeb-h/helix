@@ -46,6 +46,8 @@ async function main() {
       const { app, url } = await start(PORT + k);
       try { await session(browser, url, motion); } finally { app.kill(); }
     }
+    const { app, url } = await start(PORT + 2);
+    try { await touch(browser, url); } finally { app.kill(); }
   } finally {
     await browser.close();
   }
@@ -125,6 +127,25 @@ async function session(browser, url, motion) {
     check(await p.evaluate(() => !document.getElementById('confirm-delete').open), `${theme}: Escape closes the dialog`);
     check(await p.evaluate(() => document.activeElement.dataset.click) === 'open-dialog', `${theme}: focus returns to the button that opened the dialog`);
   }
+
+  // Nested corners (ADR 0056): a list inside a card is the card's nested surface, and its rows
+  // nest inside the LIST, never rounder than it. (They once took a card-radius list's corner:
+  // 18 px rows in an 8 px list.)
+  const nested = await p.evaluate(() => [...document.querySelectorAll('.card .list')].filter((l) => parseFloat(getComputedStyle(l).paddingTop) > 0 && l.querySelector('.li'))
+    .map((l) => { const s = getComputedStyle(l); return { label: l.getAttribute('aria-label'), r: parseFloat(s.borderTopLeftRadius), pad: parseFloat(s.paddingTop), row: parseFloat(getComputedStyle(l.querySelector('.li')).borderTopLeftRadius) }; }));
+  check(nested.length >= 2 && nested.every((n) => n.row === Math.max(4, n.r - n.pad)), `the rows of a list in a card nest inside it (${nested.map((n) => `${n.label}: list ${n.r}px, rows ${n.row}px`).join('; ')})`);
+
+  // Icons are the icon set's, never a character drawn by whatever font the platform has (a
+  // "⧉", "✕" or "▾" is a different shape in every font, or a missing-glyph box).
+  const glyphs = await p.evaluate(() => [...document.querySelectorAll('.btn.icon, .caret, .glyph')]
+    .filter((e) => e.classList.contains('glyph') || !e.querySelector('svg') || e.textContent.trim() !== '').map((e) => e.getAttribute('aria-label') || e.textContent.trim()));
+  check(glyphs.length === 0, `every icon button and caret draws an icon, not a text glyph${glyphs.length ? ` (${glyphs.join(', ')})` : ''}`);
+
+  // A select's arrow is the chevron every other menu carries, drawn with strokes: each of its
+  // two gradients is a band across a square's diagonal, clear at both ends (it was a filled
+  // triangle: each gradient a half-square, clear at one end only).
+  const arrow = await p.evaluate(() => getComputedStyle(document.querySelector('select.input')).backgroundImage.split('linear-gradient(').slice(1));
+  check(arrow.length === 2 && arrow.every((g) => g.split('rgba(0, 0, 0, 0)').length - 1 === 2 && /^\d+deg, rgba\(0, 0, 0, 0\)/.test(g)), `a select's arrow is a stroked chevron (${arrow.map((g) => g.slice(0, 40)).join(' | ')})`);
 
   // Tabs: arrow keys select; only the selected tab is tabbable; panels are labelled.
   await p.focus('#settings-tab-account');
@@ -411,11 +432,16 @@ async function session(browser, url, motion) {
   // --- Rich interactions: swipe actions, a carousel, a board with a bin, symbols, charts.
   const rowOpen = (k) => p.evaluate((k) => document.querySelector(`[data-key="swipe-${k}"]`).classList.contains('open'), k);
   await p.$eval('.swipe-list', (e) => e.scrollIntoView({ block: 'center' }));
+  // A closed row's actions are not drawn at all: under the row they showed through its
+  // anti-aliased edge as a coloured fringe.
+  const actionsShown = (k) => p.evaluate((k) => getComputedStyle(document.querySelector(`[data-key="swipe-${k}"] .swipe-actions`)).opacity, k);
+  check(await actionsShown('n1') === '0' && await actionsShown('n3') === '0', 'a closed row hides its actions (no colour fringe at its edge)');
   await answered(() => drag('[data-key="swipe-n1"] .swipe-fg', -20, 0, 300));
   check(!(await rowOpen('n1')), 'a row nudged toward the start stays closed');
   await answered(() => drag('[data-key="swipe-n1"] .swipe-fg', -150, 0, 160));
   check(await rowOpen('n1'), 'a row swiped toward the start opens on its actions');
   check(await p.evaluate(() => { const r = document.querySelector('[data-key="swipe-n1"]'); const a = r.querySelector('.swipe-actions').getBoundingClientRect(), f = r.querySelector('.swipe-fg').getBoundingClientRect(); return f.right <= a.left + 2; }), 'and its actions are uncovered');
+  check(await actionsShown('n1') === '1', 'and shown');
   await answered(() => p.click('[data-key="swipe-n1"] .swipe-fg'));
   check(!(await rowOpen('n1')), 'a tap on an open row closes it');
   await answered(() => drag('[data-key="swipe-n2"] .swipe-fg', -150, 0, 160));
@@ -424,6 +450,7 @@ async function session(browser, url, motion) {
   await p.focus('[data-key="swipe-n3"] .swipe-act.accent');
   await p.waitForTimeout(400);
   check(await p.evaluate(() => { const r = document.querySelector('[data-key="swipe-n3"]'); return r.querySelector('.swipe-fg').getBoundingClientRect().right <= r.querySelector('.swipe-act.accent').getBoundingClientRect().left + 2; }), 'focus on an action uncovers it');
+  check(await actionsShown('n3') === '1', 'and shows it: Tab still reaches a hidden action');
   await p.focus('#tour-track');
 
   const dots = () => p.evaluate(() => [...document.querySelectorAll('.carousel-dot')].map((d) => (d.getAttribute('aria-current') === 'true' ? 1 : 0)).join(''));
@@ -490,7 +517,25 @@ async function session(browser, url, motion) {
   await plan.scrollIntoViewIfNeeded();
   await settle();
   check(await plan.evaluate((e) => getComputedStyle(e).paddingTop) === '24px', 'a utility is Tailwind’s size (p-6 is 24 px)');
-  check(await plan.evaluate((e) => getComputedStyle(e).borderTopLeftRadius === getComputedStyle(document.documentElement).getPropertyValue('--r-card').trim()), 'a token utility follows the design (rounded-card)');
+  // `rounded-card` is the design's card corner: the radius AND the corner shape of std.ui's own
+  // cards — and it follows the design's corner tokens, as the components do, when a design
+  // sets them (a smooth corner, with the radius scaled to keep its softness).
+  check(await plan.evaluate((e) => { const c = (x) => { const s = getComputedStyle(x); return `${s.borderTopLeftRadius} ${s.cornerTopLeftShape}`; }; return c(e) === c(document.querySelector('.card')); }), 'a token utility has the corners of std.ui’s cards (rounded-card)');
+  const designed = await plan.evaluate((e) => {
+    const grid = e.parentElement;
+    grid.style.setProperty('--corner', 'superellipse(2)');
+    grid.style.setProperty('--smooth', '1.5');
+    const s = getComputedStyle(e), r = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--r-card'));
+    const got = { shape: s.cornerTopLeftShape, radius: s.borderTopLeftRadius, want: `${r * 1.5}px` };
+    grid.style.removeProperty('--corner');
+    grid.style.removeProperty('--smooth');
+    return got;
+  });
+  check(designed.shape === 'superellipse(2)' && designed.radius === designed.want, `and follows the design’s corner tokens (${designed.shape}, ${designed.radius})`);
+  // `smooth:` gives any radius the smooth corner where the browser draws one, scaled 1.35 to keep
+  // its softness; the plain radius beside it is Tailwind's circle.
+  const swatches = await p.evaluate(() => ['plain', 'smooth'].map((k) => { const s = getComputedStyle(document.getElementById(`corner-${k}`)); return `${s.borderTopLeftRadius} ${s.cornerTopLeftShape}`; }));
+  check(swatches[0] === '20px superellipse(1)' && swatches[1] === '27px superellipse(1.5)', `smooth:rounded-[20px] is a smooth corner, rounded-[20px] a round one (${swatches.join(' vs ')})`);
   check(await p.evaluate(() => getComputedStyle(document.querySelector('section[aria-label="Utility classes"] .grid')).gridTemplateColumns.split(' ').length) === 3, 'md:grid-cols-3 lays out three columns at this width');
   check(await p.evaluate(() => getComputedStyle(document.querySelector('.btn.outlined') || document.body).outlineStyle !== 'solid'), 'a component class never collides with a utility (the outlined button has no outline)');
   if (motion !== 'reduce') {
@@ -510,12 +555,53 @@ async function session(browser, url, motion) {
     for (let k = 0; k < 2; k++) {
       const theme = await p.evaluate(() => document.documentElement.dataset.theme);
       await axe(`${mat}, ${theme}`);
+      // A board's card is raised from its column: lighter than it in the dark too, where a
+      // raised surface is a lighter one (it was the darker of the two).
+      const lift = await p.evaluate(() => {
+        const rgba = (c) => { const n = c.match(/[\d.]+/g).map(Number); return { r: n[0], g: n[1], b: n[2], a: n.length > 3 ? n[3] : 1 }; };
+        const lin = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+        const lum = (c) => 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+        const card = document.querySelector('.board-card'), col = rgba(getComputedStyle(card.closest('.board-col')).backgroundColor), fg = rgba(getComputedStyle(card).backgroundColor);
+        const over = { r: fg.r * fg.a + col.r * (1 - fg.a), g: fg.g * fg.a + col.g * (1 - fg.a), b: fg.b * fg.a + col.b * (1 - fg.a) };
+        return { card: lum(over), col: lum(col) };
+      });
+      check(lift.card > lift.col, `${mat}, ${theme}: a board card is lighter than its column (${lift.card.toFixed(3)} vs ${lift.col.toFixed(3)})`);
       if (mat === 'glass') await shot(`gallery-glass-${theme}`);
       await post(() => p.click('#dark'));
     }
   }
 
   check(errors.length === 0, `no page errors (${errors.join('; ')})`);
+  await ctx.close();
+}
+
+// A touch screen: where the pointer is a finger, controls are at least 44 px tall — in the
+// light AND in the dark, whose tokens are set by a more specific rule than `:root` (a rule on
+// `:root` alone held only in the light) — and in a part of the page with its own design. A
+// capsule stays a capsule at the taller height.
+async function touch(browser, url) {
+  console.log('\n— a touch screen (pointer: coarse)');
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, hasTouch: true });
+  const p = await ctx.newPage();
+  await p.goto(url);
+  await p.waitForFunction(() => Number(document.documentElement.dataset.version) >= 1);
+  check(await p.evaluate(() => matchMedia('(pointer: coarse)').matches), 'the pointer is coarse');
+  // A part of the page in its own design: compact controls (32 px), capsules.
+  await p.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<div id="touch-scope" class="hx-scope" style="--l-ctl-h: 32px; --d-ctl-h: 32px; --l-r-ctl: 999px; --d-r-ctl: 999px; --l-r-ctl-px: 16px; --d-r-ctl-px: 16px"><button type="button" class="btn">Scoped</button></div>'));
+  for (const theme of ['light', 'dark']) {
+    if (theme === 'dark') {
+      await p.click('#dark');
+      await p.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    }
+    const s = await p.evaluate(() => {
+      const box = (sel) => document.querySelector(sel).getBoundingClientRect();
+      const scoped = document.querySelector('#touch-scope .btn');
+      return { btn: box('[data-click="toast"].primary').height, icon: box('[aria-label="Copy link"]').height, field: box('#name').height,
+        scoped: scoped.getBoundingClientRect().height, corner: getComputedStyle(scoped).borderTopLeftRadius };
+    });
+    check(s.btn >= 44 && s.icon >= 44 && s.field >= 44, `${theme}: a button, an icon button and a field are at least 44 px tall (${s.btn}, ${s.icon}, ${s.field})`);
+    check(s.scoped >= 44 && s.corner === `${s.scoped / 2}px`, `${theme}: so is a scoped design's button, and its capsule stays a capsule (${s.scoped} px, corner ${s.corner})`);
+  }
   await ctx.close();
 }
 

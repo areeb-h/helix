@@ -88,6 +88,11 @@ async function main() {
       'folders first, then files, by name');
     await axe('light, at rest');
     await p.screenshot({ path: path.join(OUT, 'files-light.png') });
+    // Its buttons draw the icon set's icons, not characters such as "⌘" that each platform's
+    // fonts draw differently.
+    const glyphs = await p.evaluate(() => [...document.querySelectorAll('.btn.icon, .caret, .glyph')]
+      .filter((e) => e.classList.contains('glyph') || !e.querySelector('svg') || e.textContent.trim() !== '').map((e) => e.getAttribute('aria-label') || e.textContent.trim()));
+    check(glyphs.length === 0, `every icon button draws an icon, not a text glyph${glyphs.length ? ` (${glyphs.join(', ')})` : ''}`);
 
     // The keyboard: arrows move the selection, Enter opens, Backspace goes back up.
     await p.click('body', { position: { x: 600, y: 760 } });

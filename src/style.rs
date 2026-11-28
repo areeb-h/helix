@@ -11,10 +11,12 @@
 //!
 //! - colours: `bg-accent`, `text-muted`, `border-line`, `bg-surface-2`, `text-danger`,
 //!   `bg-card`;
-//! - radii and paddings that stay concentric: `rounded-card`, `rounded-control`, `p-card`;
+//! - radii and paddings that stay concentric: `rounded-card`, `rounded-control`, `p-card`,
+//!   with the design's corner shape, as std.ui's components have;
 //! - elevations and springs: `shadow-1`, `ease-spring`.
 //!
 //! So a class follows the app's design, and its light and dark modes, as the components do.
+//! `smooth:` gives any other radius the smooth corner (`smooth:rounded-[20px]`).
 //!
 //! **Safety.** A class name can come from data (a tag, a user's choice). The CSS written for it
 //! must never escape its rule. So:
@@ -190,6 +192,100 @@ fn radius(v: &str) -> Option<String> {
         return Some("0.25rem".into());
     }
     lookup(RADII, v).or_else(|| arbitrary(v))
+}
+/// The geometry tokens whose radius can be a capsule (the round shape's controls).
+const CONTROL_RADII: &[&str] = &["control", "field", "chip"];
+
+/// A radius and the corner shape that goes with it. A geometry token takes the design's
+/// corner, exactly as std.ui's own components do: the shape `--corner` (`--corner-ctl` for a
+/// control's, which stays round where controls are capsules), and the radius scaled by
+/// `--smooth`, the factor that keeps a smooth corner as soft as the circle it replaces. A
+/// design without those tokens has round corners and a factor of 1. Tailwind's own sizes and
+/// arbitrary values are written as Tailwind writes them, with no corner shape.
+fn cornered(v: &str) -> Option<(String, Option<&'static str>)> {
+    match lookup(RADII, v).filter(|r| r.starts_with("var(--r-")) {
+        Some(token) => {
+            let corner = if CONTROL_RADII.contains(&v) { "var(--corner-ctl, round)" } else { "var(--corner, round)" };
+            Some((format!("calc({token} * var(--smooth, 1))"), Some(corner)))
+        }
+        None => Some((radius(v)?, None)),
+    }
+}
+/// The `corner-shape` property that goes with a radius property: `border-radius` is
+/// `corner-shape`, `border-top-left-radius` is `corner-top-left-shape`, and so on.
+fn corner_property(radius_property: &str) -> String {
+    match radius_property.strip_prefix("border-").and_then(|p| p.strip_suffix("-radius")) {
+        Some(corner) => format!("corner-{corner}-shape"),
+        None => "corner-shape".into(),
+    }
+}
+/// The smooth corner (CSS Borders 4 `corner-shape`), which `smooth:` gives a radius: a
+/// superellipse's curvature eases in from the straight edge instead of jumping to a circle's,
+/// as Apple's continuous corners do. Its curve is shallower than a circle's at the same radius,
+/// so where `corner-shape` is supported the radius is scaled by `--tw-smooth` (1.35, set by the
+/// stylesheet under `@supports`): at superellipse(1.5) a radius 1.35 times as large is as deep
+/// at 45° as the circle it replaces. Elsewhere the property is ignored and the factor is 1, so
+/// the corner is the plain circle of the same radius.
+const SMOOTH: &str = "superellipse(1.5)";
+const SMOOTH_ROOT: &str = "@supports (corner-shape: superellipse(1.5)) { :root { --tw-smooth: 1.35; } } ";
+
+/// A radius `smooth:` can take: one of Tailwind's sizes (not `none`, which has no corner, or
+/// `full`, a capsule, which stays one), a surface's geometry token (not a control's, which can
+/// be a capsule), or an arbitrary single length (`[20px]`, `[1.5rem]`). A percentage, a pair,
+/// an expression or a variable is not one: only a plain positive number and a unit reach the
+/// `calc()`.
+fn smooth_radius(v: &str) -> Option<String> {
+    if v.starts_with('[') {
+        let a = arbitrary(v)?;
+        let n = ["px", "rem", "em"].iter().find_map(|u| a.strip_suffix(u))?;
+        return number(n).filter(|x| *x > 0.0).map(|_| a);
+    }
+    if v.is_empty() {
+        return Some("0.25rem".into());
+    }
+    if ["none", "full"].contains(&v) || CONTROL_RADII.contains(&v) {
+        return None;
+    }
+    lookup(RADII, v)
+}
+/// `smooth:rounded-*`: the radius with the smooth corner, whatever the design's corners are.
+fn smooth(u: &str) -> Option<Rule> {
+    let (head, v) = if u == "rounded" { ("rounded", "") } else { split_value(u)? };
+    let props = rounded_props(head)?;
+    let r = format!("calc({} * var(--tw-smooth, 1))", smooth_radius(v)?);
+    let mut decls: Vec<(String, String)> = props.0.iter().map(|p| (p.to_string(), r.clone())).collect();
+    decls.extend(props.0.iter().map(|p| (corner_property(p), SMOOTH.to_string())));
+    Some(Rule { decls, suffix: "", keyframes: None, rank: props.1 })
+}
+/// The radius properties a `rounded` family sets, and its rank (a shorthand before its sides).
+fn rounded_props(head: &str) -> Option<(Vec<&'static str>, u8)> {
+    Some(match head {
+        "rounded" => (vec!["border-radius"], 0),
+        "rounded-t" => (vec!["border-top-left-radius", "border-top-right-radius"], 1),
+        "rounded-r" => (vec!["border-top-right-radius", "border-bottom-right-radius"], 1),
+        "rounded-b" => (vec!["border-bottom-right-radius", "border-bottom-left-radius"], 1),
+        "rounded-l" => (vec!["border-top-left-radius", "border-bottom-left-radius"], 1),
+        "rounded-s" => (vec!["border-start-start-radius", "border-end-start-radius"], 1),
+        "rounded-e" => (vec!["border-start-end-radius", "border-end-end-radius"], 1),
+        "rounded-tl" => (vec!["border-top-left-radius"], 2),
+        "rounded-tr" => (vec!["border-top-right-radius"], 2),
+        "rounded-br" => (vec!["border-bottom-right-radius"], 2),
+        "rounded-bl" => (vec!["border-bottom-left-radius"], 2),
+        "rounded-ss" => (vec!["border-start-start-radius"], 2),
+        "rounded-se" => (vec!["border-start-end-radius"], 2),
+        "rounded-es" => (vec!["border-end-start-radius"], 2),
+        "rounded-ee" => (vec!["border-end-end-radius"], 2),
+        _ => return None,
+    })
+}
+/// A `rounded-*` utility: its radius on each of `props`, and the matching corner shapes.
+fn rounded(props: &[&str], v: &str, rank: u8) -> Option<Rule> {
+    let (r, corner) = cornered(v)?;
+    let mut decls: Vec<(String, String)> = props.iter().map(|p| (p.to_string(), r.clone())).collect();
+    if let Some(c) = corner {
+        decls.extend(props.iter().map(|p| (corner_property(p), c.to_string())));
+    }
+    Some(Rule { decls, suffix: "", keyframes: None, rank })
 }
 
 const TEXT: &[(&str, &str, &str)] = &[
@@ -650,26 +746,10 @@ fn valued(u: &str, negative: bool, neg: &dyn Fn(String) -> String) -> Option<Rul
             }
             None
         }
-        "rounded-ss" | "rounded-se" | "rounded-es" | "rounded-ee" => {
-            let prop = match head { "rounded-ss" => "border-start-start-radius", "rounded-se" => "border-start-end-radius", "rounded-es" => "border-end-start-radius", _ => "border-end-end-radius" };
-            ranked(one(prop, radius(v)?), 2)
-        }
-        "rounded" | "rounded-t" | "rounded-r" | "rounded-b" | "rounded-l" | "rounded-tl" | "rounded-tr" | "rounded-br" | "rounded-bl" | "rounded-s" | "rounded-e" => {
-            let r = radius(v)?;
-            let (props, rank): (Vec<&str>, u8) = match head {
-                "rounded" => (vec!["border-radius"], 0),
-                "rounded-t" => (vec!["border-top-left-radius", "border-top-right-radius"], 1),
-                "rounded-r" => (vec!["border-top-right-radius", "border-bottom-right-radius"], 1),
-                "rounded-b" => (vec!["border-bottom-right-radius", "border-bottom-left-radius"], 1),
-                "rounded-l" => (vec!["border-top-left-radius", "border-bottom-left-radius"], 1),
-                "rounded-s" => (vec!["border-start-start-radius", "border-end-start-radius"], 1),
-                "rounded-e" => (vec!["border-start-end-radius", "border-end-end-radius"], 1),
-                "rounded-tl" => (vec!["border-top-left-radius"], 2),
-                "rounded-tr" => (vec!["border-top-right-radius"], 2),
-                "rounded-br" => (vec!["border-bottom-right-radius"], 2),
-                _ => (vec!["border-bottom-left-radius"], 2),
-            };
-            Some(Rule { decls: props.iter().map(|p| (p.to_string(), r.clone())).collect(), suffix: "", keyframes: None, rank })
+        "rounded" | "rounded-t" | "rounded-r" | "rounded-b" | "rounded-l" | "rounded-tl" | "rounded-tr" | "rounded-br" | "rounded-bl" | "rounded-s" | "rounded-e"
+        | "rounded-ss" | "rounded-se" | "rounded-es" | "rounded-ee" => {
+            let (props, rank) = rounded_props(head)?;
+            rounded(&props, v, rank)
         }
         "outline" => {
             if let Some(n) = int(v) {
@@ -846,6 +926,8 @@ struct Shape {
     order: u32,
     /// `before:`/`after:`: the rule also says `content: var(--tw-content)`, as Tailwind's do.
     content: bool,
+    /// `smooth:`: the utility is a radius, written with the smooth corner.
+    smooth: bool,
 }
 
 /// The states `not-`, `has-`, `group-` and `peer-` may name, as a selector.
@@ -947,6 +1029,11 @@ fn apply_variant(v: &str, s: &mut Shape) -> Option<()> {
             s.content = true;
         }
         "inert" => pseudo(s, ":is([inert], [inert] *)", 8),
+        // A radius with the smooth corner, after the plain one it refines.
+        "smooth" => {
+            s.smooth = true;
+            s.order += 1;
+        }
         "rtl" | "ltr" => {
             s.suffix.push_str(&format!(":where(:dir({v}), [dir=\"{v}\"], [dir=\"{v}\"] *)"));
             s.order += 8;
@@ -1121,7 +1208,7 @@ fn compile(class: &str) -> Option<(SortKey, String, Option<&'static str>)> {
     if negative {
         u = &u[1..];
     }
-    let r = utility(u, negative)?;
+    let r = if shape.smooth { if negative { return None } else { smooth(u)? } } else { utility(u, negative)? };
     let bang = if important { " !important" } else { "" };
     let mut decls = r.decls.iter().map(|(p, v)| format!("{p}: {v}{bang};")).collect::<Vec<_>>().join(" ");
     if shape.content && !r.decls.iter().any(|(p, _)| p == "content") {
@@ -1173,6 +1260,9 @@ pub fn css_for(classes: &BTreeSet<String>) -> String {
         let _ = write!(out, "--container-{n}: {v}; ");
     }
     out.push_str("} ");
+    if rules.values().any(|c| c.contains("var(--tw-smooth")) {
+        out.push_str(SMOOTH_ROOT);
+    }
     for k in frames {
         out.push_str(k);
         out.push(' ');
@@ -1269,12 +1359,50 @@ mod tests {
         has(&["bg-accent"], ".bg-accent { background-color: var(--accent); }");
         has(&["text-muted"], ".text-muted { color: var(--muted); }");
         has(&["bg-accent/10"], "color-mix(in oklab, var(--accent) 10%, transparent)");
-        has(&["rounded-card"], ".rounded-card { border-radius: var(--r-card); }");
+        // A geometry token has the corners of std.ui's own components: the design's corner shape,
+        // with the radius scaled to keep its softness. A design without them is round, factor 1.
+        has(&["rounded-card"], ".rounded-card { border-radius: calc(var(--r-card) * var(--smooth, 1)); corner-shape: var(--corner, round); }");
+        has(&["rounded-control"], ".rounded-control { border-radius: calc(var(--r-ctl) * var(--smooth, 1)); corner-shape: var(--corner-ctl, round); }");
+        has(&["rounded-t-sheet"], "border-top-right-radius: calc(var(--r-sheet) * var(--smooth, 1)); corner-top-left-shape: var(--corner, round); corner-top-right-shape: var(--corner, round); }");
+        has(&["rounded-ee-in-card"], "border-end-end-radius: calc(var(--r-in-card) * var(--smooth, 1)); corner-end-end-shape: var(--corner, round); }");
+        // Tailwind's own sizes and arbitrary values are Tailwind's: plain circular corners.
+        has(&["rounded-lg"], ".rounded-lg { border-radius: 0.5rem; }");
+        has(&["rounded-[20px]"], ".rounded-\\[20px\\] { border-radius: 20px; }");
         has(&["p-card"], ".p-card { padding: var(--pad-card); }");
         has(&["shadow-2"], "--tw-shadow: var(--e-2)");
         has(&["text-title-2"], ".text-title-2 { font: var(--type-title-2); letter-spacing: var(--track-title-2); }");
         has(&["ease-spring"], "var(--spring-spatial)");
         has(&["border"], "border-color: var(--tw-border, var(--line));");
+    }
+
+    #[test]
+    fn smooth_gives_any_radius_the_smooth_corner() {
+        has(&["smooth:rounded-[20px]"], ".smooth\\:rounded-\\[20px\\] { border-radius: calc(20px * var(--tw-smooth, 1)); corner-shape: superellipse(1.5); }");
+        has(&["smooth:rounded-[20px]"], "@supports (corner-shape: superellipse(1.5)) { :root { --tw-smooth: 1.35; } }");
+        has(&["smooth:rounded-xl"], "border-radius: calc(0.75rem * var(--tw-smooth, 1)); corner-shape: superellipse(1.5);");
+        has(&["smooth:rounded"], "border-radius: calc(0.25rem * var(--tw-smooth, 1));");
+        has(&["smooth:rounded-card"], "border-radius: calc(var(--r-card) * var(--tw-smooth, 1)); corner-shape: superellipse(1.5);");
+        has(&["smooth:rounded-tl-[1.5rem]"], "{ border-top-left-radius: calc(1.5rem * var(--tw-smooth, 1)); corner-top-left-shape: superellipse(1.5); }");
+        has(&["smooth:rounded-e-2xl"], "border-end-end-radius: calc(1rem * var(--tw-smooth, 1)); corner-start-end-shape: superellipse(1.5); corner-end-end-shape: superellipse(1.5); }");
+        has(&["md:smooth:rounded-3xl"], "@media (width >= 48rem) { .md\\:smooth\\:rounded-3xl {");
+        has(&["smooth:rounded-lg!"], "border-radius: calc(0.5rem * var(--tw-smooth, 1)) !important; corner-shape: superellipse(1.5) !important;");
+        // It refines the plain radius, wherever the classes appear.
+        let c = css(&["smooth:rounded-xl", "rounded-xl"]);
+        assert!(c.find(".rounded-xl ").unwrap() < c.find("smooth\\:rounded-xl").unwrap(), "{c}");
+        // Only a sheet that uses it carries the factor.
+        assert!(!css(&["rounded-xl", "rounded-card"]).contains("--tw-smooth"));
+        // Only a radius, and only one it can make smooth: no capsule (it stays one), no corner
+        // at all, no control token (a capsule in the round shape), and an arbitrary value only
+        // when it is one plain length — nothing else reaches the `calc()`.
+        for nope in [
+            "smooth:p-4", "smooth:bg-accent", "smooth:rounded-full", "smooth:rounded-none", "smooth:rounded-control", "smooth:rounded-field",
+            "smooth:rounded-chip", "smooth:-rounded-xl", "smooth:rounded-[50%]", "smooth:rounded-[0px]", "smooth:rounded-[1px_2px]",
+            "smooth:rounded-[calc(1px+2px)]", "smooth:rounded-[var(--x)]", "smooth:rounded-[1px)_*_0);color:red]", "smooth:rounded-[1px;color:red]",
+            "smooth:rounded-[1px}body{color:red]", "smooth:rounded-[url(x)px]", "smooth:rounded-[1e3px]", "smooth:rounded-[.5rem]", "smooth:rounded-[20vw]",
+        ] {
+            assert!(!is_utility(nope), "{nope} must produce nothing");
+            assert_eq!(css(&[nope]), "", "{nope}");
+        }
     }
 
     #[test]

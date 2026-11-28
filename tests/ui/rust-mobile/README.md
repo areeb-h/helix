@@ -8,6 +8,7 @@ replays them as a gate, so a Helix change that would fail them must fail Helix's
 |---|---|
 | Copied from | `spike/replay-demo/` at rust-mobile `851e51453550c07067dc40a092e8f06bb7fbbdfc` (2026-11-27) |
 | Recorded with | Helix `b3f898d` (the sessions' calls carry its text fingerprints, `args`) |
+| Screens re-accepted | 2026-11-28, for std.ui's stylesheet fixes (branch `claude/std-ui-fixes`): only each view's `screen`/`tree`/`style` hashes and each session's `program` changed. Main `3783e4d`'s binary, without those fixes, replayed the re-accepted sessions and found every tree identical — only the stylesheet changed |
 | Apps | `stopwatch.helix`, `inputs.helix` — rust-mobile's copies, not Helix's examples, so this tests what rust-mobile replays |
 
 `a_mobile_shells_replay_corpus_still_replays` in `tests/cli.rs` replays each folder on all three
