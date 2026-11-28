@@ -5,12 +5,12 @@
   jar with the Public Suffix List.
 - **Date:** 2026-08-20
 - **Deciders:** Areeb + Claude
-- **Related:** [ADR 0021 — Capabilities](0021-capabilities.md) (`Net` is a declared
+- **Related:** [ADR 0021 — Capabilities](0021-capability-sandbox.md) (`Net` is a declared
   effect, and everything here happens inside it),
-  [ADR 0024 — Total runtime](0024-total-runtime.md) (no host panic, no abort, from any
+  [ADR 0024 — Total runtime](0024-total-runtime-no-host-panics.md) (no host panic, no abort, from any
   input — including a hostile server's),
   [ADR 0003 — Collection API](0003-collection-api.md) (one verb per concept),
-  [ADR 0020 — Reproducibility](0020-dict-ordering-and-reproducibility.md) (a redirect
+  [ADR 0020 — Dict: sorted, so output is reproducible](0020-dict-type.md) (a redirect
   chain must not make one program two answers).
 
 ## Context

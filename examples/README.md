@@ -13,7 +13,7 @@ each engine and diffs, so an example is a regression test as well as a document)
 New to Helix? Start with [`language/tour.helix`](language/tour.helix).
 
 Looking for the *semantics* rather than a tour? [`tests/corpus/`](../tests/corpus)
-holds ~70 small programs — one per verified behavior (scoping, tail calls,
+holds one small program per verified behavior (130 at the last count) (scoping, tail calls,
 three-valued equality, engine-dispatch edges, diagnostics) — each pinned to a
 golden output on all three engines.
 
@@ -34,6 +34,7 @@ golden output on all three engines.
 | [scoping.helix](language/scoping.helix) | Lexical scoping, closure capture, shadowing, live `mut` globals |
 | [recursion.helix](language/recursion.helix) | Tail recursion as a loop, the depth budget, automatic memoization |
 | [control-flow.helix](language/control-flow.helix) | `if`/`match`/`do`-blocks as expressions |
+| [loops.helix](language/loops.helix) | `for x in xs { … }` and `+=`: a loop is notation for a fold (ADR 0066) |
 | [operators.helix](language/operators.helix) | Arithmetic, boolean, bitwise (`& \| ^ << >>`), `??` |
 | [collections.helix](language/collections.helix) | Array verbs: map/filter/reduce, zip/zipmap, min_by, ranges |
 | [ordering.helix](language/ordering.helix) | Every spelling of "put these in order", and what each does with `missing`, `NaN`, signed zeros (ADR 0025) |
@@ -97,6 +98,27 @@ pass `--open`; `--replay` prints every screen of a scripted session instead.
 - [`apps/explorer.helix`](apps/explorer.helix) — a polynomial regression explorer: drag the
   degree, the fit springs to its new shape, the BIC bars rescale.
 - [`apps/stopwatch.helix`](apps/stopwatch.helix) — the smallest app with a timer subscription.
+- [`apps/orbit.helix`](apps/orbit.helix) — a focus timer, a drag-and-drop board, habits and a
+  command palette, written only in markup and utility classes (ADR 0060, ADR 0061).
+- [`apps/files.helix`](apps/files.helix) — a file manager confined to its root folder, which
+  never follows a link and changes nothing unless started with `--write`.
+- [`apps/design-lab.helix`](apps/design-lab.helix) — the design engine's three materials side
+  by side, live (ADR 0056).
+
+## rules/ — rules proved in Helix, shipped as Rust (ADR 0065)
+The policies of the mobile-os phone: [`freezer.helix`](rules/freezer.helix) (freeze apps you
+can't see), [`lockout.helix`](rules/lockout.helix) (PIN lockout) and
+[`updates.helix`](rules/updates.helix) (when to download, install and restart). Each has a
+`*_test.helix` and/or a `*_model_test.helix` that `std.model` checks on every reachable state;
+`helix emit rust rules/freezer.helix` writes the Rust the shell runs.
+
+## tools/ — programs for other programs
+- [`tools/design_tokens.helix`](tools/design_tokens.helix) — a design's tokens as a GTK theme,
+  a stylesheet or JSON, with their contrast proved (ADR 0064).
+
+## data/ — the fixtures the examples read
+CSV samples and genomics files (FASTA, FASTQ, SAM/BAM, VCF/BCF, GFF, BED)
+used by the examples above, plus the NIST reference datasets under `data/nist/`.
 
 ## interop/ — outside the runtime (network or optional features)
 - [`python/`](python/) — CPython interop (`--features python`): DataFrames, tensors, calling Python.

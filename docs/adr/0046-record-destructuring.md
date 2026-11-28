@@ -5,9 +5,9 @@
   known record cannot have.
 - **Date:** 2026-09-04
 - **Deciders:** Areeb + Claude
-- **Related:** [ADR 0001](0001-missing-values.md) (absence is a value that flows, not a
+- **Related:** [ADR 0001](0001-missing-data.md) (absence is a value that flows, not a
   crash — the rule this form inherits), [ADR 0004](0004-functions-errors-mutability.md)
-  (`let … in` as the local-binding form), [ADR 0028](0028-binding-wins-over-column.md)
+  (`let … in` as the local-binding form), [ADR 0028](0028-query-name-resolution.md)
   (a binding is what the reader named, in every position — the same instinct, applied to
   fields).
 

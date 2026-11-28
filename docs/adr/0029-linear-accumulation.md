@@ -8,11 +8,16 @@
   semantics table pinned byte-identical across engines and against the pre-change
   released binary. The plan with the verified anchors remains
   [docs/linear-accumulation-plan.md](../linear-accumulation-plan.md).
+  **Every shape in the record-field table is now linear too** (status updated 2026-11-28): an
+  array through `ArrayData::Shared` (2026-08-29 amendment), a dict through its shared log
+  (`5046e86`, 2026-11-02 — 71 s at n=128,000 before; ~40 ms on the 2026-11-28 binary), and an
+  interpolated string by the take on the last read (2026-11-03 amendment). The open items are
+  the other spellings each amendment lists.
 - **Date:** 2026-08-15
 - **Deciders:** Areeb + Claude
 - **Related:** [ADR 0024 — Total runtime](0024-total-runtime-no-host-panics.md) (the
   refuse-don't-abort discipline the string cap inherits),
-  [ADR 0020 — Reproducibility](0020-dict-ordering-and-reproducibility.md) (why the three
+  [ADR 0020 — Dict: sorted, so output is reproducible](0020-dict-type.md) (why the three
   engines must agree byte-for-byte, which is what makes "optimize one engine" dangerous),
   [ADR 0026 — Library performance boundary](0026-library-performance-boundary.md) (a
   performance cliff is a diagnostic or a fix, never silence).

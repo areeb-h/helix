@@ -1,6 +1,15 @@
 # ADR 0021 — Capability sandbox: deny-by-default authority
 
-- **Status:** Proposed (phase 1 in progress)
+- **Status:** Proposed; **phase 1 and the manifest ceiling implemented** (`src/capability.rs`,
+  corrected 2026-11-28). What exists: effect categories (§1) with every authority-bearing
+  builtin and method gated at one chokepoint (§4, without `cap-std`); `HELIX_CAP=off|audit|enforce`
+  with coarse whole-process grants (`HELIX_ALLOW_FS`/`_NET`/`_PROCESS`/`_DB`); the
+  `[capabilities]` table in `helix.toml` (§2) as a ceiling that is enforced by being present and
+  that the environment can only narrow; and `helix build` baking it into the artifact (§6).
+  Still open, and carried by [ADR 0068](0068-written-by-agents-verified-by-people.md) Part 1:
+  path- and host-scoped grants and `cap-std`/`openat2` resolution (§4), `--allow-*` flags,
+  per-evaluation attenuation (§5), and default-deny for ordinary runs (§7, the gate is still off
+  by default).
 - **Date:** 2026-06-30
 - **Deciders:** Areeb + Claude
 - **Related:** [ADR 0010 — Networking, privacy, security](0010-networking-privacy-security.md),

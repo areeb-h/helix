@@ -7,7 +7,7 @@
 - **Deciders:** Areeb + Claude
 - **Related:** [ADR 0033](0033-native-dataframe-engine.md) (the staged replacement
   this governs), [ADR 0001] (missing propagation), [ADR 0025](0025-ordering.md)
-  (ordering doctrine), [ADR 0024](0024-total-runtime.md) (errors, never aborts).
+  (ordering doctrine), [ADR 0024](0024-total-runtime-no-host-panics.md) (errors, never aborts).
 
 ## The principle
 

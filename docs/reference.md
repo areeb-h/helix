@@ -1615,7 +1615,7 @@ missing
 
 Show this app's own page in a native window; true if one opened, false where none can.
 
-**Note:** ADR 0055 PHASE 4: the platform's web view (WebView2, WKWebView, WebKitGTK) in a native window, instead of a browser tab. `std.ui` calls it for `ui.app({…, window: true})`. ONLY the app's own `http://127.0.0.1:<port>` origin: any other URL is refused, navigation away from it is refused inside the window, and pages cannot open more windows — a frame around what the app serves, not a browser. Closing the window ends the program. Answers false in a build without `--features desktop` or on a machine with no display, so the caller can open the browser instead (`open_url`). Keywords: window, desktop, native, gui, app, webview.
+**Note:** ADR 0055 PHASE 4: the platform's web view (WebView2, WKWebView, WebKitGTK) in a native window, instead of a browser tab. This is the OLDER, port-based window: it frames a page some server is already serving on a 127.0.0.1 port. `std.ui` no longer calls it — `ui.app({…, window: true})` uses `app_window`, which opens no port (ADR 0063 D1). ONLY the app's own `http://127.0.0.1:<port>` origin: any other URL is refused, navigation away from it is refused inside the window, and pages cannot open more windows — a frame around what the app serves, not a browser. Closing the window ends the program. Answers false in a build without `--features desktop` or on a machine with no display, so the caller can open the browser instead (`open_url`). Keywords: window, desktop, native, gui, app, webview.
 
 ```
 >>> open_window("http://127.0.0.1:8080/", "My app", 1100, 760)

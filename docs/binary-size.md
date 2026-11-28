@@ -1,13 +1,34 @@
 # Binary size and the Polars dependency
 
+**This file is the one place Helix's binary sizes are recorded**; the README and
+docs/deployment.md link here rather than restate them. The current figures are in the next
+section; everything after "The phone build" is history.
+
+## Current sizes
+
+Stripped, x86_64 Linux. A figure is only as current as its date: re-measure (`strip` a copy,
+`stat -c %s`) and update this table in the change that moves it.
+
+| Build | Command | Profile | Stripped | Measured |
+|---|---|---|---|---|
+| default | `cargo build --profile gate` | `gate` | **23.3 MB** (23,284,712 B) | 2026-11-28 |
+| default | — | `gate` | 21.1 MB | 2026-11-02 |
+| appliance (ADR 0032) | `--no-default-features --features appliance` | `gate` | 14.0 MB | 2026-11-02 |
+| oracle: default + polars | `--features dataframes` | `gate` | 82.2 MB | 2026-11-02 |
+| mobile, x86_64 | `--no-default-features --features mobile` | `release` | 16.1 MB | 2026-11-28 |
+| mobile, `aarch64-linux-android` | the same, cross-built in CI | `release` | 11.5 MB (CI budget 12.7 MB) | 2026-11-28 |
+
+The appliance and oracle rows were not re-measured on 2026-11-28; the default build grew 2.2 MB
+between the two dates. SQLite (`db`) and PostgreSQL (`postgres`) are in none of these builds.
+
 > **Dateline 2026-09-01 (v0.9.0) — this document is now history, and says so at the top
 > because its title no longer describes the shipped binary.** ADR 0033 **Stage 4** landed:
 > Helix's own DataFrame engine is the default and polars is gone from the default build. It
 > stays behind `--features dataframes` as the correctness **oracle**, which is the reason it
 > is kept at all — an engine cannot be its own evidence.
 >
-> Measured on the gate profile, stripped: **default 19.3 MB**, **appliance 12.5 MB**, and
-> the oracle build (`--features dataframes`, which pulls polars back in) **77.5 MB** — the
+> Measured then on the gate profile, stripped (see "Current sizes" above for today's):
+> **default 19.3 MB**, **appliance 12.5 MB**, and the oracle build (`--features dataframes`, which pulls polars back in) **77.5 MB** — the
 > last number is the size of what the default no longer carries. Crates compiled fell
 > **1,566 → 192**. Startup 4.9 → **2.96 ms** like-for-like (2.5 ms for the appliance
 > build — a different binary, so a different row).
@@ -80,9 +101,11 @@ below stands as the record of *why* the polars tail cannot be trimmed
 feature-by-feature.
 
 > **Superseded 2026-09-01:** Stage 4 was taken in v0.9.0 — see the dateline at the top
-> of this file. The 9.3 MB figure above is also stale: the appliance has since gained
-> bundled SQLite and the native engine's parquet path, and measures **12.5 MB stripped**
-> on the same profile.
+> of this file. The 9.3 MB figure above is also stale: the appliance has since gained the
+> native engine's parquet path, and measured **12.5 MB stripped** on the same profile then
+> (see "Current sizes" for today's). *(This note used to say the appliance had also gained
+> bundled SQLite. It has not: `appliance` is `http + mimalloc + native-df`, and SQLite is
+> the separate `db` feature — corrected 2026-11-28.)*
 
 ## Update (2026-06-25) — re-measured, and the seam that changes the calculus
 

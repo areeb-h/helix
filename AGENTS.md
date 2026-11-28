@@ -9,7 +9,7 @@ helix search <term>       # FIND a capability by what it does — searches names
 helix describe <Type>     # ONE type's whole method table as JSON — sig, doc, example,
                           #   effect. ~6% of the full dump: ask this, not the catalog
 helix describe <name>     # one builtin/method entry as JSON (every owner of the name)
-helix describe            # the WHOLE API as JSON — 120 KB, rarely what you want
+helix describe            # the WHOLE API as JSON — ~250 KB, rarely what you want
 helix doc <Type>          # the same table, printed for a human
 helix doc <name>          # a method or builtin by name: owners + an example receiver
 helix doc builtins        # every free function
@@ -36,7 +36,7 @@ all along.
 
 Ask `helix search <word>` when you do not know the name, and `helix describe <Type>`
 before writing against an unfamiliar type. Those are the two questions you have *before*
-you know any names, and both cost a few KB rather than the 120 KB catalog. This is not a
+you know any names, and both cost a few KB rather than the ~250 KB catalog. This is not a
 hypothetical: two field reports independently resorted to dumping that catalog and
 grepping it, and the words they had ("repeated header", "group by") were never the names
 they needed (`get_all`, `frequencies`) — which is why `search` reads the docs and notes,
@@ -109,12 +109,17 @@ fn main(replay: Bool = false, port: Int = 8080) = if replay then ui.replay(spec,
   `ui.environment("env")` in `subscriptions` sends the safe area, light/dark, reduced motion,
   contrast, pointer and size. `helix describe styling` / `helix describe environment` have it all.
 - **Bug reports reproduce exactly:** `HELIX_RECORD=s.jsonl helix run app.helix` records a
-  session (events, plus what `update`/`view` read: clock, files, responses);
-  `helix replay app.helix s.jsonl --engines` replays it with nothing read from the world and says
-  whether every screen is identical; a screen is its tree and theme, and a stylesheet that
-  changed is reported as just that ("every screen identical; the stylesheet changed" — still a
-  failure, since it is visible, and `--accept` takes it). `window: true` runs in a native window
-  with no port open.
+  session from the program's first line: what `main` read before `ui.app` (the startup tape),
+  each event, and what `update`/`view` read (clock, files, responses), each call fingerprinted
+  with its arguments; write methods are taped too, and the session names the program (its
+  hash and command line). `helix replay app.helix s.jsonl --engines` replays it with nothing
+  read, written or sent and says whether every screen is identical; a screen is its tree and
+  theme, and a stylesheet that changed is reported as just that ("every screen identical; the
+  stylesheet changed" — still a failure, since it is visible). A replay that reads something
+  else stops there and names it. `helix replay app.helix folder/` replays every session in a
+  folder as a CI gate; `--view out.html` writes a viewer of every screen; `--accept` records
+  new screens (or a new stylesheet) after an intended change. Replaying needs no permission.
+  `window: true` runs in a native window with no port open.
 - **Shipping:** `helix build app.helix --app` (from a `--features desktop` helix) makes the
   platform's app bundle; its permissions are inferred from the code, printed, and enforced.
 - **Footguns:** a comparison with a `missing` field is `missing`, not `false` — give it a

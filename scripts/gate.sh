@@ -3,8 +3,9 @@
 # run on a fast profile. This is the check to run after every change.
 #
 # WHY THIS EXISTS: `[profile.release]` is a *shipping* profile — `lto = "fat"` +
-# `codegen-units = 1` links the whole dependency tree (Polars, noodles, cranelift) as
-# one LLVM unit, which is ~20 min and ~4 GB in a single rustc. Running `cargo test
+# `codegen-units = 1` links the whole dependency tree (noodles, cranelift, parquet; polars
+# too in a `dataframes` build) as one LLVM unit, which is many minutes and gigabytes in a
+# single rustc. Running `cargo test
 # --release` for routine gating paid that cost on every build. The `gate` profile
 # (Cargo.toml) keeps `opt-level = 3` — so the differential fuzzers and perf tests run
 # at full speed — but drops LTO and parallelises codegen, making a rebuild minutes
@@ -72,8 +73,9 @@ TLOG=$(mktemp)
 cargo test "${TEST_ARGS[@]}" >"$TLOG" 2>&1 || rc=1
 grep -E "test result:|FAILED|error\[|panicked" "$TLOG" | tail -25
 
-# THE DUAL-ENGINE DIFFERENTIAL CAMPAIGN. Until now this ran NOWHERE: `native-df`
-# is not in Cargo.toml's `default`, this script runs a bare `cargo test`, and CI's
+# THE DUAL-ENGINE DIFFERENTIAL CAMPAIGN. It once ran NOWHERE: when it was added, `native-df`
+# was not in Cargo.toml's `default` (it is since ADR 0033 Stage 4; `dataframes`, the polars
+# oracle, is the one a plain build lacks), this script ran a bare `cargo test`, and CI's
 # only native-df step was a clippy WITHOUT `--all-targets` — so the test targets
 # were never even compiled. 28 `#[test]` in src/backend/native/tests.rs, including
 # every `mod against_the_oracle` comparison against the polars oracle, were written,
@@ -84,8 +86,10 @@ grep -E "test result:|FAILED|error\[|panicked" "$TLOG" | tail -25
 # from the main build, so sharing a target dir would make the two invocations evict
 # each other's cache on every gate run. ~47s warm, nearly all of it the crate
 # recompile; the tests themselves are 0.02s.
-# CLIPPY ON THE OTHER FEATURE SET. `src/backend/native/` is `#[cfg]`-ed out of a default
-# build, so the lint step above never sees a line of it — and a lint error there is a CI
+# CLIPPY ON THE OTHER FEATURE SET. When this was written `src/backend/native/` was `#[cfg]`-ed
+# out of a default build; since ADR 0033 Stage 4 it is `src/backend/polars.rs` (and every
+# `cfg(feature = "dataframes")` path) that a default build drops, so the lint step above never
+# sees a line of it — and a lint error there is a CI
 # failure that a green local gate cannot predict. That happened TWICE in one day (a
 # collapsible `if`, both times), which is the definition of a gate that does not gate.
 # `target/dual` is the same directory the two steps below use, so this is a link, not a
@@ -133,6 +137,11 @@ BIN="$BIN" bash scripts/vmparity.sh 2>&1 | tail -2 || rc=1
 # ADR-0017's namespace flattening until a release build tripped over one. ~30 ms.
 log "checkall (every .helix type-checks)"
 BIN="$BIN" bash scripts/checkall.sh 2>&1 | tail -1 || rc=1
+
+# Every relative `.md` link in docs/ and the top-level docs resolves. ADR cross-references
+# rotted to seventeen dead links before anything read them. Stdlib Python, ~50 ms.
+log "doclinks (every relative .md link resolves)"
+python3 scripts/doclinks.py 2>&1 | tail -6 || rc=1
 
 log "GATE_RC=$rc"
 exit "$rc"

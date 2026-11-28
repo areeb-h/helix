@@ -23,5 +23,12 @@ errors pointed to the right name in none of them (each was found with `helix sea
 | `dict(pairs)` | `pairs.to_dict()` | "`dict` takes 0 arguments, got 1" |
 | `fn main(path, top = 10)` | `top: Int = 10` | `--top 3` bound the String `"3"`; failed later, in `take` |
 
+**Since #49 (`f6947e7`), re-checked on the 2026-11-28 binary:** each of the five wrong names
+now gets a `help:` line naming the right one (`read_text(path)`, `s.write_to(path)`, *did you
+mean `column`?*, `xs.concat([x])`, `pairs.to_dict()`), and the sixth is no longer a mistake:
+an unannotated parameter with a literal default binds as that default's type, so `--top 3` is
+the Int 3. The errors still refuse the wrong name — they now point the way, which is what the
+baseline will measure.
+
 These are ADR 0068 Part 2's first cases: the names other languages use, mapped to Helix's,
 with a fix the error can carry. The benchmark's baseline will say how often agents hit them.

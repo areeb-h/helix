@@ -1,7 +1,11 @@
 # ADR 0037 — The scripting surface: a script declares its interface
 
-- **Status:** **D1 accepted and implemented** (`src/climain.rs`); D2–D6 proposed, with D6's
-  check-time refusal of an unbindable `main` parameter implemented alongside D1
+- **Status:** **D1 accepted and implemented** (`src/climain.rs`); **D3 implemented**
+  (`src/subprocess.rs`: `run`, argv only, a non-zero exit an error — though the `process`
+  grant is one coarse category, not per program name); **D6 partly implemented** (the
+  check-time refusal of an unbindable `main` parameter, and `--help` built from the
+  declaration); D2 (declared `env`), D4 (`exit`) and D5 (stdin readers) are proposed and not
+  built. *(Status corrected 2026-11-28.)*
 - **Date:** 2026-08-25, substantially revised 2026-08-27, D1 implemented 2026-08-27
 - **Revision:** D1's binding rule was rewritten. The first draft invented a mapping
   (*no default ⇒ positional, default ⇒ option*) which could not express a required named

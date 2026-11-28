@@ -15463,9 +15463,15 @@ fn build_says_which_runtime_the_program_needs() {
         o
     };
 
-    // A frame is the clearest case: it cannot even be CONSTRUCTED without the feature.
+    // A frame is the clearest case: it cannot even be CONSTRUCTED without an engine.
+    // The engine to name is `native-df`, the one the default, `appliance` and `mobile`
+    // builds carry since ADR 0033 Stage 4. This line used to say `dataframes` (polars),
+    // which sent anyone sizing a runtime towards the ~60 MB engine no shipped build has;
+    // `native-df` is the smallest feature that constructs a frame. Only the feature NAME
+    // changed: the `needs: <list>` shape the plain form promises below is the same.
     let o = build("print(dataframe({a: [1, 2]}).count())\n");
-    assert!(o.contains("needs: dataframes"), "expected dataframes:\n{o}");
+    assert!(o.contains("needs: native-df"), "expected native-df:\n{o}");
+    assert!(!o.contains("dataframes"), "a frame does not need polars:\n{o}");
 
     // Two at once, sorted, so the line is stable to read and to diff.
     let o = build("print(\"abc\".re_match(\"b\"), http_get(\"http://x/\"))\n");

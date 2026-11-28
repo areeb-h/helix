@@ -113,6 +113,26 @@
   way in both (`scripts/mobilediff.sh`), and cross-builds for `aarch64-linux-android` (API 28)
   at the `release` profile, failing over a stripped size budget of 12.7 MB — the first
   measured aarch64 build, 11.5 MB stripped and 5.3 MB gzipped, plus 10% (docs/binary-size.md). `has_feature("mobile")` answers for it.
+- **The black box tapes the whole program, and `helix replay` gates a corpus** (ADR 0063 D2).
+  A recording starts with the program, not with `ui.app`: what `main` reads before the app
+  starts is the `start` entry's `effects`, answered on a replay (before, a top-level read ran
+  for real during a replay). Write methods (`write_to`, a database `execute`) are taped like
+  builtins, so a replay writes nothing. Every taped call is fingerprinted with its arguments,
+  so a replay that reads another file or URL stops at that call and names it. The `start`
+  entry records which program ran (a hash of every module in load order, its arguments and
+  Helix's version), and a replay runs with the recorded command line unless `-- args` says
+  otherwise. `helix replay app.helix <folder>` replays every session in it (`*.jsonl`, at any
+  depth) as a corpus, each in its own process, and fails if any screen differs: real sessions
+  become regression tests with no test code. `--view` writes a self-contained viewer of every
+  screen as replayed, what led to it and whether it matched; `--accept` takes an intended
+  change by rewriting only the screens, refusing when the app now reads something else.
+  Replaying costs an app no permission: the viewer, the recording and an accepted session are
+  written by the runtime where the person running Helix said, so `helix build --app` infers no
+  file-system permission for them.
+- **Hints for common guesses.** `read_file`/`read_lines` point at `read_text(path)`,
+  `write_text`/`write_file` at `s.write_to(path)`, an Array's `push`/`append` at
+  `xs.concat([x])`, and `dict(pairs)` at `pairs.to_dict()`; a method name that is an
+  unambiguous prefix of one in the receiver's own table is suggested (`df.col` → `column`).
 
 ### Fixed
 
@@ -216,6 +236,17 @@
   1.98 and 1.100, so `emit rust --check` could fail between two builds of the same Helix.
   Helix escapes them itself now (printable ASCII as is, everything else `\u{…}`); the
   example rules emit byte-identical files.
+- **A second destructure in the REPL collided with the first.** Every REPL line was parsed
+  with the destructure-temporary counter at 0, so a second `{a, b} = r` in a session rebound
+  the first line's hidden `$rec0` and failed, naming it ("`$rec0` is immutable"). The count is
+  now carried across lines, as two lines of a script already did; the same for `[a, b] = xs`.
+- **The event-loop server kept every connection open.** `respond` never closed an event-loop
+  connection, so an HTTP/1.0 client, or one that sent `Connection: close`, waited for its own
+  timeout reading to end-of-stream. The server now closes the connection when the client did
+  not ask to keep it (RFC 9112 §9.3: 1.1 unless `close`, 1.0 only with `keep-alive`).
+- **The selected command-palette row failed contrast.** Its footnote text was drawn at 85%
+  opacity on the accent colour, under 4.5:1; it is full strength now (the icon keeps the
+  softer look, which needs only 3:1). Found by a newer axe-core in CI.
 
 ### Changed
 
@@ -295,6 +326,14 @@
   differ between engines. Cargo warns about unused dependencies. New crate versions are taken
   only after a week (`.cargo/config.toml`); an urgent fix can still be taken deliberately with
   `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`.
+- **An unannotated `fn main` parameter with a literal default binds as that default's type.
+  This changes behaviour:** in `fn main(path, top = 10)`, `--top 3` used to bind the String
+  `"3"` while the checker typed `top` as Int, so `xs.take(top)` failed inside `main`. A
+  parameter whose default is a literal Int, Float or Bool (negatives included) now converts
+  as if it were annotated — the same conversion, the same error naming the flag, a bare
+  `--flag` for a Bool, and the type in `--help`. A program that relied on getting the text
+  must annotate the parameter `: String` or give it a String default (ADR 0037, "As
+  implemented").
 
 ## v0.14.0 — 2026-11-21
 

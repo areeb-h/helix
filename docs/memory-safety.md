@@ -26,6 +26,16 @@ An audit of `src/` finds **none of the second kind** in the interpreter/VM core.
 `unsafe` is concentrated where crossing to native code requires it, and is absent from the
 language core:
 
+> **Re-measured 2026-11-28** (lines opening an `unsafe` block, comments excluded, test
+> modules included; `unsafe fn` declarations): `src/jit/ffi.rs` 44 blocks / 44 `unsafe fn`,
+> `src/vm.rs` 58 / 0, `src/simd.rs` 6 / 3, `src/interp/methods/dna.rs` 4 / 0 (ASCII bytes to a
+> `String` without re-validating), `src/pg/connect.rs` 2 / 0 and `src/pg/stream.rs` 1 / 0
+> (socket options), `src/main.rs` 2 / 0. The table's last row is out of date: `src/pkg.rs`,
+> `src/serve.rs` and `src/render.rs` no longer contain any (the server's socket setup and the
+> terminal-width query moved to safe `rustix` after v0.14.0), and `src/interp/methods.rs` is
+> now a directory whose only `unsafe` is in `dna.rs`. Every block has a `SAFETY:` comment, which clippy now denies without. The
+> table below is the 2026-08-23 measurement.
+
 | file | `unsafe {}` | `unsafe fn` | why |
 |---|---|---|---|
 | `src/jit/ffi.rs` | 35 | 35 | calling Cranelift-generated kernels; every runner is an `unsafe fn` with its ABI contract documented at the site |

@@ -1,6 +1,9 @@
 # ADR 0009 — Distribution & installation
 
-- **Status:** In progress (CLI + source install shipped; prebuilt releases wired, not yet hosted)
+- **Status:** Implemented — CLI + source install, and hosted prebuilt releases since v0.1.1
+  (2026-08-11): `install.sh` / `install.ps1` download a release's archive and verify it against
+  its `SHA256SUMS`. *(Was: "In progress (CLI + source install shipped; prebuilt releases wired,
+  not yet hosted)"; corrected 2026-11-28.)*
 - **Date:** 2026-06-24
 - **Deciders:** Areeb + Claude
 - **Research:** [2026-06-24 distribution & toolchain](../research/2026-06-24-distribution-toolchain.md)

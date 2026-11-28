@@ -1,7 +1,8 @@
 # ADR 0014 — GPU tensor backend (wgpu), seam-first
 
-- **Status:** Accepted (decision made; Phase 1 — the seam — is the next implementation task,
-  Phase 2 — the wgpu kernels — needs real GPU hardware to develop and verify).
+- **Status:** Accepted (decision made; neither phase is implemented — there is no tensor seam
+  and no GPU code as of 2026-11-28. Phase 1 is the seam; Phase 2 — the wgpu kernels — needs
+  real GPU hardware to develop and verify).
 - **Supersedes/extends:** ADR 0007 (the tensor surface), and mirrors ADR 0012 (the
   DataFrame backend seam) for tensors.
 

@@ -1,10 +1,11 @@
 //! The black box (ADR 0063 D2): an app session recorded so it replays EXACTLY.
 //!
 //! An app is a fold over events, so its events are most of what a session is. The rest is
-//! what `update` and `view` asked the world while handling them: the time, a file, an HTTP
-//! response. Those are the results of impure builtins, and every builtin call on the
-//! tree-walker and the VM passes one dispatch point (`Interp::call_builtin`). So the tape
-//! sits there:
+//! what the program asked the world: during its startup (`main` before `ui.app`), and while
+//! `update` and `view` handled each event — the time, a file, an HTTP response. Those are the
+//! results of impure builtins, and of the methods that write (a file, a database), and every
+//! builtin call on the tree-walker and the VM passes one dispatch point
+//! (`Interp::call_builtin`). So the tape sits there:
 //!
 //! - RECORDING, an impure builtin runs as usual and its result is appended to the tape.
 //! - REPLAYING, it does NOT run: the next result on the tape is returned instead. A replay
@@ -17,12 +18,17 @@
 //! The session file is JSON Lines, one entry per step, written as it happens so a crash
 //! loses nothing:
 //!
-//! - `{"kind":"start", "app", "helix", "init"}` — the first model, as the app began;
+//! - `{"kind":"start", "app", "helix", "init", "program", "effects"}` — the first model, as
+//!   the app began; which program ran (`program`: a hash of its sources, its module count,
+//!   its command line and the Helix version); and what the startup read (`effects`);
 //! - `{"kind":"event", "event", "effects"}` — one event and what `update` read;
 //! - `{"kind":"view", "effects", "screen", "tree", "style"}` — what `view` read, and hashes of
 //!   what it drew: `tree` (the HTML and its theme: the screen's identity), `style` (the
 //!   stylesheet, compared on its own), and `screen` (all three, as Helix recorded before the two
 //!   were split; a session from then has only `screen`, and is compared by it).
+//!
+//! Each taped call records its builtin (`fn`), a fingerprint of its arguments (`argsum`) and
+//! its result (`value`), so a replay that makes a different call stops at it and names it.
 //!
 //! Values are written in a tagged JSON that round-trips Helix's types (an Int stays an Int, a
 //! Tuple a Tuple, a record keeps its field order). A value that cannot be written down — a

@@ -13,7 +13,6 @@ COMMIT_MSG.tmp
 # A public repo makes an accidental commit permanent, so these are belt-and-braces.
 .env
 .env.*
-!website/.env.development
 *.pem
 *.key
 *.p12
@@ -28,3 +27,10 @@ COMMIT_MSG.tmp
 
 # One-codegen-unit control builds for perf comparisons (see docs/dx-plan.md)
 /target-*
+
+# Compiled baselines that scripts/langbench.sh and scripts/sumbench.sh build from
+# bench/*.c and bench/*.go; outputs, never sources.
+/bench/fib_c
+/bench/fib_go
+/bench/sum_c
+/bench/sum_go

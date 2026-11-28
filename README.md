@@ -97,17 +97,16 @@ and a no-intercept R² is the uncentered one NIST, R and SAS report — see the
 ## Install
 
 Helix ships as a **single self-contained binary** — no runtime to install (no Python, no system
-BLAS; the core links nothing external beyond the C runtime). Measured on the gate profile,
-stripped (2026-11-02): the default build is **21.1 MB** and the **appliance profile**
-(`cargo build --release --no-default-features --features appliance`, ADR 0032) is **14.0 MB**.
-For phones, `--features mobile` is the appliance plus the `regex` that `std.ui` needs, without
-the JIT: **16.1 MB** at the release profile on x86_64 (2026-11-28), and CI holds its
-`aarch64-linux-android` build to a size budget ([docs/binary-size.md](docs/binary-size.md#the-phone-build)).
+BLAS; the core links nothing external beyond the C runtime). Besides the default build there
+is a smaller **appliance profile** (`cargo build --release --no-default-features --features
+appliance`, ADR 0032), and for phones `--features mobile`: the appliance plus the `regex` that
+`std.ui` needs, without the JIT, whose `aarch64-linux-android` build CI holds to a size budget.
+Every size, measured and dated, is in [docs/binary-size.md](docs/binary-size.md#current-sizes).
 
 The default build carries Helix's **own** DataFrame engine (ADR 0033). Polars is no longer in
 it: it stays behind `--features dataframes` as the **oracle** every native result is compared
-against, because an engine cannot be its own evidence. That oracle build is **82.2 MB**
-stripped — which is the size of what the default stopped carrying. SQLite (`--features db`)
+against, because an engine cannot be its own evidence; that oracle build is several times the
+default's size ([docs/binary-size.md](docs/binary-size.md#current-sizes)). SQLite (`--features db`)
 and PostgreSQL (`--features postgres`) are opt-in builds too; `has_feature(name)` lets a
 program ask which it is running on.
 
@@ -127,7 +126,7 @@ $ curl -LsSf https://raw.githubusercontent.com/areeb-h/helix/main/install.sh | s
 helix-install: downloading https://github.com/areeb-h/helix/releases/latest/download/helix-x86_64-unknown-linux-gnu.tar.gz
 helix-install: checksum ok (helix-x86_64-unknown-linux-gnu.tar.gz)
 helix-install: installed helix -> /home/areeb/.local/bin/helix
-helix 0.13.0
+helix 0.14.0
 helix-install: done. try:  helix eval "print(1 + 2)"   or   helix repl
 ```
 
@@ -143,10 +142,14 @@ helix jit-explain script     # which numeric kernels the JIT compiled, by line (
 helix doc [Type]             # a type's methods (Array/String/Dna/Connection/…) or `builtins`
 helix search <term>          # find a capability by what it does, not by its name
 helix describe [what]        # the whole API as JSON — a name, a Type, or everything
+helix run --watch app.helix  # hot reload: rerun on save, keeping an app's state
 helix build script.helix     # bundle program + runtime into one executable (no toolchain needed)
+helix build app.helix --app  # a native app bundle whose permissions are inferred from its code
+helix replay app.helix s.jsonl   # reproduce a recorded app session exactly (or a folder of them)
+helix emit rust rule.helix   # a rule as plain Rust, checked against the Helix (ADR 0065)
 helix emit-hbc script.helix  # compile to a .hbc bytecode container (portable core-bytecode artifact)
 helix new / add / sync / verify   # manifest, dependencies, lockfile
-helix help                   # all commands
+helix help                   # every command — the authoritative list
 ```
 
 The installer picks the static musl build automatically on musl distros (Alpine) and
@@ -159,7 +162,8 @@ warning — the installer will not install what it cannot verify.
 > pipeline uploaded four of six platforms and no `SHA256SUMS`, so the installers correctly
 > refuse even the platforms that did upload. All three causes are fixed rather than worked
 > around — see [CHANGELOG.md](CHANGELOG.md). `releases/latest` resolves to the current release
-> (`v0.13.0`), so the commands above pick it up without you doing anything.
+> (`v0.14.0` at the time of writing; CHANGELOG.md has the latest), so the commands above pick it
+> up without you doing anything.
 
 ## A tour
 
@@ -357,17 +361,25 @@ More in [`examples/`](examples/), the full [stdlib reference](docs/reference.md)
   build step.
 - **Components accessible by construction**: forms with validation, tabs, menus, dialogs,
   sheets, toasts with Undo, segmented controls, lists, charts and a virtualised DataFrame
-  table, in light and dark — checked with axe-core in CI. Each run serves on localhost behind
-  a session token.
+  table, in light and dark — checked with axe-core in CI. In a browser tab an app serves on
+  localhost behind a session token.
 - **A design engine** ([ADR 0056](docs/adr/0056-design-engine.md)): one seed colour becomes
   both palettes with WCAG contrast proven for every pair; corners are concentric by
   construction; glass, tonal and hybrid materials; spring motion that keeps its velocity, and
   shared elements that morph between frames.
 - **Hot reload**: `helix run --watch app.helix` shows each save in the open page with the
   app's state kept; a save that does not type-check is reported and the app keeps running.
-- **A native window** (built with `--features desktop`): `ui.app({…, window: true})` shows the
-  app in its own window on the platform's web view instead of a browser tab — and only the
-  app's own page, nothing it could be navigated away to.
+- **A native window that opens no port** (built with `--features desktop`, ADR 0063):
+  `ui.app({…, window: true})` shows the app in its own window on the platform's web view. The
+  page talks to the app over the web view's own message channel, so nothing listens on the
+  network and the app needs no network permission; the window shows only the app's own page.
+- **A black box** (ADR 0063): `HELIX_RECORD=s.jsonl helix run app.helix` records a session —
+  every event and everything the program read, from its first line — and `helix replay
+  app.helix s.jsonl` reproduces it exactly, reading, writing and sending nothing. A folder of
+  sessions is a CI gate; `--view` writes a viewer of every screen.
+- **Native app bundles**: `helix build app.helix --app` (from a `--features desktop` build)
+  makes the platform's app bundle; its permissions are inferred from the code, printed, and
+  enforced by the capability gate.
 - **Testable without a browser**: `ui.replay(spec, events)` returns every screen as HTML, the
   same on all three engines. The library is compiled into `helix`, so a 10-line app runs from
   any directory:
@@ -401,14 +413,20 @@ end-to-end in pure Helix.
   every runnable example and corpus program (output and exit status). A miscompilation in a
   shape those cover fails CI rather than shipping; an out-of-bounds native read falls back to
   the exact checked interpreter error. Engine agreement is the project's cardinal rule.
-- **Memory-safe** (inherited from the Rust host) **and authority-confined** — a **capability
-  sandbox** (ADR 0021) enforced at one registry chokepoint and carried per-evaluation, so
-  self-generated code gets a *narrower* grant. It is off unless asked for, and asking is a
-  `[capabilities]` table in `helix.toml`: **present means enforced**, it is a ceiling rather than
-  a request, a dependency cannot widen it, and `helix build` bakes it into the artifact where no
-  environment variable can reopen it. `helix effects` reports what each function does and what
-  the values it builds can do — `unknown` where a callee cannot be seen, never silently pure — so
-  the ceiling can be measured before it is declared. See
+- **Memory-safe** (inherited from the Rust host) **and authority-gated** — a **capability
+  gate** (ADR 0021, phase 1) checked at one registry chokepoint for every authority-bearing
+  builtin and method. Its grants are **coarse, per category, for the whole process**: file
+  read, file write, network, subprocess and database write, set by `HELIX_CAP=audit|enforce`
+  and `HELIX_ALLOW_FS`/`_NET`/`_PROCESS`/`_DB`. It is off unless asked for, and asking durably
+  is a `[capabilities]` table in `helix.toml`: **present means enforced**, it is a ceiling
+  rather than a request, a dependency cannot widen it, and `helix build` bakes it into the
+  artifact where no environment variable can reopen it (`helix build --app` infers that
+  ceiling from the code). `helix effects` reports what each function does and what the values
+  it builds can do — `unknown` where a callee cannot be seen, never silently pure — so the
+  ceiling can be measured before it is declared. **Not built yet** (ADR 0068 Part 1): grants
+  scoped to a path or a host, `--allow-*` flags, and running generated code under a narrower
+  grant than its caller's — today code a program generates and runs, and every dependency,
+  runs with the whole process's authority. This is a language-level gate, not OS isolation. See
   [docs/memory-safety.md](docs/memory-safety.md).
 
 ### Packaging & interop
@@ -447,10 +465,10 @@ tests of the same one. Details in [docs/execution-engine.md](docs/execution-engi
 
 ## Status & roadmap
 
-A mature implementation, **not a prototype**: **1,062 tests** (621 library + 406 CLI + 3
-native-df + 32 dual-engine differential), plus 168 programs run under both DataFrame backends
-and a whole-tree type-check over 107 files — zero compiler warnings, with a differential oracle and a VM/tree-walker
-parity gate on every change. Phase status (full plan in
+A mature implementation, **not a prototype**: every change passes the library and CLI test
+suites, the dual-engine differential tests, every tracked program run under both DataFrame
+backends, a type-check of every `.helix` file in the tree, and the VM/tree-walker parity diff,
+with clippy at zero warnings (`scripts/gate.sh`; CONTRIBUTING.md lists what CI adds). Phase status (full plan in
 [docs/ROADMAP.md](docs/ROADMAP.md)):
 
 1. **Core language & interpreter** — done

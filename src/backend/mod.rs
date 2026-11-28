@@ -41,7 +41,7 @@ pub type Df = Rc<dyn DataHandle>;
 /// (VCF/GFF/BED). A reader emits `Vec<(String, ColData)>` and never touches an
 /// engine type; [`build_frame`] turns it into a [`Df`]. This keeps the
 /// "polars types live in one file" seam intact for the construction path too.
-#[cfg_attr(not(feature = "dataframes"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "native-df", feature = "dataframes")), allow(dead_code))]
 pub enum ColData {
     /// A non-null string column.
     Str(Vec<String>),
@@ -189,7 +189,8 @@ pub fn check_engine_selection() -> Option<String> {
 #[cfg(all(not(feature = "dataframes"), not(feature = "native-df")))]
 pub fn no_dataframes(line: usize, col: usize) -> HelixError {
     HelixError::new("this build has no DataFrame support", line, col)
-        .hint("build without `--no-default-features`, or with `--features dataframes`.")
+        .hint("build without `--no-default-features`, or with `--features native-df` (the \
+               native engine every default build carries).")
 }
 
 /// A column expression in a DataFrame query (`age > 40`, `weight / height`),
@@ -198,7 +199,7 @@ pub fn no_dataframes(line: usize, col: usize) -> HelixError {
 /// backend lowers it to its own expression type (a Polars `Expr`, or a fused
 /// compute kernel).
 #[derive(Debug, Clone)]
-#[cfg_attr(not(feature = "dataframes"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "native-df", feature = "dataframes")), allow(dead_code))]
 pub enum ColExpr {
     Col(String),
     Lit(Value),
@@ -408,7 +409,7 @@ pub(crate) fn float_pred_kind(name: &str) -> Option<FloatPredKind> {
 pub trait DataHandle {
     /// For downcasting to a concrete backend — e.g. `join` needs both operands to
     /// be the same engine. Each impl returns `self`.
-    #[cfg_attr(not(feature = "dataframes"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "native-df", feature = "dataframes")), allow(dead_code))]
     fn as_any(&self) -> &dyn std::any::Any;
 
     fn column_names(&self, line: usize, col: usize) -> Result<Vec<String>, HelixError>;

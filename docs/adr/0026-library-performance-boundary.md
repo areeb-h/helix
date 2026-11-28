@@ -1,7 +1,9 @@
 # ADR 0026 — Is library code meant to be fast? The indirect-call boundary
 
 - **Status:** **Accepted 2026-08-13 — Helix libraries are first-class; option (b),
-  monomorphize at the call site.** Scheduled, not implemented. The measurements are
+  monomorphize at the call site.** Scheduled, not implemented — re-checked 2026-11-28 with
+  `helix jit-explain`: `integrate(f, n)` with `f` passed as a value is still 0 kernel sites
+  (~0.9 s at n=5M), where calling `f` by name compiles (~0.02 s). The measurements are
   reproducible with `target/release` and the programs quoted below.
 - **Date:** 2026-08-13
 - **Deciders:** Areeb + Claude

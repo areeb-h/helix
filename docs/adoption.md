@@ -1,5 +1,8 @@
 # Adoption assessment: requirements for switching to Helix
 
+> **Historical record — written 2026-08-23, last revised 2026-09-04.** Kept for its reasoning; it is not
+> kept current. See [docs/STATE.md](STATE.md) and the [ADRs](adr/README.md) for the current state.
+
 A candid assessment, written against the current state of Helix (a fast
 bytecode-VM and Cranelift-JIT scientific language with its own DataFrame engine,
 tensors, a missing-data model, and a permissive static type checker). The objective

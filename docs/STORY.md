@@ -1,5 +1,8 @@
 # Helix — Technical Overview
 
+> **Historical record — written 2026-08-23, last revised 2026-09-05.** Kept for its reasoning; it is not
+> kept current. See [docs/STATE.md](STATE.md) and the [ADRs](adr/README.md) for the current state.
+
 *A scientific programming language designed for the workflows scientific computing requires.*
 
 This document presents an overview of the project: what Helix is, its rationale, its

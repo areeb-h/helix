@@ -268,3 +268,24 @@ Runs every (operator x stress-operand x compilation-shape) combination through a
 engines, checking that the process exits cleanly and that the tree-walker, the VM and the
 JIT agree byte for byte. The operands sit on the guards: zero and negative divisors,
 `i64::MIN`, and shift counts at and past the `0..=63` boundary.
+
+### `scripts/mutate.py` — would a test notice if this helper were wrong?
+
+`vmparity` and `dfdiff` compare implementations against each other, so they cannot see a bug
+in code the implementations share — a component cannot be evidence for semantics it defines.
+`mutate.py` asks the complementary question: it applies one curated, plausible mutation to a
+semantic chokepoint, rebuilds `--test cli` on the gate profile, and reports the mutant
+**KILLED** (naming the test that noticed, judged against a cached clean-tree baseline),
+**SURVIVED** (an evidence hole, named precisely), or did not compile.
+
+```sh
+python3 scripts/mutate.py --list            # the catalog of mutations
+python3 scripts/mutate.py --only NAME       # one mutant (the default: one per invocation)
+python3 scripts/mutate.py --all             # every mutant, one after another (slow)
+python3 scripts/mutate.py --refresh-baseline --only NAME   # re-run the clean suite first
+```
+
+It edits a tracked file, so it refuses a dirty tree, uses git as its backup (`git checkout`),
+and recovers an interrupted run before doing anything else. **A manual tool, not a gate**: each
+mutant costs a rebuild, so run it after touching a chokepoint and when adding one to the
+catalog.

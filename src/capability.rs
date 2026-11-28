@@ -1,17 +1,21 @@
-//! The capability gate (ADR 0021, phase 1: effect categories + audit mode).
+//! The capability gate (ADR 0021, phase 1: effect categories + audit mode; phase 1b: the
+//! manifest ceiling).
 //!
-//! Every authority-bearing builtin passes through [`gate`] before it runs. Phase 1 is
-//! deliberately **non-breaking**: the default mode is `Off` (no checks — byte-identical to
+//! Every authority-bearing builtin passes through [`gate`] before it runs, and every
+//! authority-bearing METHOD through [`gate_method`]: the write methods (`write_to`,
+//! `write_csv`, …), the socket-touching `Conn` verbs and a connection's `execute`, as
+//! classified by [`method_effect_of`]. The default mode is `Off` (no checks — byte-identical to
 //! pre-capability Helix), and `Audit` only *logs* would-be denials to stderr while still
 //! allowing the access, so the real capability footprint of a program / its dependencies /
 //! its generated code can be harvested before `Enforce` is ever the default.
 //!
-//! Scope of phase 1: the gated set is coarse on/off per category, driven by the environment
-//! (`HELIX_CAP`, `HELIX_ALLOW_FS`, `HELIX_ALLOW_NET`). Phase 1b wires the `helix.toml`
-//! `[capabilities]` block and `--allow-*` flags as the durable source of truth; later phases
-//! add `cap-std`-backed path/host scoping, per-evaluation attenuation, and `helix build`
-//! grant-baking (see the ADR). Methods (`write_to`/`append_to`, the `Conn` verbs) are gated
-//! in a follow-up; this module gates the effectful *builtins*.
+//! What exists: coarse on/off grants per category for the whole process, from the
+//! environment (`HELIX_CAP`, `HELIX_ALLOW_FS`, `HELIX_ALLOW_NET`, `HELIX_ALLOW_PROCESS`,
+//! `HELIX_ALLOW_DB`); and phase 1b's `[capabilities]` table in `helix.toml`, a ceiling that
+//! turns enforcement on by being present, that the environment can only narrow, and that
+//! `helix build` bakes into the artifact ([`current`], [`declared_ceiling`]).
+//! What does not exist yet (ADR 0068 Part 1): `--allow-*` flags, `cap-std`-backed path/host
+//! scoping, and per-evaluation attenuation — generated code runs with the process's grant.
 
 use crate::error::HelixError;
 use crate::value::Value;
@@ -246,11 +250,12 @@ pub fn current() -> Authority {
     }
 }
 
-/// Build the authority from the environment (phase 1 bootstrap; the manifest
-/// `[capabilities]` block and `--allow-*` flags supersede this in phase 1b) and install it.
+/// Build the authority from the environment and install it (a manifest's `[capabilities]`
+/// ceiling, when there is one, then narrows it: see [`current`]).
 /// `HELIX_CAP=off|audit|enforce` (default `off`); when a mode is set,
-/// `HELIX_ALLOW_FS=read|write|all`, `HELIX_ALLOW_NET=on|all` and
-/// `HELIX_ALLOW_PROCESS=on|all` grant coarse categories (default deny).
+/// `HELIX_ALLOW_FS=read|write|all`, `HELIX_ALLOW_NET=on|all`,
+/// `HELIX_ALLOW_PROCESS=on|all` and `HELIX_ALLOW_DB=write|all` grant coarse categories
+/// (default deny).
 ///
 /// **An unrecognised `HELIX_CAP` is REFUSED, not treated as `off`.** It used to fall into
 /// a `_ => Mode::Off` arm, so `HELIX_CAP=enfroce` — a typo in a deployment script, a

@@ -15,8 +15,8 @@
 - **Date:** 2026-08-22
 - **Deciders:** Areeb + Claude
 - **Related:** [ADR 0012](0012-dataframe-backend-seam.md) (the backend seam this
-  cashes in), [ADR 0021](0021-capabilities.md) (gates hit bodies, never names),
-  [ADR 0024](0024-total-runtime.md) (what killed the dtype-trim option),
+  cashes in), [ADR 0021](0021-capability-sandbox.md) (gates hit bodies, never names),
+  [ADR 0024](0024-total-runtime-no-host-panics.md) (what killed the dtype-trim option),
   [docs/binary-size.md](../binary-size.md) (the tail this sheds).
 
 ## Context

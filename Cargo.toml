@@ -12,15 +12,16 @@ path = "src/main.rs"
 
 [profile.release]
 opt-level = 3        # keep speed — Helix is performance-first; do NOT use "z"
-lto = "fat"          # whole-program LTO: SHIPPING ONLY (slow, ~4GB single-unit link)
+lto = "fat"          # whole-program LTO: SHIPPING ONLY (slow, gigabytes in one link)
 codegen-units = 1
 panic = "abort"
 strip = true         # drop debug symbols — pure size win, no perf cost (ADR 0009)
 
 # The iteration profile: release-grade `opt-level = 3` (so the differential fuzzers and
 # perf tests run at full speed) but WITHOUT fat-LTO + single-codegen-unit, which is what
-# made `cargo test --release` take ~20 min and ~4 GB in one rustc (whole-program LTO of
-# Polars/noodles/cranelift on every build). Dropping LTO and parallelising codegen makes
+# made `cargo test --release` take ~20 min and ~4 GB in one rustc when polars was in the
+# default build (whole-program LTO of the dependency tree on every build; noodles, cranelift
+# and parquet now, polars too with `--features dataframes`). Dropping LTO and parallelising codegen makes
 # a rebuild minutes-faster and memory-light, at a negligible (~few %) runtime cost that
 # does not affect any test outcome. `scripts/gate.sh` uses this; `release` stays the
 # shipping profile. Invoke with `cargo test --profile gate` / `cargo build --profile gate`.
@@ -31,8 +32,8 @@ codegen-units = 16
 incremental = true
 strip = false        # keep symbols so a test panic gives a real backtrace
 
-# A fast dev profile that still optimizes dependencies (Polars) so the REPL and
-# tests aren't crippled by a debug-built Polars.
+# A fast dev profile that still optimizes dependencies (cranelift, faer, the parquet codecs;
+# polars in a `dataframes` build) so the REPL and tests aren't crippled by debug-built ones.
 [profile.dev.package."*"]
 opt-level = 3
 
@@ -57,8 +58,8 @@ cranelift-jit = { version = "0.136", optional = true }
 cranelift-module = { version = "0.136", optional = true }
 cranelift-native = { version = "0.136", optional = true }
 ndarray = "0.17.2"
-# Exact arbitrary-precision rationals (reuses num-bigint, already in the tree via
-# polars) for the Rational value type - exact coefficients (PSLQ/lll), fractions.
+# Exact arbitrary-precision rationals (on num-bigint, a direct dependency below) for the
+# Rational value type - exact coefficients (PSLQ/lll), fractions.
 num-rational = "0.4"
 num-traits = "0.2"
 # URL parsing for redirect origin comparison (ADR 0031). Already in the tree as a
@@ -78,14 +79,14 @@ num-bigint = "0.4"
 # Grows the tree-walker's native stack on demand. A Helix call costs that engine 4-13 KB of
 # native stack depending on the function's shape, so a fixed thread stack either aborted
 # below `MAX_CALL_DEPTH` (a SIGABRT where the VM answers) or had to be sized for the worst
-# shape on every thread. Already in the tree via polars-utils; the same version.
+# shape on every thread. The version polars-utils uses, so a `dataframes` build still has one.
 stacker = "0.1.24"
 needletail = { version = "0.7.3", optional = true }
 # Spec-compliant genomics parsers (the bio flagship stands on the Rust bio
-# ecosystem the way it stands on Polars). VCF gives header-typed INFO fields and
+# ecosystem). VCF gives header-typed INFO fields and
 # BGZF; BCF is its binary form (same record model); GFF/BED add feature/interval
 # formats. Pure Rust, no system deps. The BCF version is pinned to the one that
-# depends on noodles-vcf 0.88 so a single copy of each noodles crate is resolved.
+# depends on our noodles-vcf (0.96) so a single copy of each noodles crate is resolved.
 noodles-vcf = { version = "0.96", optional = true }
 noodles-bcf = { version = "0.94", optional = true }
 noodles-gff = { version = "0.63", optional = true }
@@ -105,7 +106,9 @@ noodles-core = { version = "0.21", optional = true }
 # compute to double precision. Already compiled into this binary via
 # cranelift-codegen and faer, so this adds a dependency EDGE, not a new crate.
 libm = "0.2"
-# Latest Polars — Arrow-columnar, lazy, multi-threaded execution engine.
+# Polars — the ORACLE engine behind `--features dataframes` (ADR 0033 Stage 4): not in the
+# default, appliance or mobile builds, which use the native engine (`native-df`). Kept so every
+# native result can be compared against an independent engine, and for the Python bridge.
 polars = { version = "0.55", features = [
     "lazy",
     "csv",
@@ -118,12 +121,13 @@ polars = { version = "0.55", features = [
     "dtype-full",
     "performant",
 ], optional = true }
-# Fast, deterministic hashing for the interpreter environment.
-# Regular expressions. The crate is finite-automata based, so matching is LINEAR in the
-# input and no pattern can blow up exponentially (no ReDoS) — which is what lets ADR
-# 0024 hold for a server taking user-supplied patterns. Already in the tree via
-# polars-core for a default build; only `--no-default-features` builds pay for it.
+# Regular expressions (the `regex` feature, on by default and in `mobile`). The crate is
+# finite-automata based, so matching is LINEAR in the input and no pattern can blow up
+# exponentially (no ReDoS) — which is what lets ADR 0024 hold for a server taking
+# user-supplied patterns. Nothing else in a default build pulls it in (polars-core does, in a
+# `dataframes` build), so the feature is what pays for it.
 regex = { version = "1", optional = true }
+# Fast, deterministic hashing for the interpreter environment.
 rustc-hash = "2"
 # The text interner's index (`backend::strbuild`): a table of CODES that is handed each hash,
 # so a cell is hashed once — std's `HashMap` cannot look up by `&str` and insert an owned key
@@ -150,8 +154,8 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 # Format- and comment-preserving TOML editing for `helix add` — mutating the
 # hand-edited manifest must not destroy the user's comments/layout (a plain
-# `toml` re-serialize would). This is the crate Cargo's own `cargo add` uses, and
-# `toml` 0.8 is already built on it, so the marginal cost is near-zero.
+# `toml` re-serialize would). This is the crate Cargo's own `cargo add` uses. (`toml` 1 no
+# longer builds on it — it uses toml_parser/toml_writer — so this is its own crate now.)
 toml_edit = "0.25"
 # CPython interop (Helix -> Python), behind the off-by-default `python` feature so
 # the core binary stays self-contained (no libpython dependency unless enabled).
@@ -159,14 +163,15 @@ toml_edit = "0.25"
 # `auto-initialize` lazily starts the interpreter on first use.
 pyo3 = { version = "0.29", features = ["auto-initialize", "abi3-py38"], optional = true }
 # Zero-copy Rust-Polars <-> Python-Polars interchange (via Arrow). Matches our
-# polars 0.54 and pyo3 0.28; used to hand a Helix DataFrame to/from Python.
+# polars 0.55 and pyo3 0.29; used to hand a Helix DataFrame to/from Python.
 pyo3-polars = { version = "0.28", optional = true }
-# ndarray <-> NumPy bridge. numpy 0.28 unifies on pyo3 ^0.28 and ndarray <=0.17
+# ndarray <-> NumPy bridge. numpy 0.29 unifies on pyo3 ^0.29 and ndarray <=0.17
 # (our 0.17); used to hand a Helix Tensor to/from Python's NumPy.
 numpy = { version = "0.29", optional = true }
 
 # Verified HTTPS downloads for managed runtimes / packages / toolchains / self-update
-# (ADR 0010), behind the `managed` feature so the pure core stays dependency-free.
+# (ADR 0010), behind the `http` feature (which `managed` implies), so a
+# `--no-default-features` build has no HTTP client.
 # rustls (not OpenSSL) keeps the binary self-contained; sha2 is the trust boundary.
 ureq = { version = "3", optional = true }
 # Native app windows (`--features desktop`, ADR 0055 Phase 4): the platform's own web view in a
@@ -192,7 +197,7 @@ webpki-roots = { version = "1", optional = true }
 # dependency by sha256 (the integrity/reproducibility property), and the managed
 # downloader verifies hashes before extract (ADR 0010).
 sha2 = "0.11"
-# HMAC-SHA256 (RustCrypto, composes with sha2 0.10) and base64 — the byte-level
+# HMAC-SHA256 (RustCrypto, composes with sha2 0.11) and base64 — the byte-level
 # crypto/encoding primitives a pure-Helix crypto lib can't do correctly (Helix strings
 # are UTF-8, so raw-byte XOR / arbitrary-byte base64 need a native, audited path). Same
 # "delegate to audited Rust crates" stance as sha2. base64 is already in the tree.
@@ -218,8 +223,8 @@ flate2 = "1"
 # managed-runtime extraction reuses it. Pure Rust, no system dep.
 tar = "0.4"
 faer = "0.24.4"
-# Data-parallel elementwise math over large arrays/tensors (already in the tree via
-# polars). Gated by a size threshold so small arrays — the hot path — stay sequential.
+# Data-parallel elementwise math over large arrays/tensors (already in the tree via faer
+# and noodles-bgzf). Gated by a size threshold so small arrays — the hot path — stay sequential.
 rayon = "1"
 # Fast cross-platform global allocator (ADR 0016). Default-on so every shipped binary
 # benefits; the static-musl build needs it because musl's default malloc is a
@@ -270,9 +275,10 @@ default = ["http", "mimalloc", "native-df", "bio", "jit", "regex"]
 mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # `http_get` — fetch data over HTTP(S) from a Helix program.
 http = ["dep:ureq"]
-# Enable the embedded-CPython bridge: `cargo build --features python`.
-# The DataFrame engine (polars) behind the ADR 0012 seam. Off = the appliance
-# build: every DataFrame verb still exists, type-checks, and describes itself —
+# The polars DataFrame engine behind the ADR 0012 seam — since ADR 0033 Stage 4 the ORACLE,
+# not the default: no shipped profile has it, and in a build with both engines the native
+# one answers unless `HELIX_DF_ENGINE=polars` asks (the differential harness's switch).
+# With NEITHER engine every DataFrame verb still exists, type-checks, and describes itself —
 # running one says what to rebuild with (ADR 0032's gate-the-body pattern).
 dataframes = ["dep:polars"]
 # The genomics readers (noodles x6, needletail). Five of the seven return a DataFrame, so
@@ -332,7 +338,8 @@ appliance = ["http", "mimalloc", "native-df"]
 # rather than as `appliance` + `regex`, so a change to the server profile cannot change
 # what ships on a phone.
 mobile = ["http", "mimalloc", "native-df", "regex"]
-# Python interop hands whole frames across via Arrow, so it needs the engine.
+# Enable the embedded-CPython bridge: `cargo build --features python`. It hands whole
+# frames across via Arrow, so it needs the polars engine.
 python = ["dataframes", "dep:pyo3", "dep:pyo3-polars", "dep:numpy"]
 # Managed runtimes: verified downloads + extraction (managed Python, etc.).
 managed = ["http"]
