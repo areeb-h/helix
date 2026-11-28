@@ -5412,6 +5412,347 @@ fn record_app_session(app: &std::path::Path, port: u16, msgs: &[&str], session: 
     std::thread::sleep(Duration::from_millis(300));
 }
 
+/// An app running on `port` for a test, with its session: the page, events posted as the page
+/// posts them, and everything it said on stderr after its link. Killed when dropped.
+struct LiveApp {
+    child: std::process::Child,
+    port: u16,
+    cookie: String,
+    said: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl LiveApp {
+    fn start(app: &std::path::Path, port: u16, env: &[(&str, &str)]) -> LiveApp {
+        use std::io::{BufRead, BufReader};
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_helix"));
+        cmd.args(["run", app.to_str().unwrap()]).stdout(Stdio::null()).stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let banner = lines.next().unwrap().unwrap();
+        let token = banner.split("token=").nth(1).unwrap_or_else(|| panic!("no link: {banner}")).trim().to_string();
+        let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let into = said.clone();
+        std::thread::spawn(move || {
+            for l in lines.map_while(Result::ok) {
+                let mut s = into.lock().unwrap();
+                s.push_str(&l);
+                s.push('\n');
+            }
+        });
+        LiveApp { child, port, cookie: format!("Cookie: helix_app_{port}={token}\r\n"), said }
+    }
+
+    fn ask(&self, raw: String) -> String {
+        use std::io::Read;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", self.port)).expect("the app has stopped");
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    fn page(&self) -> String {
+        self.ask(format!("GET / HTTP/1.0\r\nHost: 127.0.0.1:{}\r\n{}\r\n", self.port, self.cookie))
+    }
+
+    /// The page's stylesheet (`<style id="hx-style">`).
+    fn css(&self) -> String {
+        let page = self.page();
+        page.split("<style id=\"hx-style\">").nth(1).and_then(|s| s.split("</style>").next()).unwrap_or_else(|| panic!("no stylesheet in {page}")).to_string()
+    }
+
+    fn post(&self, body: &str) -> String {
+        let r = self.ask(format!("POST /event HTTP/1.0\r\nHost: 127.0.0.1:{}\r\n{}Content-Length: {}\r\n\r\n{body}", self.port, self.cookie, body.len()));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        r
+    }
+
+    fn said(&self) -> String {
+        self.said.lock().unwrap().clone()
+    }
+}
+
+impl Drop for LiveApp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `stylesheet:` lets a design system built on Helix bring its own look. "full" (the default) is
+/// std.ui's whole sheet; "tokens" its custom properties only; "none" only what the page's script
+/// needs. Every mode keeps the layer order, the springs, the gesture and morph rules and the
+/// reduced-motion cut, and puts the app's `style` last; a token utility under "none" still reads
+/// its token, and the runtime names one that nothing on the page defines. Anything else is
+/// refused at `ui.app`, before a port opens.
+#[test]
+fn an_app_takes_std_uis_stylesheet_whole_its_tokens_only_or_none_of_it() {
+    const PORT: u16 = 18530;
+    let dir = std::env::temp_dir().join(format!("helix_stylesheet_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.helix");
+    let write = |sheet: &str| {
+        std::fs::write(
+            &app,
+            format!(
+                "import std.ui\n\
+                 STYLE = \"\"\":root {{ --line: #ccc; }} @layer hx-components {{ .rm-button {{ padding: 8px; }} }}\"\"\"\n\
+                 fn view(m) = <div class=\"bg-accent border p-4\"><button class=\"rm-button\" data-variant=\"primary\">Go</button></div>\n\
+                 ui.app({{title: \"S\", init: {{}}, update: (m, e) => m, view: view, style: STYLE, {sheet} port: {PORT}}})\n"
+            ),
+        )
+        .unwrap()
+    };
+    let mut sizes = Vec::new();
+    for sheet in ["", "stylesheet: \"full\",", "stylesheet: \"tokens\",", "stylesheet: \"none\","] {
+        write(sheet);
+        let live = LiveApp::start(&app, PORT, &[]);
+        let css = live.css();
+        let page = live.page();
+        sizes.push((sheet, css.len(), page.len()));
+        // Every mode: the layer order first, the springs, the page script's own rules, the app's
+        // style last (and unlayered), and the utilities in their own sheet.
+        assert!(css.starts_with("@layer hx-components, hx-utilities; :root { --spring-snappy: linear("), "{sheet}: {}", &css[..80]);
+        assert!(css.contains("--sp: calc(var(--spring-spatial-ms) * 1ms) var(--spring-spatial);"), "{sheet}");
+        assert!(css.contains("[data-drag-axis=\"x\"], [data-drag-axis=\"left\"], [data-drag-axis=\"right\"] { touch-action: pan-y; }"), "{sheet}");
+        assert!(css.contains(".hx-dragged { position: relative; z-index: 5; transition: none !important; }"), "{sheet}");
+        assert!(css.contains(".hx-ghosts { position: fixed; inset: 0; pointer-events: none; z-index: 100; }"), "{sheet}");
+        assert!(css.contains("*, *::before, *::after, ::backdrop { transition-duration: 0s !important;"), "{sheet}");
+        assert!(css.ends_with(":root { --line: #ccc; } @layer hx-components { .rm-button { padding: 8px; } }"), "{sheet}");
+        assert!(page.contains(".bg-accent { background-color: var(--accent); }"), "{sheet}: the utilities are generated in every mode");
+        assert!(page.contains("data-variant=\"primary\""), "{sheet}");
+        let full = sheet.is_empty() || sheet.contains("full");
+        let tokens = full || sheet.contains("tokens");
+        assert_eq!(css.contains(".btn {"), full, "{sheet}: std.ui's components");
+        assert_eq!(css.contains("* { box-sizing: border-box; }"), full, "{sheet}: std.ui's reset");
+        assert_eq!(css.contains("--accent: #"), tokens, "{sheet}: the design's tokens");
+        assert_eq!(css.contains("--font: -apple-system"), tokens, "{sheet}: std.ui's own custom properties");
+        // Under "none" the token a utility reads is named once, unless the app defines it.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let said = live.said();
+        if sheet.contains("none") {
+            assert!(said.contains("stylesheet: \"none\": this page's utilities read `--accent`, which no stylesheet on it defines"), "{said}");
+            assert!(!said.contains("`--line`"), "the app's style defines `--line`: {said}");
+            assert_eq!(said.matches("--accent").count(), 1, "once: {said}");
+        } else {
+            assert!(!said.contains("no stylesheet on it defines"), "{sheet}: {said}");
+        }
+    }
+    // The default is "full", byte for byte.
+    assert_eq!(sizes[0].1, sizes[1].1);
+    eprintln!("stylesheet sizes (mode, stylesheet bytes, first page bytes): {sizes:?}");
+
+    write("stylesheet: \"minimal\",");
+    let (out, err, code) = run_cmd(&["run", app.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(err.contains("`stylesheet:` is \"full\", \"tokens\" or \"none\", not \"minimal\""), "{err}");
+    assert!(!err.contains("127.0.0.1"), "refused before a port opened: {err}");
+    write("stylesheet: false,");
+    let (_, err, code) = run_cmd(&["run", app.to_str().unwrap()]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("`stylesheet:` is \"full\", \"tokens\" or \"none\", not Bool"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A screen's identity is its tree and theme; the stylesheet is recorded beside it and compared
+/// on its own. A replay of a restyled app says "every screen identical; the stylesheet changed"
+/// and fails — it is a visible change — and so does the corpus gate, which names it; `--accept`
+/// takes it in one step. A session recorded before the split (only `screen`) is compared as it
+/// always was, and an accept brings it up to date.
+#[test]
+fn a_changed_stylesheet_is_its_own_outcome_of_a_replay() {
+    const PORT: u16 = 18531;
+    let dir = std::env::temp_dir().join(format!("helix_restyled_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("corpus")).unwrap();
+    let app = dir.join("app.helix");
+    let source = format!(
+        "import std.ui\n\
+         fn update(m, e) = match e.msg {{ \"inc\" => {{...m, n: m.n + 1}}, _ => m }}\n\
+         fn view(m) = <div><h1>Count</h1><p>{{m.n}}</p></div>\n\
+         ui.app({{title: \"R\", init: {{n: 0}}, update: update, view: view, style: \"p {{{{ color: red }}}}\", port: {PORT}}})\n"
+    );
+    std::fs::write(&app, &source).unwrap();
+    let session = dir.join("corpus/s.jsonl");
+    record_app_session(&app, PORT, &["inc", "inc", "inc"], &session);
+    let recorded = std::fs::read_to_string(&session).unwrap();
+    let views: Vec<serde_json::Value> = recorded.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|j: &serde_json::Value| j["kind"] == "view").collect();
+    assert_eq!(views.len(), 3);
+    for v in &views {
+        for f in ["screen", "tree", "style"] {
+            assert!(v[f].as_str().is_some_and(|h| h.len() == 64), "a view records `{f}`: {v}");
+        }
+    }
+    let s = session.to_str().unwrap();
+    let a = app.to_str().unwrap();
+    let corpus = dir.join("corpus");
+    let (out, err, code) = run_cmd(&["replay", a, s, "--engines"]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 3 events: 3 of 3 screens identical\n"), "{out}");
+
+    // Restyled: the screens are the same screens, and the replay says exactly that — and fails.
+    std::fs::write(&app, source.replace("color: red", "color: blue")).unwrap();
+    let viewer = dir.join("v.html");
+    let (out, err, code) = run_cmd(&["replay", a, s, "--engines", "--view", viewer.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 3 events: 3 of 3 screens identical; the stylesheet changed"), "{out}");
+    assert!(err.contains("first at screen #1 (after event #1): only the stylesheet changed — all 3 screens are otherwise identical"), "{err}");
+    assert!(err.contains("`helix replay … --accept` records it"), "{err}");
+    let page = std::fs::read_to_string(&viewer).unwrap();
+    assert!(page.contains(r#""ok":false"#) && page.matches(r#""restyled":true"#).count() == 4, "the viewer marks the session and its 3 screens as restyled");
+    let (out, _, code) = run_cmd(&["replay", a, corpus.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("STYLE ") && out.contains("(every screen identical; the stylesheet changed)") && !out.contains("FAIL "), "{out}");
+    assert!(out.contains("1 of 1 sessions differ from their recording — only in their stylesheet, every screen otherwise identical (`--accept` takes it)"), "{out}");
+
+    // Taken in one step: only the stylesheet's hashes change, and then it passes.
+    let (out, err, code) = run_cmd(&["replay", a, s, "--accept"]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("accepted: the stylesheet changed; all 3 screens are otherwise identical and now record this program's stylesheet"), "{out}");
+    let accepted = std::fs::read_to_string(&session).unwrap();
+    let field = |t: &str, f: &str| t.lines().filter(|l| l.contains(r#""kind":"view""#)).map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()[f].clone()).collect::<Vec<_>>();
+    assert_eq!(field(&recorded, "tree"), field(&accepted, "tree"), "the screens' identity is untouched");
+    assert_ne!(field(&recorded, "style"), field(&accepted, "style"));
+    let (out, err, code) = run_cmd(&["replay", a, s]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+
+    // A changed screen is still a changed screen, whatever its stylesheet did.
+    std::fs::write(&app, source.replace("color: red", "color: green").replace("<h1>Count</h1>", "<h1>Total</h1>")).unwrap();
+    let (out, err, code) = run_cmd(&["replay", a, s]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 3 events: 0 of 3 screens identical; the stylesheet changed"), "{out}");
+    assert!(err.contains("the replay differs from the recording, first at screen #1") && !err.lines().any(|l| l.starts_with("error: ") && l.contains("only the stylesheet")), "{err}");
+
+    // A session from before the split has only `screen`: a restyle is a different screen, as it
+    // always was. An accept records the split from then on.
+    let old: String = recorded
+        .lines()
+        .map(|l| {
+            let mut j: serde_json::Value = serde_json::from_str(l).unwrap();
+            if let Some(o) = j.as_object_mut() {
+                o.remove("tree");
+                o.remove("style");
+            }
+            format!("{j}\n")
+        })
+        .collect();
+    std::fs::write(&session, &old).unwrap();
+    std::fs::write(&app, &source).unwrap();
+    let (out, err, code) = run_cmd(&["replay", a, s]);
+    assert_eq!(code, Some(0), "an old session of the same program still replays:\nout:\n{out}\nerr:\n{err}");
+    std::fs::write(&app, source.replace("color: red", "color: blue")).unwrap();
+    let (out, err, code) = run_cmd(&["replay", a, s]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 3 events: 0 of 3 screens identical\n"), "{out}");
+    assert!(err.contains("the replay differs from the recording, first at screen #1") && !err.lines().any(|l| l.starts_with("error: ") && l.contains("only the stylesheet")), "{err}");
+    let (out, _, code) = run_cmd(&["replay", a, s, "--accept"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("accepted: 3 of 3 screens now record this program's"), "{out}");
+    let upgraded = std::fs::read_to_string(&session).unwrap();
+    assert!(field(&upgraded, "tree").iter().all(|h| h.as_str().is_some_and(|h| h.len() == 64)), "{upgraded}");
+    std::fs::write(&app, source.replace("color: red", "color: purple")).unwrap();
+    let (out, _, code) = run_cmd(&["replay", a, s]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("3 of 3 screens identical; the stylesheet changed"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ui.environment(msg)` is the window's environment as an input: delivered once when the model
+/// listens and on every change, never twice for the same record, with exactly the nine fields
+/// (anything else a report carries is dropped; a wrong kind is `missing`). It is an ordinary
+/// event, so the black box records it and replays it exactly, on three engines. An app that does
+/// not listen hears nothing, and nothing is recorded.
+#[test]
+fn the_environment_is_an_input_the_black_box_records() {
+    const PORT: u16 = 18532;
+    let dir = std::env::temp_dir().join(format!("helix_environment_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.helix");
+    let source = format!(
+        "import std.ui\n\
+         fn update(m, e) = match e.msg {{ \"env\" => {{...m, env: e.value, heard: m.heard + 1}}, \"listen\" => {{...m, on: true}}, _ => m }}\n\
+         fn view(m) = <div><p>{{m.heard}}</p><p>{{if m.env.is_missing() then \"-\" else m.env.to_json()}}</p></div>\n\
+         ui.app({{title: \"E\", init: {{env: missing, heard: 0, on: false}}, update: update, view: view, subscriptions: (m) => if m.on then [ui.environment(\"env\")] else [], port: {PORT}}})\n"
+    );
+    std::fs::write(&app, &source).unwrap();
+    let session = dir.join("s.jsonl");
+    let report = r#"{"environment":{"safe_area":{"top":47,"right":0,"bottom":34.5,"left":0},"corner_radius":null,"theme":"dark","reduced_motion":true,"reduced_transparency":false,"contrast":"more","pointer":"coarse","width":393,"height":852,"user_agent":"secret","fingerprint":[1,2,3]}}"#;
+    {
+        let live = LiveApp::start(&app, PORT, &[("HELIX_RECORD", session.to_str().unwrap())]);
+        // Reported before the model listens: kept, not delivered.
+        assert!(live.post(report).starts_with("HTTP/1.1 204"));
+        // It starts listening: the last report arrives at once.
+        live.post(r#"{"msg":"listen"}"#);
+        // The same again, from another tab: nothing.
+        live.post(report);
+        // A change, with junk where words and lengths belong.
+        live.post(&report.replace(r#""theme":"dark""#, r#""theme":"sepia""#).replace(r#""width":393"#, r#""width":-5"#));
+        let page = live.page();
+        assert!(page.contains("<p>2</p>"), "{page}");
+        // The record `update` was given: the nine fields, a wrong kind `missing`.
+        let q = |s: &str| s.replace('"', "&quot;");
+        assert!(
+            page.contains(&q(r#"{"contrast":"more","corner_radius":null,"height":852,"pointer":"coarse","reduced_motion":true,"reduced_transparency":false,"safe_area":{"bottom":34.5,"left":0,"right":0,"top":47},"theme":null,"width":null}"#)),
+            "{page}"
+        );
+        assert!(!page.contains("secret") && !page.contains("fingerprint"), "{page}");
+    }
+    let tape = std::fs::read_to_string(&session).unwrap();
+    let events: Vec<serde_json::Value> = tape.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|j: &serde_json::Value| j["kind"] == "event").collect();
+    assert_eq!(events.len(), 3, "listen, then the environment twice:\n{tape}");
+    assert!(!tape.contains("secret") && !tape.contains("fingerprint") && !tape.contains("user_agent"), "only the nine fields are kept:\n{tape}");
+    let (out, err, code) = run_cmd(&["replay", app.to_str().unwrap(), session.to_str().unwrap(), "--engines"]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    // `listen` and the environment it brought arrived in one round: one screen for both.
+    assert!(out.contains("replayed 3 events: 2 of 2 screens identical"), "{out}");
+    assert!(out.contains("(3 engines agree)"), "{out}");
+    assert!(events[1]["event"].to_string().contains("coarse") && !events[1]["event"].to_string().contains("secret"), "{tape}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // An app that does not listen: the reports are kept by the runtime and nothing is recorded.
+    let quiet = dir.with_extension("quiet.helix");
+    std::fs::write(&quiet, source.replace("if m.on then [ui.environment(\"env\")] else []", "[]")).unwrap();
+    let qs = dir.with_extension("quiet.jsonl");
+    {
+        let live = LiveApp::start(&quiet, PORT, &[("HELIX_RECORD", qs.to_str().unwrap())]);
+        live.post(report);
+        live.post(r#"{"msg":"listen"}"#);
+        live.post(report);
+    }
+    let tape = std::fs::read_to_string(&qs).unwrap();
+    assert_eq!(tape.lines().filter(|l| l.contains(r#""kind":"event""#)).count(), 1, "{tape}");
+    assert!(!tape.contains("coarse"), "{tape}");
+    let _ = std::fs::remove_file(&quiet);
+    let _ = std::fs::remove_file(&qs);
+}
+
+/// Markup's `data-…` attributes are the `data` prop, checked by the same rule when the program
+/// is parsed: a runtime hook is refused with the prop that sets it (`data-click` is an event
+/// wire), and so is a name that is not plain.
+#[test]
+fn markup_data_attributes_are_checked_as_the_data_prop_is() {
+    for (src, want) in [
+        ("print(view_html(<div data-click=\"wipe\">x</div>))", "`data-click` is one of the runtime's own attributes (set by the `click` prop), so a view's `data` cannot set it"),
+        ("print(view_html(<div data-drag-axis=\"x\">x</div>))", "(set by the `drag_axis` prop)"),
+        ("print(view_html(<div data-rowId=\"x\">x</div>))", "a data attribute's name is lower case: `row_id` in a record, `data-row-id` in markup"),
+        ("print(view_html(<div data-row_id=\"x\">x</div>))", "`row_id` cannot name a data attribute: a data attribute's name is lower-case letters, digits and `-`"),
+        ("print(view_html(<div data-=\"x\">x</div>))", "cannot name a data attribute"),
+    ] {
+        let (out, err, code) = run(&["eval", src], &[], "");
+        assert_eq!(code, Some(1), "{src}\nout:\n{out}\nerr:\n{err}");
+        assert!(err.contains(want), "{src}\n{err}");
+    }
+    let (out, err, code) = run(&["eval", "print(view_html(<div data-variant=\"primary\" data-n={2}>x</div>))"], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "<div data-variant=\"primary\" data-n=\"2\">x</div>\n");
+}
+
 /// A CORPUS of real sessions is a CI gate: `helix replay app folder/` replays every session in
 /// it (at any depth), one line each. A change fails it and, with `--view`, leaves a viewer for
 /// each failing session. A change made on purpose is taken with `--accept`, which rewrites only

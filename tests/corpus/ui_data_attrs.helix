@@ -1,0 +1,42 @@
+# `data:` (a design system's variants and states as `data-*` attributes) and `aria:` states.
+# The runtime's own hooks are `data-*` attributes too, so a `data:` name is checked: one of the
+# runtime's is refused with the prop that sets it, and only a plain lower-case name is written.
+import std.ui
+
+# Text, numbers and Bools as their text; `missing` leaves the attribute out; `_` is `-`.
+print(view_html(ui.el("button", {class: "btn", data: {variant: "primary", size: "sm", count: 3, ratio: 0.5, on: true, off: false, gone: missing, row_id: "r1"}}, [ui.text("Go")])))
+# A dict's keys are names as written.
+print(view_html(ui.el("div", {data: {"tone-2": "warm"}}, [])))
+# Values are escaped like any attribute's.
+print(view_html(ui.el("div", {data: {label: "\"><script>alert(1)</script>"}}, [])))
+
+# Markup writes the same record: `data-variant="primary"` is `data: {variant: "primary"}`.
+a = <button class="btn" data-variant="primary" data-row-id={7}>Go</button>
+b = ui.el("button", {class: "btn", data: {variant: "primary", row_id: 7}}, [ui.text("Go")])
+print(a == b)
+print(view_html(a))
+
+# ARIA states through `aria:`, Bools as ARIA's words.
+print(view_html(ui.el("button", {role: "tab", aria: {selected: true, pressed: false, checked: "mixed", current: "page"}}, [])))
+print(view_html(<li aria-current="step" aria-selected={false}>x</li>))
+
+# Refused: every runtime hook, each naming what sets it, and any name that is not plain.
+fn refused(d) = do {
+  r = try view_html(ui.el("div", {data: d}, []))
+  if r.ok then "rendered: {r.value}" else "{r.error}"
+}
+print(refused({click: "delete-everything"}))
+print(refused({drag_axis: "x"}))
+print(refused({key: "k"}))
+print(refused({modal: "true"}))
+print(refused({theme: "dark"}))
+print(refused({"Variant": "x"}))
+print(refused({rowId: "x"}))
+print(refused({"2col": "x"}))
+print(refused({"a b": "x"}))
+print(refused({"x\"onmouseover=alert(1)": "x"}))
+print(refused({"": "x"}))
+print(refused({"tone-": "x"}))
+print(refused({nested: {a: 1}}))
+r = try view_html(ui.el("div", {data: "primary"}, []))
+print(r.error)

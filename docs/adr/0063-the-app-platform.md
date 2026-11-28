@@ -77,6 +77,17 @@ records its session, and the recording reproduces the bug on any machine and any
   its theme and its stylesheet, because that is what the person saw. Replay compares them and
   either says "12 of 12 screens identical" or names the first event whose screen differs. It
   runs on any of the three engines.
+- **A screen is its tree; its look is recorded beside it** *(2026-11-28)*. With one hash of
+  all three, any change to the stylesheet (a Helix upgrade's std.ui, a design system's new
+  tokens) made every screen of every session "differ", and the replay could not say that the
+  app behaved exactly as before. Each screen now records `tree` (the HTML and its theme: the
+  screen's identity) and `style` (the stylesheet) apart, beside the old `screen` hash of all
+  three — which an older Helix compares, so a session recorded now replays there too. A replay
+  of such a session says "12 of 12 screens identical; the stylesheet changed" as an outcome of
+  its own; the corpus gate prints it as `STYLE`, and `--accept` takes it in one step, rewriting
+  only the hashes. It still FAILS by default: a restyle is a visible change, and a gate that let
+  it through would ship one nobody looked at. A session recorded before the split has no `tree`
+  and is compared by `screen` exactly as before; accepting it records the split from then on.
 - **Which program.** The session records a fingerprint of every module the app loaded and its
   command line. Replaying the same program is a reproduction; replaying a changed one tests
   the change against a real session, and the replay says which it is.

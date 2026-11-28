@@ -4,6 +4,64 @@
 
 ### Added
 
+- **`ui.app({stylesheet: "full" | "tokens" | "none"})`: a design system brings its own look.**
+  std.ui always put its whole sheet on the page — tokens, reset, page look and every component —
+  so a design system built on Helix had to fight it. `"tokens"` keeps only std.ui's custom
+  properties (the design's colours, radii, paddings, shadows, type, fonts, springs, and
+  `color-scheme`); `"none"` keeps only what the page's script needs to work: the springs and
+  their transition values, the gesture rules (`touch-action`, no text selection while a drag
+  holds, the dragged node above its siblings with no transition), the layer a shared-element
+  morph draws its old node in, and reduced motion cutting every transition. The default,
+  `"full"`, is the same bytes as before (the sheet is now written in pieces and joined in the old
+  order), so every recorded screen still matches. In every mode the layer order, the utility
+  generator and the app's unlayered `style` are unchanged, and a token utility still reads its
+  token (`bg-accent` is `var(--accent)`): under `"none"` the running app names, once and after
+  its link, each token a page's utilities read that no stylesheet on it defines. An unknown
+  value is refused at `ui.app`, naming the three, before a port opens. Measured: a small app's
+  stylesheet is 69,981 bytes full, 20,891 with tokens, 6,064 with none (first page 134,468 /
+  85,378 / 70,551); the gallery's 72,416 / 23,326 / 8,499 (first page 247,034 / 197,944 /
+  183,117).
+- **A replay tells a changed stylesheet from a changed screen.** A recorded screen was one hash
+  of its tree, theme and stylesheet, so any CSS change — a Helix upgrade's std.ui, a design
+  system's new tokens — made every screen of every session "differ". Each screen now also
+  records `tree` (the HTML and its theme: the screen's identity) and `style` (the stylesheet)
+  apart, beside the old `screen` hash, which older Helix versions compare — so a session recorded
+  now still replays on them. A replay says "12 of 12 screens identical; the stylesheet changed"
+  and names it in its error; the corpus gate prints such a session as `STYLE` and counts it apart;
+  the viewer marks its screens "drawn with another stylesheet"; `--accept` takes it in one step,
+  rewriting only the hashes. It still fails by default: a restyle is a visible change, and a gate
+  that let it through would ship one nobody looked at. Sessions recorded before (only `screen`)
+  are compared exactly as they were, and an accept records the split from then on.
+- **`ui.environment(msg)`: the window's environment as app input.** In `subscriptions`, it sends
+  `{safe_area: {top, right, bottom, left}, corner_radius, theme, reduced_motion,
+  reduced_transparency, contrast, pointer, width, height}` once when the model starts listening
+  and again on every change, never twice for the same record. The page measures it (media
+  queries, the window's size, an `env(safe-area-inset-*)` probe; `corner_radius` is `missing` in
+  a browser); a native host sends the same record as the event body `{"environment": {…}}`. Only
+  those nine fields reach `update`, each of its kind (anything else in a report is dropped, a
+  wrong kind is `missing`), and they arrive as an ordinary event, so the black box records and
+  replays them exactly.
+- **`data:` is a prop, like `aria:`.** `data: {variant: "primary", size: "sm"}` is
+  `data-variant="primary" data-size="sm"` (`_` becomes `-`; a number or Bool is its text;
+  `missing` leaves it out). The runtime's own hooks are `data-*` attributes too, so a name that is
+  one of them (`data-click`, `data-key`, `data-drag`, `data-modal`, `data-theme`, …) is refused
+  with what sets it, and any name that is not lower-case letters, digits and `-` starting with a
+  letter is refused: a variant taken from data can never become an event wire. Markup's
+  `data-variant="…"` is now the same `data` prop, checked by the same rule when the program is
+  parsed (before, it was an HTML attribute, and `data-click="…"` in markup made a click wire).
+  ARIA states (`aria-checked`, `aria-selected`, `aria-current`, `aria-pressed`) already worked
+  through `aria:` and are now documented and pinned.
+- **`ui.spring(response, damping)`**: a design system's spring — a response in seconds
+  (SwiftUI's) and a damping ratio — as `{easing, ms, duration}`, the CSS
+  `transition-timing-function` sampled into `linear(…)` by the same code as the design's own
+  springs (`spring_ratio_curve`), and the duration it implies. The same text on all three
+  engines. `ui.spring(prop, stiffness, damping)` is unchanged.
+- **The cascade is documented** (`helix describe styling`, and AGENTS.md's app section): the two
+  layers and their order, where the app's `style` lands (unlayered, after std.ui's), how
+  utilities are ordered, which token names utilities read, and how a library ships its CSS — one
+  string the app passes as `style:`, its component rules inside `@layer hx-components` so the
+  utilities still beat them. `helix describe environment` documents `ui.environment`, its
+  message shape for a native host and its privacy property.
 - **The mobile shell's replay corpus is tested here** (ADR 0069 D6). Sessions recorded on
   Android by areeb-h/rust-mobile, with the apps they came from, are in `tests/ui/rust-mobile/`
   and replay on all three engines in `a_mobile_shells_replay_corpus_still_replays`. That

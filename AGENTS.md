@@ -96,10 +96,25 @@ fn main(replay: Bool = false, port: Int = 8080) = if replay then ui.replay(spec,
   `shadow-1`. Dark mode is `theme: (m) => if m.dark then "dark" else "light"` and the tokens
   follow it. An unknown class renders nothing, silently — `helix check --lint` names the ones
   that look like utilities but are not.
+- **The cascade, and a design system's own look:** the page's CSS is `@layer hx-components,
+  hx-utilities;`, then std.ui's tokens and components in `hx-components`, then the app's `style:`
+  UNLAYERED (it beats both), and the utilities in `hx-utilities` (they beat components, whatever
+  the selector). A library ships its CSS as a string the app passes as `style:`, with its
+  component rules inside `@layer hx-components { … }` so utilities still win over them.
+  `stylesheet: "tokens"` keeps only std.ui's custom properties, `"none"` only what the page's
+  script needs (gestures, morphs, reduced motion); token utilities (`bg-accent`) still read
+  `var(--accent)`, so define the names — under `"none"` the runtime names one that is missing.
+  Variants are `data: {variant: "primary"}` (markup `data-variant="primary"`); the runtime's own
+  hooks (`data-click`…) are refused there. `ui.spring(0.4, 0.85)` is `{easing, ms, duration}`;
+  `ui.environment("env")` in `subscriptions` sends the safe area, light/dark, reduced motion,
+  contrast, pointer and size. `helix describe styling` / `helix describe environment` have it all.
 - **Bug reports reproduce exactly:** `HELIX_RECORD=s.jsonl helix run app.helix` records a
   session (events, plus what `update`/`view` read: clock, files, responses);
   `helix replay app.helix s.jsonl --engines` replays it with nothing read from the world and says
-  whether every screen is identical. `window: true` runs in a native window with no port open.
+  whether every screen is identical; a screen is its tree and theme, and a stylesheet that
+  changed is reported as just that ("every screen identical; the stylesheet changed" — still a
+  failure, since it is visible, and `--accept` takes it). `window: true` runs in a native window
+  with no port open.
 - **Shipping:** `helix build app.helix --app` (from a `--features desktop` helix) makes the
   platform's app bundle; its permissions are inferred from the code, printed, and enforced.
 - **Footguns:** a comparison with a `missing` field is `missing`, not `false` — give it a

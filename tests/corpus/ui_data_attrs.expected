@@ -1,0 +1,24 @@
+exit: 0
+--- stdout ---
+<button class="btn" data-variant="primary" data-size="sm" data-count="3" data-ratio="0.5" data-on="true" data-off="false" data-row-id="r1">Go</button>
+<div data-tone-2="warm"></div>
+<div data-label="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"></div>
+true
+<button class="btn" data-variant="primary" data-row-id="7">Go</button>
+<button role="tab" aria-selected="true" aria-pressed="false" aria-checked="mixed" aria-current="page"></button>
+<li aria-current="step" aria-selected="false">x</li>
+`data-click` is one of the runtime's own attributes (set by the `click` prop), so a view's `data` cannot set it
+`data-drag-axis` is one of the runtime's own attributes (set by the `drag_axis` prop), so a view's `data` cannot set it
+`data-key` is one of the runtime's own attributes (set by the `key` prop), so a view's `data` cannot set it
+`data-modal` is one of the runtime's own attributes (set by `ui.dialog`), so a view's `data` cannot set it
+`data-theme` is one of the runtime's own attributes (set by the runtime, from the app's `theme:`), so a view's `data` cannot set it
+`Variant` cannot name a data attribute: a data attribute's name is lower case: `variant` in a record, `data-variant` in markup
+`rowId` cannot name a data attribute: a data attribute's name is lower case: `row_id` in a record, `data-row-id` in markup
+`2col` cannot name a data attribute: a data attribute's name is lower-case letters, digits and `-` (`_` in a record), starting with a letter
+`a b` cannot name a data attribute: a data attribute's name is lower-case letters, digits and `-` (`_` in a record), starting with a letter
+`x"onmouseover=alert(1)` cannot name a data attribute: a data attribute's name is lower-case letters, digits and `-` (`_` in a record), starting with a letter
+`` cannot name a data attribute: a data attribute's name is lower-case letters, digits and `-` (`_` in a record), starting with a letter
+`tone-` cannot name a data attribute: a data attribute's name is lower-case letters, digits and `-` (`_` in a record), starting with a letter
+`data-nested` is text, a number or a Bool, not a Record
+`data` is a record of attributes, like `{variant: "primary"}`, not a String
+--- stderr ---

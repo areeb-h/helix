@@ -122,6 +122,20 @@ library's own layout classes moved out of the utilities' way:
 | the `outline` button variant's class | `outlined` |
 | `ring` | `progress-ring` |
 
+**How much of std.ui's sheet an app takes** *(2026-11-28)*: `ui.app({stylesheet: "full" |
+"tokens" | "none"})`. A design system built on Helix brings its own look, and std.ui's
+components and reset were in its way. `"tokens"` keeps only std.ui's custom properties (the
+design's colours, radii, paddings, shadows, type, fonts and springs); `"none"` keeps only what
+the page's script needs to work — the springs, the gesture rules, the shared-element ghosts and
+the reduced-motion cut. The layer order, the utility generator and the app's unlayered `style`
+are the same in every mode. A token utility still writes its token (`bg-accent` is
+`var(--accent)`): the names are an interface the design system implements, and under `"none"`
+the running app names any a page reads that nothing defines (the lint cannot: the definitions
+live in the library's module). A library's component rules belong inside `@layer hx-components
+{ … }` in the `style` it gives the app, so the utilities keep beating them; a layer of its own
+would be declared after `hx-utilities` and beat the utilities instead. The whole sheet ("full")
+is the same bytes it was, so every recorded screen still matches.
+
 `html` keeps the browser's own font size, so a `rem` (the unit of the scale) follows the
 person's setting; the body carries the type. A zero-specificity reset (`:where(...)`) removes
 list markers and indents, and buttons' platform chrome, as Tailwind's preflight does, without

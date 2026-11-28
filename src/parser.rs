@@ -1052,7 +1052,7 @@ fn reject_do_binding_over_mut_global(
 /// the same shape. Deep enough nested input would otherwise overflow the stack
 /// at parse time rather than producing a clean error.
 /// The props markup's attribute names map to directly; any other attribute is an HTML
-/// attribute (`attrs`), and `aria-*` is `aria`. A `-` in a name is `_` (`drag-axis`).
+/// attribute (`attrs`), `aria-*` is `aria` and `data-*` is `data`. A `-` in a name is `_` (`drag-axis`).
 const MARKUP_PROPS: [&str; 31] = [
     "class", "id", "role", "key", "click", "value", "input", "change", "submit", "dismiss", "scroll", "enter", "exit",
     "layout", "share", "dblclick", "contextmenu", "keydown", "shortcuts", "reveal", "copy", "drag", "drag_axis",
@@ -3841,6 +3841,7 @@ impl Parser {
         let mut parts: Vec<RecordPart> = Vec::new();
         let mut spread = false;
         let mut aria: Vec<(String, Expr)> = Vec::new();
+        let mut data: Vec<(String, Expr)> = Vec::new();
         let mut raw: Vec<(String, Expr)> = Vec::new();
         let mut seen: Vec<&str> = Vec::new();
         // `class:on={cond}`: the class `on` while `cond` holds, added to `class`.
@@ -3895,6 +3896,16 @@ impl Parser {
                 aria.push((rest.replace('-', "_"), value));
                 continue;
             }
+            // `data-variant="primary"` is the `data` prop's `{variant: "primary"}`, checked by the
+            // same rule (`view::data_name_problem`): a plain lower-case name that is not one of
+            // the runtime's own hooks (`data-click` is an event wire: write `click`).
+            if let Some(rest) = name.strip_prefix("data-") {
+                if let Some((why, hint)) = crate::view::data_name_problem(rest, rest) {
+                    return Err(HelixError::new(why, a.line, a.col).hint(hint));
+                }
+                data.push((rest.replace('-', "_"), value));
+                continue;
+            }
             let prop = name.replace('-', "_");
             // A typo of one of Helix's own props would quietly become an HTML attribute, and a
             // `clik="save"` button would do nothing at all. A name one edit from a prop, that is
@@ -3941,6 +3952,9 @@ impl Parser {
         }
         if !aria.is_empty() {
             parts.push(RecordPart::Field("aria".into(), Expr::Record(aria)));
+        }
+        if !data.is_empty() {
+            parts.push(RecordPart::Field("data".into(), Expr::Record(data)));
         }
         if !raw.is_empty() {
             let named = raw.iter().all(|(k, _)| {

@@ -848,6 +848,62 @@ export fn every(ms, msg) = if not ((type_of(ms) == "Int" or type_of(ms) == "Floa
 # sent; stop listing it and ask again, and it runs again.
 export fn after(ms, msg) = {...every(ms, msg), once: true}
 
+# The environment the app is shown in, as an input: `subscriptions: (m) => [ui.environment("env")]`
+# sends `{msg: "env", value: {safe_area: {top, right, bottom, left}, corner_radius, theme,
+# reduced_motion, reduced_transparency, contrast, pointer, width, height}}` once when the app
+# starts listing it, and again whenever any of it changes. `theme` is the person's preference
+# ("light" or "dark", not the app's `theme:`), `contrast` is "more", "less", "no-preference" or
+# "custom", `pointer` the primary one ("coarse" for a finger, "fine", "none"), and the lengths are
+# CSS px. In a browser the page measures it (media queries, and `env(safe-area-inset-*)`); a
+# browser cannot know a screen's corners, so `corner_radius` is `missing` there, and a native
+# host that can sends the same record with it. A field that is not one of these, or not of its
+# kind, never reaches `update`: what the app can learn of its surroundings is exactly this list.
+# It arrives as an ordinary event, so a recorded session holds it and replays it exactly.
+export fn environment(msg) = if type_of(msg) != "String" then raise("the environment's message is a string, not {type_of(msg)}", "`ui.environment(\"env\")`") else {environment: msg}
+
+# The message the model listens for the environment on, or `missing`.
+fn environment_msg(spec, model) = if spec.get("subscriptions").is_missing() then missing else do {
+  s = try (spec.subscriptions)(model)
+  hits = if s.ok and type_of(s.value) == "Array" then s.value.filter((x) => type_of(x) == "Record" and type_of(x.get("environment")) == "String") else []
+  if hits.count() == 0 then missing else hits[0].environment
+}
+
+# A report of the environment (from the page, or a native host: the event body
+# `{"environment": {…}}`) as the record `update` gets: these fields, in this order, each of its
+# kind or `missing`. Nothing else in the report survives.
+ENV_CONTRAST = ["more", "less", "no-preference", "custom"]
+ENV_POINTER = ["coarse", "fine", "none"]
+fn env_px(v) = if (type_of(v) == "Int" or type_of(v) == "Float") and is_finite(v) and v >= 0 then v else missing
+fn env_word(v, words) = if type_of(v) == "String" and words.contains(v) then v else missing
+fn env_flag(v) = if type_of(v) == "Bool" then v else missing
+fn env_fields(v) = type_of(v) == "Record" or type_of(v) == "Dict"
+fn environment_record(r0) = do {
+  r = if env_fields(r0) then r0 else {}
+  sa = r.get("safe_area")
+  {
+    safe_area: if env_fields(sa) then {top: env_px(sa.get("top")), right: env_px(sa.get("right")), bottom: env_px(sa.get("bottom")), left: env_px(sa.get("left"))} else missing,
+    corner_radius: env_px(r.get("corner_radius")),
+    theme: env_word(r.get("theme"), ["light", "dark"]),
+    reduced_motion: env_flag(r.get("reduced_motion")),
+    reduced_transparency: env_flag(r.get("reduced_transparency")),
+    contrast: env_word(r.get("contrast"), ENV_CONTRAST),
+    pointer: env_word(r.get("pointer"), ENV_POINTER),
+    width: env_px(r.get("width")),
+    height: env_px(r.get("height")),
+  }
+}
+
+# The environment goes to `update` when the model listens for it and has not been given this
+# one on this message: so once when it starts listening (with what the page last reported) and
+# once per change, and never twice for the same thing — a second tab with the same window, or a
+# report that changed nothing, sends nothing.
+fn environment_due(spec, st) = do {
+  env = st.rt.get("env")
+  m = if env.is_missing() then missing else environment_msg(spec, st.model)
+  given = if m.is_missing() then "" else "{m}\n{env.to_json()}"
+  if m.is_missing() or given == (st.rt.get("env_given") ?? "") then st else {...st, model: step(spec, st.model, {msg: m, value: env}), rt: {...st.rt, env_given: given}, changed: true}
+}
+
 # No timer is faster than this, so a period of 0 cannot spin the loop.
 FASTEST_MS = 10
 fn timer_ok(x) = type_of(x) == "Record" and (type_of(x.get("every")) == "Int" or type_of(x.get("every")) == "Float") and is_finite(x.every) and type_of(x.get("msg")) == "String"
@@ -904,10 +960,29 @@ export fn spring_curve(stiffness, damping) = do {
   {ms: round(settle * 1000.0), easing: "linear({pts.join(", ")})"}
 }
 
-# The `transition` for one property, as a spring.
-export fn spring(prop, stiffness, damping) = do {
+# A spring, in either of two forms.
+#
+# `spring(response, damping)` is a spring as a design system states one: `response` is the time,
+# in seconds, one undamped oscillation takes (SwiftUI's `response`), and `damping` its damping
+# ratio (1 settles without overshoot, less overshoots: SwiftUI's `dampingFraction`). It answers
+# `{easing, ms, duration}`: `easing` is a CSS `transition-timing-function` — the spring sampled
+# into `linear(…)`, exactly as the design's own springs are (`spring_curve`) — `ms` the time it
+# takes to settle within 0.1%, and `duration` that as CSS (`"397ms"`): so `transition:
+# transform {s.duration} {s.easing}`. The same numbers give the same text on every engine.
+#
+# `spring(prop, stiffness, damping)` is the `transition` for one property: `"transform 397ms
+# linear(…)"`, from the stiffness and damping coefficient of a unit mass.
+export fn spring(prop, stiffness, damping = missing) = if type_of(prop) == "String" then do {
   c = spring_curve(stiffness, damping)
   "{prop} {c.ms}ms {c.easing}"
+} else do {
+  response = prop
+  ratio = stiffness
+  number = (v) => (type_of(v) == "Int" or type_of(v) == "Float") and is_finite(v) and v > 0
+  checked = if number(response) and number(ratio) and damping.is_missing() then true else raise("`spring(response, damping)` takes a response in seconds and a damping ratio, both positive numbers{if damping.is_missing() then "" else "; for a property's transition write `spring(prop, stiffness, damping)` with the property's name first"}", "`ui.spring(0.4, 0.85)`: a 0.4 s response with a little give; a damping of 1.0 settles with no overshoot.")
+  w = 2.0 * pi / response
+  c = spring_ratio_curve(w * w, ratio)
+  {easing: c.easing, ms: c.ms, duration: "{c.ms}ms"}
 }
 
 # The design system's springs. `snappy` is critically damped at stiffness 420 — the spring
@@ -1599,25 +1674,35 @@ fn default_design() = design({seed: "#4f46e5", material: "hybrid"})
 # every surface they sit on, in both themes (the gallery is checked with axe-core). Focus is
 # always visible from the keyboard. Under `prefers-reduced-motion` every transition and
 # animation is cut to nothing — inline springs included, by `!important`.
+#
+# The sheet is written in pieces so an app can take only part of it (`stylesheet:` in its
+# spec, see `css_with`): the root's custom properties (`THEME_ROOT_*`, with the motion values
+# `MOTION_VARS`), the look (`THEME_LOOK_*`), and the rules the page's own script needs to work
+# (`MOTION_VARS`, `GESTURE_CSS`, `GHOST_CSS`, `STILL_CSS`). `THEME` joins them in their old
+# order, so the whole sheet is the same bytes it always was — and a recorded screen, whose
+# hash may hold it, is still the same screen.
 
-THEME = """
+THEME_ROOT_OPEN = """
 :root {
   --r-full: 999px;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter var", Inter, system-ui, "Segoe UI Variable Text", "Segoe UI", Roboto, sans-serif;
-  /* The motion system as transition values: duration and curve of each spring. */
+"""
+MOTION_VARS = """  /* The motion system as transition values: duration and curve of each spring. */
   --sp-fast: calc(var(--spring-spatial-fast-ms) * 1ms) var(--spring-spatial-fast);
   --sp: calc(var(--spring-spatial-ms) * 1ms) var(--spring-spatial);
   --sp-slow: calc(var(--spring-spatial-slow-ms) * 1ms) var(--spring-spatial-slow);
   --fx-fast: calc(var(--spring-effects-fast-ms) * 1ms) var(--spring-effects-fast);
   --fx: calc(var(--spring-effects-ms) * 1ms) var(--spring-effects);
   --fx-slow: calc(var(--spring-effects-slow-ms) * 1ms) var(--spring-effects-slow);
-  --mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+"""
+THEME_ROOT_CLOSE = """  --mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
   --dur-1: 120ms; --dur-2: 200ms; --dur-3: 320ms;
   --ease: cubic-bezier(.2, 0, 0, 1);
   color-scheme: light;
 }
 :root[data-theme="dark"] { color-scheme: dark; }
-* { box-sizing: border-box; }
+"""
+THEME_LOOK_1 = """* { box-sizing: border-box; }
 /* The root keeps the browser's own size (the person's setting), so a rem — the unit of the
    utility classes' scale — is theirs; the body carries the type. */
 html { font-size: 100%; }
@@ -2010,7 +2095,8 @@ button.li:active { background: var(--press); }
 .chart path.series { fill: none; }
 .chart .legend-item { font-size: 14px; font-family: var(--font); stroke: none; }
 
-/* Gestures. A draggable thing keeps the browser's own pan on the other axis, so a list still
+"""
+GESTURE_CSS = """/* Gestures. A draggable thing keeps the browser's own pan on the other axis, so a list still
    scrolls under a finger; while something is held, nothing on the page selects text. */
 [data-drag-axis="x"], [data-drag-axis="left"], [data-drag-axis="right"] { touch-action: pan-y; }
 [data-drag-axis="y"], [data-drag-axis="up"], [data-drag-axis="down"] { touch-action: pan-x; }
@@ -2022,7 +2108,8 @@ button.li:active { background: var(--press); }
 :root[data-gesture="row"] * { cursor: row-resize !important; }
 .hx-dragged { position: relative; z-index: 5; transition: none !important; }
 .hx-reordering > [data-key]:not(.hx-dragged) { transition: translate var(--sp) !important; }
-[data-reorder] > .hx-dragged > .li, [data-reorder] > .hx-lifted > .li { background: var(--surface); box-shadow: var(--e-3); scale: 1.015; }
+"""
+THEME_LOOK_2 = """[data-reorder] > .hx-dragged > .li, [data-reorder] > .hx-lifted > .li { background: var(--surface); box-shadow: var(--e-3); scale: 1.015; }
 [data-reorder] > [data-key] > .li { transition: background-color var(--fx-fast), box-shadow var(--fx), scale var(--sp-fast); }
 .drag-handle { cursor: grab; color: var(--muted); }
 .drag-handle .ic { stroke-width: 3; }
@@ -2095,8 +2182,10 @@ button.li:active { background: var(--press); }
 .stack-back-label { max-width: 14ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stack-title { margin: 0; font: var(--type-headline); letter-spacing: var(--track-headline); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stack-body { padding: var(--s-2) var(--s-3) var(--s-3); min-width: 0; }
-.hx-ghosts { position: fixed; inset: 0; pointer-events: none; z-index: 100; }
-
+"""
+GHOST_CSS = """.hx-ghosts { position: fixed; inset: 0; pointer-events: none; z-index: 100; }
+"""
+THEME_LOOK_3 = """
 /* Large titles. The shell's scroller names its scroll timeline, so the toolbar (beside it, not
    in it) can follow it too. */
 .shell-main { timeline-scope: --hx-page; }
@@ -2166,17 +2255,31 @@ button.li:active { background: var(--press); }
 @keyframes hx-rise { from { opacity: 0; transform: translateY(6px); } }
 @keyframes hx-pop { from { opacity: 0; transform: scale(.96); } }
 @media (prefers-reduced-motion: reduce) {
-  /* Transitions are switched OFF, not shortened: a 0.01ms duration with the default
+"""
+STILL_CSS = """  /* Transitions are switched OFF, not shortened: a 0.01ms duration with the default
      `transition-property: all` would make every property of every element transition, and
      an inherited change (a button's colour) would move its children. Animations are cut to
      one 0.01ms iteration, so their end events still fire. */
   *, *::before, *::after, ::backdrop { transition-duration: 0s !important; transition-delay: 0s !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
-  /* Scrolling drives these, not time: they are direct manipulation, and stay. */
+"""
+THEME_LOOK_4 = """  /* Scrolling drives these, not time: they are direct manipulation, and stay. */
   .shell .large-title, .tb-title { animation-duration: auto !important; }
   /* Work under way still shows as such: a still bar at half strength, not one swept away. */
   .progress.indeterminate .progress-bar { animation: none !important; width: 100%; opacity: .45; }
 }
 """
+THEME = "{THEME_ROOT_OPEN}{MOTION_VARS}{THEME_ROOT_CLOSE}{THEME_LOOK_1}{GESTURE_CSS}{THEME_LOOK_2}{GHOST_CSS}{THEME_LOOK_3}{STILL_CSS}{THEME_LOOK_4}"
+
+# What the page's script needs from a stylesheet, whatever the app's look: the springs' transition
+# values (rows making room in a reorder glide on `--sp`), a dragged node that follows the pointer
+# with no transition of its own, above its siblings, and keeps the browser's pan on the other
+# axis (`touch-action`) with no text selected while it is held; the layer the old node of a
+# shared-element morph is drawn in; and reduced motion cutting every CSS transition and
+# animation, inline springs included. Nothing here draws anything.
+RUNTIME_CSS = ":root {{\n{MOTION_VARS}}}\n{GESTURE_CSS}{GHOST_CSS}@media (prefers-reduced-motion: reduce) {{\n{STILL_CSS}}}\n"
+# `stylesheet: "tokens"`: the root's custom properties (fonts, the motion values, the light and
+# dark `color-scheme`) and the runtime's rules — no component, reset or page look.
+TOKENS_CSS = "{THEME_ROOT_OPEN}{MOTION_VARS}{THEME_ROOT_CLOSE}{GESTURE_CSS}{GHOST_CSS}@media (prefers-reduced-motion: reduce) {{\n{STILL_CSS}}}\n"
 
 # --- The client. --------------------------------------------------------------------------
 #
@@ -3243,6 +3346,39 @@ CLIENT = """
     items[j].focus();
     if (tablist || radios) items[j].click();
   });
+
+  // --- The environment (`ui.environment`): what this page can measure about where it is shown,
+  // reported once now and again whenever it changes. Only these fields ever leave the page this
+  // way, and only to its own app, which passes them to `update` only if it listens. A browser
+  // cannot know a screen's corner radius, so that one is null (`missing`); a native host sends
+  // the same record with it.
+  (() => {
+    const probe = document.createElement('div');
+    probe.setAttribute('aria-hidden', 'true');
+    probe.style.cssText = 'position: fixed; left: 0; top: 0; width: 0; height: 0; visibility: hidden; pointer-events: none; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px)';
+    document.body.appendChild(probe);
+    const Q = {};
+    for (const [k, q] of Object.entries({ dark: 'prefers-color-scheme: dark', motion: 'prefers-reduced-motion: reduce', clear: 'prefers-reduced-transparency: reduce',
+      more: 'prefers-contrast: more', less: 'prefers-contrast: less', custom: 'prefers-contrast: custom', coarse: 'pointer: coarse', fine: 'pointer: fine' })) Q[k] = matchMedia('(' + q + ')');
+    const px = (v) => { const n = parseFloat(v); return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : 0; };
+    function measure() {
+      const s = getComputedStyle(probe);
+      return { safe_area: { top: px(s.paddingTop), right: px(s.paddingRight), bottom: px(s.paddingBottom), left: px(s.paddingLeft) },
+        corner_radius: null, theme: Q.dark.matches ? 'dark' : 'light', reduced_motion: Q.motion.matches, reduced_transparency: Q.clear.matches,
+        contrast: Q.more.matches ? 'more' : Q.less.matches ? 'less' : Q.custom.matches ? 'custom' : 'no-preference',
+        pointer: Q.coarse.matches ? 'coarse' : Q.fine.matches ? 'fine' : 'none', width: innerWidth, height: innerHeight };
+    }
+    let sent = '', soon = false;
+    function report() {
+      soon = false;
+      const e = measure(), t = JSON.stringify(e);
+      if (t !== sent) { sent = t; post({ environment: e }, true); }
+    }
+    const later = () => { if (!soon) { soon = true; requestAnimationFrame(report); } };
+    for (const m of Object.values(Q)) m.addEventListener('change', later);
+    addEventListener('resize', later);
+    report();
+  })();
 })();
 """
 
@@ -3262,7 +3398,23 @@ fn design_of(spec, model, last) = do {
   } else if is_design(d) then d else raise("`design:` is a `ui.design(…)`, or a function of the model that returns one", "`design: ui.design({{seed: \"#0f766e\"}})`")
 }
 fn is_design(d) = type_of(d) == "Record" and ["light", "dark", "effects", "material"].filter((k) => d.get(k).is_missing()).count() == 0
-fn css_with(spec, d) = "@layer hx-components, hx-utilities; :root {{ {motion_tokens()} }}{design_css(d)}{scope_css(d)}@layer hx-components {{ {THEME} }}{spec.get("style") ?? ""}"
+# How much of std.ui's stylesheet an app takes (`stylesheet:` in its spec). "full" (the default)
+# is all of it. A design system built on Helix brings its own look and takes "tokens" (std.ui's
+# custom properties: the design's colours, radii, type, spacing and springs, and nothing that
+# draws) or "none" (only what the page's script needs to work, `RUNTIME_CSS`). In every mode the
+# cascade is the same: the layer order first, the springs (`--spring-*`, which the page's motion
+# reads), what the mode keeps in `hx-components`, the utilities in `hx-utilities` (their own
+# `<style>`), and the app's `style` last and unlayered, so it beats both.
+STYLESHEETS = ["full", "tokens", "none"]
+fn stylesheet_of(spec) = do {
+  s = spec.get("stylesheet")
+  if s.is_missing() then "full" else if type_of(s) == "String" and STYLESHEETS.contains(s) then s else raise("`stylesheet:` is \"full\", \"tokens\" or \"none\", not {if type_of(s) == "String" then s.to_json() else type_of(s)}", "\"full\" is std.ui's whole look (the default); \"tokens\" its custom properties only; \"none\" only what the page's script needs, for a design system that brings its own CSS in `style:`.")
+}
+fn css_with(spec, d) = match stylesheet_of(spec) {
+  "tokens" => "@layer hx-components, hx-utilities; :root {{ {motion_tokens()} }}{design_css(d)}{scope_css(d)}@layer hx-components {{ {TOKENS_CSS} }}{spec.get("style") ?? ""}",
+  "none" => "@layer hx-components, hx-utilities; :root {{ {motion_tokens()} }}@layer hx-components {{ {RUNTIME_CSS} }}{spec.get("style") ?? ""}",
+  _ => "@layer hx-components, hx-utilities; :root {{ {motion_tokens()} }}{design_css(d)}{scope_css(d)}@layer hx-components {{ {THEME} }}{spec.get("style") ?? ""}",
+}
 fn css_of(spec, model) = css_with(spec, design_of(spec, model, missing))
 
 fn page(spec, rt, model) = do {
@@ -3325,9 +3477,13 @@ fn route(spec, st, c, req) = match "{req.method} {req.path}" {
     # an extension, a proxy — must not end the app for everyone using it.
     parsed = try req.body.parse_json()
     ev = if parsed.ok then parsed.value else missing
-    if type_of(ev) != "Record" then refuse(st, c, 400, "an event is a JSON record {{msg, value}}") else do {
+    if type_of(ev) != "Record" then refuse(st, c, 400, "an event is a JSON record {{msg, value}}") else if not ev.get("environment").is_missing() then do {
+      # A report of the environment (`ui.environment`): kept, and given to `update` if it listens.
       sent = c.respond({status: 204, text: ""})
-      {...st, model: step(spec, st.model, ev), keep: st.keep.concat([c]), changed: true, acks: st.acks.concat(ack_of(ev))}
+      environment_due(spec, {...st, rt: {...st.rt, env: environment_record(ev.environment)}, keep: st.keep.concat([c])})
+    } else do {
+      sent = c.respond({status: 204, text: ""})
+      environment_due(spec, {...st, model: step(spec, st.model, ev), keep: st.keep.concat([c]), changed: true, acks: st.acks.concat(ack_of(ev))})
     }
   },
   _ => refuse(st, c, 404, "not found"),
@@ -3364,7 +3520,7 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, 
 header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; padding: 14px 20px 10px; border-bottom: 1px solid var(--line); }
 h1 { font-size: 17px; margin: 0; font-weight: 650; }
 .pill { font-size: 12.5px; font-weight: 600; padding: 2px 10px; border-radius: 999px; }
-.pill.ok { color: var(--ok); background: var(--ok-bg); } .pill.bad { color: var(--bad); background: var(--bad-bg); }
+.pill.ok { color: var(--ok); background: var(--ok-bg); } .pill.bad { color: var(--bad); background: var(--bad-bg); } .pill.warn { color: var(--warn); background: var(--warn-bg); }
 .meta { color: var(--muted); font-size: 12.5px; }
 .body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 380px); min-height: 0; }
 .stage { display: grid; place-items: center; padding: 18px; min-height: 0; }
@@ -3388,6 +3544,7 @@ button:focus-visible, .ticks button:focus-visible { outline: 2px solid var(--foc
 .ticks button { flex: 1 1 0; min-width: 0; padding: 0; border: 0; border-radius: 2px; background: var(--line); }
 .ticks button.ev { background: color-mix(in srgb, var(--ev) 45%, var(--line)); }
 .ticks button.bad { background: var(--bad); }
+.ticks button.warn { background: var(--warn); }
 .ticks button.here { background: var(--ink); }
 @media (max-width: 760px) { .body { grid-template-columns: 1fr; grid-template-rows: 60vh auto; } aside { border-left: 0; border-top: 1px solid var(--line); } }
 """
@@ -3405,12 +3562,12 @@ VIEWER_JS = """
   const short = (v) => { const s = JSON.stringify(v); return s === undefined ? '' : s.length > 120 ? s.slice(0, 117) + '…' : s; };
 
   // Header: what this is, and whether it matched.
-  const bad = R.filter((r) => r.problem).length;
+  const bad = R.filter((r) => r.problem || r.restyled).length;
   const prog = D.same === true ? 'the same program as recorded' : D.same === false ? 'a different program from the recording: this replay tests the change' : '';
   const args = D.recorded && D.recorded.args && D.recorded.args.length ? 'arguments: ' + D.recorded.args.join(' ') : '';
   const helix = D.recorded ? 'recorded with Helix ' + D.recorded.helix : '';
   document.body.append(
-    el('header', {}, el('h1', {text: D.app}), el('span', {class: 'pill ' + (D.ok ? 'ok' : 'bad'), text: D.summary}),
+    el('header', {}, el('h1', {text: D.app}), el('span', {class: 'pill ' + (D.ok ? 'ok' : D.restyled ? 'warn' : 'bad'), text: D.summary}),
       el('span', {class: 'meta', text: [prog, args, helix].filter(Boolean).join(' · ')})));
 
   const frame = el('iframe', {sandbox: '', title: 'This screen'});
@@ -3430,7 +3587,7 @@ VIEWER_JS = """
   const where = el('span', {class: 'where'});
   const ticks = el('div', {class: 'ticks', role: 'group', 'aria-label': 'Screens'});
   const tick = R.map((r, n) => {
-    const b = el('button', {class: (r.problem ? 'bad' : r.events.length ? 'ev' : ''), title: label(n), 'aria-label': label(n)});
+    const b = el('button', {class: (r.problem ? 'bad' : r.restyled ? 'warn' : r.events.length ? 'ev' : ''), title: label(n), 'aria-label': label(n)});
     b.onclick = () => go(n);
     ticks.append(b);
     return b;
@@ -3441,7 +3598,7 @@ VIEWER_JS = """
   function label(n) {
     const r = R[n];
     const what = r.events.length ? r.events.map((e) => e.msg ?? '?').join(', ') : 'no events before it';
-    return 'Screen ' + (n + 1) + (what ? ': ' + what : '') + (r.problem ? ' (differs)' : '');
+    return 'Screen ' + (n + 1) + (what ? ': ' + what : '') + (r.problem ? ' (differs)' : r.restyled ? ' (another stylesheet)' : '');
   }
   function doc(r) {
     const theme = String(r.theme).replace(/[^a-z-]/gi, '');
@@ -3459,6 +3616,7 @@ VIEWER_JS = """
     tick[i].classList.add('here');
     shown = i;
     const verdict = r.problem ? el('div', {class: 'verdict bad', text: r.problem})
+      : r.restyled ? el('div', {class: 'verdict warn', text: 'The same screen as recorded, drawn with another stylesheet.'})
       : r.undone ? el('div', {class: 'verdict warn', text: 'The view failed here, so the events before it were undone (as when recorded).'})
       : el('div', {class: 'verdict ok', text: 'Matches the recording.'});
     const events = r.events.map((e) => el('li', {}, el('code', {text: (e.msg ?? '?') + (e.value === undefined || e.value === null ? '' : ' ' + short(e.value))})));
@@ -3484,7 +3642,7 @@ VIEWER_JS = """
   prev.onclick = () => { stop(); go(i - 1); };
   next.onclick = () => { stop(); go(i + 1); };
   nextEv.onclick = () => { stop(); seek(i, (r) => r.events.length > 0); };
-  nextBad.onclick = () => { stop(); seek(i, (r) => r.problem); };
+  nextBad.onclick = () => { stop(); seek(i, (r) => r.problem || r.restyled); };
   play.onclick = toggle;
   addEventListener('keydown', (e) => {
     if (e.target.closest && e.target.closest('input, textarea')) return;
@@ -3495,14 +3653,14 @@ VIEWER_JS = """
     else if (k === 'End') { stop(); go(R.length - 1); }
     else if (k === ' ' && e.target === document.body) toggle();
     else if (k === 'e' || k === 'E') { stop(); seek(i, (r) => r.events.length > 0); }
-    else if (k === 'd' || k === 'D') { stop(); seek(i, (r) => r.problem); }
+    else if (k === 'd' || k === 'D') { stop(); seek(i, (r) => r.problem || r.restyled); }
     else return;
     e.preventDefault();
   });
   // A link can point at a screen, numbered as the replay names it (`#screen=40` is "screen #40");
   // otherwise the page opens at the first difference, if any.
   const m = /screen=(\d+)/.exec(location.hash);
-  const first = R.findIndex((r) => r.problem);
+  const first = R.findIndex((r) => r.problem || r.restyled);
   go(m ? Number(m[1]) - 1 : first >= 0 ? first : 0);
 })();
 """
@@ -3516,10 +3674,26 @@ VIEWER_JS = """
 # the tape answers instead — so the session reproduces exactly, on any machine and engine, and
 # the replay says whether every screen came out the same.
 
-# One screen as a hash, the way it is recorded and compared: what the person SAW, so the tree
-# and the look it was drawn with, its theme and its stylesheet. A change to std.ui's CSS or an
-# app's design is a different screen, and a replay says so (`helix replay --accept` takes it).
-fn screen_of(spec, tree, model, last_design) = sha256("{render(tree)}\n{theme_of(spec, model)}\n{css_with(spec, design_of(spec, model, last_design))}")
+# One screen as the black box records it: `tree`, the hash of what the view drew and its theme,
+# which is the screen's identity; `style`, the hash of the stylesheet it was drawn with, recorded
+# and compared on its own; and `screen`, the hash of all three, which is what Helix wrote before
+# the two were split and what an older Helix compares, so a session recorded here still replays
+# there. A replay of a session that has `tree` compares the screens by it and reports a changed
+# stylesheet as just that; one recorded before (only `screen`) is compared as it always was.
+fn screen_of(spec, tree, model, last_design) = do {
+  html = render(tree)
+  theme = theme_of(spec, model)
+  css = css_with(spec, design_of(spec, model, last_design))
+  {screen: sha256("{html}\n{theme}\n{css}"), tree: sha256("{html}\n{theme}"), style: sha256(css)}
+}
+
+# Whether a replayed screen `h` (a `screen_of`, or the text of a view that failed) is the
+# recorded one `e`: by its tree and theme when the session recorded them apart, else (a session
+# from before) by the hash of everything, as it always was compared.
+fn same_screen(h, e) = if type_of(h) != "Record" then h == e.get("screen") else if e.get("tree").is_missing() then h.screen == e.get("screen") else h.tree == e.tree
+# Whether it was drawn with another stylesheet than the recorded one — known only for a session
+# that recorded the stylesheet apart.
+fn restyled(h, e) = type_of(h) == "Record" and not e.get("tree").is_missing() and h.style != (e.get("style") ?? "")
 
 # Whether this run is the program that was recorded: the same sources (std.ui included) and
 # command line. The same program is a reproduction, and every screen must match. Another one
@@ -3551,7 +3725,7 @@ fn replay_session(spec) = do {
   noted = if which == "" then false else print("note: {which}")
   before = if started then missing else "the app's startup, before `ui.app` ({session_tape("diverged")})"
   viewing = options.view
-  blank = {model: init, design: missing, events: 0, screens: 0, same: 0, diverged: before, fits: before.is_missing(), errors: 0, reproduced: 0, pending: [], reads: [], shots: [], styles: [], hashes: []}
+  blank = {model: init, design: missing, events: 0, screens: 0, same: 0, restyled: 0, restyled_at: missing, diverged: before, fits: before.is_missing(), errors: 0, reproduced: 0, pending: [], reads: [], shots: [], styles: [], hashes: []}
   out = range(0, entries.count()).reduce(blank, (st, i) => do {
     e = entries[i]
     match e.kind {
@@ -3569,17 +3743,21 @@ fn replay_session(spec) = do {
         t = try (spec.view)(st.model)
         clean = session_tape("done")
         h = if t.ok then screen_of(spec, t.value, st.model, st.design) else "view failed: {t.error}"
-        same = h == e.screen and clean
+        same = same_screen(h, e) and clean
+        styled = restyled(h, e)
         k = st.screens + 1
         problem = if not clean then "it read something it did not read when recorded" else if same then "" else "this screen differs from the recorded one"
-        shot = if viewing and t.ok then shot_of(spec, t.value, st, e, problem) else {shots: st.shots, styles: st.styles}
-        {...st, design: design_of(spec, st.model, st.design), screens: k, same: st.same + (if same then 1 else 0), diverged: if st.diverged.is_missing() and not same then "screen #{k} (after event #{st.events})" else st.diverged, fits: st.fits and clean, hashes: st.hashes.concat([h]), pending: [], reads: [], shots: shot.shots, styles: shot.styles}
+        shot = if viewing and t.ok then shot_of(spec, t.value, st, e, problem, styled) else {shots: st.shots, styles: st.styles}
+        {...st, design: design_of(spec, st.model, st.design), screens: k, same: st.same + (if same then 1 else 0), restyled: st.restyled + (if styled then 1 else 0), restyled_at: if st.restyled_at.is_missing() and styled then "screen #{k} (after event #{st.events})" else st.restyled_at, diverged: if st.diverged.is_missing() and not same then "screen #{k} (after event #{st.events})" else st.diverged, fits: st.fits and clean, hashes: st.hashes.concat([h]), pending: [], reads: [], shots: shot.shots, styles: shot.styles}
       },
       _ => st,
     }
   })
   errors = if out.errors == 0 then "" else ", update raised {out.errors} time{if out.errors == 1 then "" else "s"} ({out.reproduced} as recorded)"
-  summary = "replayed {out.events} event{if out.events == 1 then "" else "s"}: {out.same} of {out.screens} screens identical{errors}"
+  # A stylesheet that changed is its own outcome: the screens are the same screens, drawn
+  # with other CSS (std.ui's, the design's or the app's `style`).
+  styles = if out.restyled == 0 then "" else "; the stylesheet changed"
+  summary = "replayed {out.events} event{if out.events == 1 then "" else "s"}: {out.same} of {out.screens} screens identical{errors}{styles}"
   print(summary)
   # The first call the tape could not answer, when that is why: the app read something
   # (another file, another URL) that was never read when it was recorded.
@@ -3592,7 +3770,11 @@ fn replay_session(spec) = do {
     path = session_tape("viewer", page)
     print("wrote the session viewer: {path}")
   } else false
-  if options.accept then accepted(out, why) else if out.diverged.is_missing() then out else raise("the replay differs from the recording, first at {out.diverged}{cause}", "the app's code changed since the session was recorded, or it reads something the tape does not hold. If the new screens are intended, `helix replay … --accept` records them.")
+  # A changed stylesheet fails the replay as a changed screen does, because it is a visible
+  # change: a gate that let it through would ship a restyle nobody looked at (a Helix upgrade
+  # changing std.ui's sheet, a design system's new tokens). It is named as what it is, and
+  # `--accept` takes it in one step.
+  if options.accept then accepted(out, why) else if not out.diverged.is_missing() then raise("the replay differs from the recording, first at {out.diverged}{cause}", "the app's code changed since the session was recorded, or it reads something the tape does not hold. If the new screens are intended, `helix replay … --accept` records them.") else if out.restyled > 0 then raise("the replay differs from the recording, first at {out.restyled_at}: only the stylesheet changed — all {out.screens} screens are otherwise identical", "the page's CSS (std.ui's, the design's or the app's `style`) is not what it was when the session was recorded. If the new look is intended, `helix replay … --accept` records it.") else out
 }
 
 # `helix replay … --accept`: the screens changed ON PURPOSE, so make this program's screens the
@@ -3600,12 +3782,12 @@ fn replay_session(spec) = do {
 # the events are what the person did and the tape is what the world answered, and neither is
 # this program's to rewrite. So a session whose inputs went another way, or whose `update` now
 # fails where it did not (or the reverse), cannot be accepted: it has to be recorded again.
-fn accepted(out, why) = if not out.fits or not why.is_missing() then raise("cannot accept this session: the app no longer reads what it read when recorded, or `update` now fails differently{if why.is_missing() then "" else " ({why})"}", "record the session again with HELIX_RECORD") else if out.same == out.screens then do {
+fn accepted(out, why) = if not out.fits or not why.is_missing() then raise("cannot accept this session: the app no longer reads what it read when recorded, or `update` now fails differently{if why.is_missing() then "" else " ({why})"}", "record the session again with HELIX_RECORD") else if out.same == out.screens and out.restyled == 0 then do {
   said = print("accept: nothing to change, every screen already matches ({out.screens} screens)")
   out
 } else do {
   written = session_tape("accept", out.hashes)
-  said = print("accepted: {out.screens - out.same} of {out.screens} screens now record this program's")
+  said = if out.same == out.screens then print("accepted: the stylesheet changed; all {out.screens} screens are otherwise identical and now record this program's stylesheet") else print("accepted: {out.screens - out.same} of {out.screens} screens now record this program's")
   out
 }
 
@@ -3616,18 +3798,18 @@ fn accepted(out, why) = if not out.fits or not why.is_missing() then raise("cann
 # no Helix, server or network. Screens are shown in sandboxed frames (no scripts run), so an
 # app's content cannot act; stylesheets are stored once each and referenced by index.
 
-fn shot_of(spec, tree, st, e, problem) = do {
+fn shot_of(spec, tree, st, e, problem, restyled = false) = do {
   css = "{css_with(spec, design_of(spec, st.model, st.design))}{utility_css(view_classes(tree))}"
   at = st.styles.index_of(css)
   styles = if at.is_missing() then st.styles.concat([css]) else st.styles
   reads = st.reads.concat([{call: "view", reads: e.reads}])
-  shot = {events: st.pending, calls: reads, problem: problem, undone: false, drew: true, html: render(tree), style: at ?? (styles.count() - 1), theme: theme_of(spec, st.model)}
+  shot = {events: st.pending, calls: reads, problem: problem, restyled: restyled, undone: false, drew: true, html: render(tree), style: at ?? (styles.count() - 1), theme: theme_of(spec, st.model)}
   {shots: st.shots.concat([shot]), styles: styles}
 }
 
 fn viewer_page(spec, which, recorded, replayed, summary, out, startup) = do {
   same = if recorded.is_missing() or replayed.is_missing() then missing else recorded.get("sha256") == replayed.get("sha256")
-  data = {app: "{spec.title}", summary: summary, ok: out.diverged.is_missing(), startup: startup, same: same, recorded: recorded, replayed: replayed, styles: out.styles, rounds: out.shots}
+  data = {app: "{spec.title}", summary: summary, ok: out.diverged.is_missing() and out.restyled == 0, restyled: out.diverged.is_missing() and out.restyled > 0, startup: startup, same: same, recorded: recorded, replayed: replayed, styles: out.styles, rounds: out.shots}
   # `<` never appears raw inside the script, so no string in the data can close it.
   json = data.to_json().replace("<", "\\u003c")
   title = html_escape("{spec.title} · session")
@@ -3651,9 +3833,26 @@ fn with_classes(rt, tree) = do {
     known = fresh.reduce(rt.known, (d, c) => d.insert(c, true))
     css = utility_css(known.keys())
     # New names that are not utilities change nothing, and nothing is sent.
-    {rt: {...rt, known: known, util: css}, util: if css == rt.util then missing else css}
+    {rt: unset_tokens({...rt, known: known, util: css}, css), util: if css == rt.util then missing else css}
   }
 }
+
+# Under `stylesheet: "none"` the design's tokens are not on the page, but the utilities that
+# name them still read them: `bg-accent` is `var(--accent)`, and the app (or the design system
+# it is built on) defines `--accent`. One that nothing defines draws nothing, silently, so the
+# runtime says so once per name, the first time a page's utilities read it. Checked here and
+# not by `helix check --lint`: the definitions are usually in another module's string (the
+# library's CSS, passed as `style:`), and only the running app has the stylesheet in hand.
+fn unset_tokens(rt, util) = if (rt.get("sheet") ?? "full") != "none" then rt else do {
+  said = rt.get("unset") ?? []
+  read = util.re_find_all("""var\(--[a-z0-9-]+\)""").map((v) => v.replace("var(", "").replace(")", ""))
+  fresh = read.reduce([], (acc, n) => if acc.contains(n) or said.contains(n) or rt.css.contains("{n}:") or util.contains("{n}:") then acc else acc.concat([n]))
+  # The first page's are said after the app's link (`unset_said`), which a supervisor reads first.
+  logged = if fresh.count() == 0 or (rt.get("quiet") ?? false) then false else elog(unset_note(fresh))
+  {...rt, unset: said.concat(fresh)}
+}
+fn unset_note(names) = "stylesheet: \"none\": this page's utilities read {names.map((n) => "`{n}`").join(", ")}, which no stylesheet on it defines; define {if names.count() == 1 then "it" else "them"} in `style:`, or take std.ui's tokens with stylesheet: \"tokens\""
+fn unset_said(rt) = if (rt.get("unset") ?? []).count() == 0 then false else elog(unset_note(rt.unset))
 
 # A subscriber's FIRST frame carries the whole page around the view too — the stylesheet, the
 # title, and which client built it — because after a hot reload all three may have changed
@@ -3754,10 +3953,14 @@ fn adopt(spec, kept) = if kept.is_missing() then spec.init else do {
 # Run an app: `spec` is a record — `title`, `init` (the first model), `update: (model, event) =>
 # model`, `view: (model) => tree`, and optionally `theme: (m) => "dark" | "light"`, `design:` (a
 # `ui.design(…)`, or a function of the model returning one), `subscriptions: (m) => [ui.every(ms,
-# msg), ui.after(ms, msg)]`, `style:` (extra CSS), `port` (8080; the next free one if taken),
-# `open: true` (open the browser), `window: true` (a native window where the build has one). It
-# prints its link and serves until stopped. Test it with `ui.replay(spec, events)`.
-export fn app(spec) = if TAPE == "replay" then replay_session(spec) else do {
+# msg), ui.after(ms, msg), ui.environment(msg)]`, `style:` (extra CSS, unlayered, after std.ui's),
+# `stylesheet: "full" | "tokens" | "none"` (how much of std.ui's own CSS the page gets: all of it,
+# its custom properties only, or only what the page's script needs — for a design system that
+# brings its own look), `port` (8080; the next free one if taken), `open: true` (open the
+# browser), `window: true` (a native window where the build has one). It prints its link and
+# serves until stopped. Test it with `ui.replay(spec, events)`. An unknown `stylesheet:` is
+# refused here, before a port opens or a session replays.
+export fn app(spec) = if stylesheet_of(spec) != "" and TAPE == "replay" then replay_session(spec) else do {
   recording = if TAPE == "record" then session_tape("start", {app: "{spec.title}", init: spec.init}) else false
   generation = dev_generation()
   win = spec.get("window")
@@ -3774,6 +3977,7 @@ export fn app(spec) = if TAPE == "replay" then replay_session(spec) else do {
   if local.is_missing() and built_app() then raise("{spec.title} needs a display to open its window", "a built app runs in its own window; run it in a desktop session.") else if local.is_missing() then serve_tcp(spec, windowed, generation) else do {
     logged = elog("{spec.title} is open in its own window (no port)")
     rt = runtime(spec, 0, generation)
+    noted = unset_said(rt)
     serve(local, spec, {...rt, transport: "window"}, spec.init, (spec.view)(spec.init), [], [], schedule([], subs_of(spec, spec.init), clock_monotonic()))
   }
 }
@@ -3781,8 +3985,8 @@ export fn app(spec) = if TAPE == "replay" then replay_session(spec) else do {
 # What every page of this run shares: the session, the design and its stylesheet, the client.
 fn runtime(spec, port, generation) = do {
   d0 = design_of(spec, spec.init, missing)
-  rt0 = {...session(port), dev: not generation.is_missing(), design: d0, css: css_with(spec, d0), title: "{spec.title}", client: sha256(CLIENT), known: {"": true}, util: ""}
-  with_classes(rt0, (spec.view)(spec.init)).rt
+  rt0 = {...session(port), dev: not generation.is_missing(), design: d0, css: css_with(spec, d0), title: "{spec.title}", client: sha256(CLIENT), known: {"": true}, util: "", sheet: stylesheet_of(spec), quiet: true}
+  {...with_classes(rt0, (spec.view)(spec.init)).rt, quiet: false}
 }
 
 # Served on 127.0.0.1 to a browser, behind the session (see "The session").
@@ -3797,6 +4001,7 @@ fn serve_tcp(spec, windowed, generation) = do {
   url = "http://127.0.0.1:{port}/?token={rt.token}"
   # Under `--watch` the supervisor reads this line and shows the link once, on the first start.
   logged = elog("{spec.title} on {url}")
+  noted = unset_said(rt)
   # A window that could not open (no `desktop` build, no display) leaves the browser: `window:
   # true` opens it there, as `open: true` does. Under `--watch` it opens once, not per reload.
   wants_open = if spec.get("open").is_missing() then false else spec.open

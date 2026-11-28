@@ -19,7 +19,10 @@
 //!
 //! - `{"kind":"start", "app", "helix", "init"}` — the first model, as the app began;
 //! - `{"kind":"event", "event", "effects"}` — one event and what `update` read;
-//! - `{"kind":"view", "effects", "screen"}` — what `view` read, and a hash of the HTML it drew.
+//! - `{"kind":"view", "effects", "screen", "tree", "style"}` — what `view` read, and hashes of
+//!   what it drew: `tree` (the HTML and its theme: the screen's identity), `style` (the
+//!   stylesheet, compared on its own), and `screen` (all three, as Helix recorded before the two
+//!   were split; a session from then has only `screen`, and is compared by it).
 //!
 //! Values are written in a tagged JSON that round-trips Helix's types (an Int stays an Int, a
 //! Tuple a Tuple, a record keeps its field order). A value that cannot be written down — a
@@ -444,10 +447,12 @@ fn program() -> Option<J> {
 /// `session_tape("program")` — this run's `{sha256, modules, args, helix}`, or `missing`.
 /// `session_tape("options")` — `{view, accept}`: whether `helix replay --view/--accept` asked.
 /// `session_tape("viewer", page)` — write the viewer page to the `--view` path; its path.
-/// `session_tape("accept", screens)` — rewrite the session with these screens and this program.
+/// `session_tape("accept", screens)` — rewrite the session with these screens and this program:
+/// each a `{screen, tree, style}` record, or a string (a view that failed, or a `screen` alone).
 /// `session_tape("diverged")` — why the replay went another way, or `missing`.
 /// `session_tape("begin")` — start capturing one step.
-/// `session_tape("event", ev)` / `session_tape("view", screen)` — write the step.
+/// `session_tape("event", ev)` / `session_tape("view", screen)` — write the step; a screen is a
+/// `{screen, tree, style}` record of hashes, or a string (a view that failed).
 /// `session_tape("entries")` — on a replay, every entry, as values (effects left out).
 /// `session_tape("play", i)` — load entry `i`'s effects for the step about to run again.
 /// `session_tape("done")` — end a replayed step; `false` if it left recorded calls unused.
@@ -520,11 +525,13 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
         // `--accept`: this program's screens become the recorded ones. Only the screens and
         // the program: events and effects are what happened, and are kept byte for byte.
         "accept" => {
-            let screens: Vec<String> = match &arg {
-                Value::Array(a) => a.to_values().iter().map(|v| match v {
-                    Value::Str(s) => Ok(s.to_string()),
-                    _ => Err(()),
-                }).collect::<Result<_, _>>().map_err(|()| HelixError::new("`session_tape(\"accept\", screens)` takes the screens as strings", line, col))?,
+            let screens: Vec<Screen> = match &arg {
+                Value::Array(a) => a
+                    .to_values()
+                    .iter()
+                    .map(Screen::of)
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| HelixError::new("`session_tape(\"accept\", screens)` takes the screens as strings or `{screen, tree, style}` records", line, col))?,
                 _ => return Err(HelixError::new("`session_tape(\"accept\", screens)` takes a list of screens", line, col)),
             };
             let path = std::env::var_os("HELIX_REPLAY").ok_or_else(|| HelixError::new("no session to accept (HELIX_REPLAY is not set)", line, col))?;
@@ -539,7 +546,7 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
                 match o.get("kind").and_then(J::as_str) {
                     Some("view") => {
                         if let Some(h) = next.next() {
-                            o.insert("screen".into(), J::String(h));
+                            h.write_into(o);
                         }
                     }
                     Some("start") => {
@@ -589,7 +596,16 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
                 };
                 json!({"kind": "event", "event": encode(&field("event")), "error": encode(&field("error")), "effects": effects})
             } else {
-                json!({"kind": "view", "screen": encode(&arg), "effects": effects})
+                let mut o = Map::new();
+                o.insert("kind".into(), json!("view"));
+                match Screen::of(&arg) {
+                    Some(h) => h.write_into(&mut o),
+                    None => {
+                        o.insert("screen".into(), encode(&arg));
+                    }
+                }
+                o.insert("effects".into(), J::Array(effects));
+                J::Object(o)
             };
             write_line(&entry).map_err(io)?;
             Ok(Value::Unit)
@@ -675,6 +691,50 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
             _ => true,
         }))),
         other => Err(HelixError::new(format!("`session_tape` has no operation `{other}`"), line, col)),
+    }
+}
+
+/// One recorded screen: the hash of everything it was drawn from (`screen`, what every Helix
+/// has recorded and compared), and, from this Helix on, its tree-and-theme and its stylesheet
+/// apart (`tree`, `style`), so a replay can tell a changed look from a changed screen.
+struct Screen {
+    screen: String,
+    split: Option<(String, String)>,
+}
+
+impl Screen {
+    /// A screen as std.ui hands it over: a `{screen, tree, style}` record of hash strings, or a
+    /// string (a view that failed, written as its error).
+    fn of(v: &Value) -> Option<Screen> {
+        match v {
+            Value::Str(s) => Some(Screen { screen: s.to_string(), split: None }),
+            Value::Record(r) => {
+                let field = |name: &str| {
+                    r.iter().find(|(k, _)| k.as_str() == name).and_then(|(_, v)| match v {
+                        Value::Str(s) => Some(s.to_string()),
+                        _ => None,
+                    })
+                };
+                Some(Screen { screen: field("screen")?, split: Some((field("tree")?, field("style")?)) })
+            }
+            _ => None,
+        }
+    }
+
+    /// Set this screen's fields on a `view` entry. A screen with no `tree` and `style` (a view
+    /// that failed) leaves none behind from the one it replaces.
+    fn write_into(self, o: &mut Map<String, J>) {
+        o.insert("screen".into(), J::String(self.screen));
+        match self.split {
+            Some((tree, style)) => {
+                o.insert("tree".into(), J::String(tree));
+                o.insert("style".into(), J::String(style));
+            }
+            None => {
+                o.remove("tree");
+                o.remove("style");
+            }
+        }
     }
 }
 

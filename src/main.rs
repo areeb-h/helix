@@ -2832,6 +2832,9 @@ fn replay_corpus(exe: &std::path::Path, app: &str, sessions: &[std::path::PathBu
     });
     let results = results.into_inner().unwrap_or_default();
     let mut failed = 0usize;
+    // Sessions whose screens all came out the same, drawn with another stylesheet: they fail
+    // the gate like any visible change, and are counted apart so a restyle reads as one.
+    let mut restyled = 0usize;
     // The source pointer under a replay's error is into std.ui, not the app: it says nothing
     // about this session.
     let pointer = |l: &str| {
@@ -2850,7 +2853,14 @@ fn replay_corpus(exe: &std::path::Path, app: &str, sessions: &[std::path::PathBu
             }
         } else {
             failed += 1;
-            println!("FAIL  {name}");
+            // Read from the replay's own error line (its source pointer quotes std.ui's code).
+            let style_only = text.lines().any(|l| l.starts_with("error: ") && l.contains(": only the stylesheet changed — "));
+            if style_only {
+                restyled += 1;
+                println!("STYLE {name}  (every screen identical; the stylesheet changed)");
+            } else {
+                println!("FAIL  {name}");
+            }
             for l in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("wrote the session viewer") && !pointer(l)).take(8) {
                 println!("      {l}");
             }
@@ -2864,7 +2874,12 @@ fn replay_corpus(exe: &std::path::Path, app: &str, sessions: &[std::path::PathBu
         println!("\n{n} session{} {}", if n == 1 { "" } else { "s" }, if accept { "checked: each records this program's screens" } else { "replayed: every screen identical" });
         ExitCode::SUCCESS
     } else {
-        println!("\n{failed} of {n} sessions differ from their recording");
+        let styles = match restyled {
+            0 => String::new(),
+            k if k == failed => format!(" — only in their stylesheet, every screen otherwise identical (`--accept` takes {})", if k == 1 { "it" } else { "them" }),
+            k => format!(" ({k} only in their stylesheet)"),
+        };
+        println!("\n{failed} of {n} sessions differ from their recording{styles}");
         ExitCode::FAILURE
     }
 }

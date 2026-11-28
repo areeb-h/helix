@@ -2,7 +2,7 @@ exit: 0
 --- stdout ---
 true
 <button class="btn primary" data-click="save" data-value="7" data-value-type="number" aria-label="Save the draft">Save</button>
-<input checked="" data-row-id="r1" type="checkbox" value="on">
+<input data-row-id="r1" type="checkbox" checked="" value="on">
 <a href="https://example.org" target="_blank">out</a>
 <a href="about:blank#blocked">still inert</a>
 <div data-key="k1" data-enter="fade" data-layout="true" data-drag="moved" data-drag-axis="x"></div>

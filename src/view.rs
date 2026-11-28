@@ -192,6 +192,52 @@ fn guard(tag: &str, attrs: &mut [(String, String)], line: usize, col: usize) -> 
     Ok(())
 }
 
+/// The `data-*` names the runtime itself reads (the page's script, its stylesheet, and the
+/// page's root): each with what sets it. A `data:` prop or a markup `data-…` attribute may not
+/// use one, or a variant name could become an event wire (`data-click`) or a dialog's state.
+const RUNTIME_DATA: &[(&str, &str)] = &[
+    ("key", "the `key` prop"), ("click", "the `click` prop"), ("value", "the `value` prop"), ("value-type", "the `value` prop"),
+    ("input", "the `input` prop"), ("change", "the `change` prop"), ("submit", "the `submit` prop"), ("dismiss", "the `dismiss` prop"),
+    ("scroll", "the `scroll` prop"), ("enter", "the `enter` prop"), ("exit", "the `exit` prop"), ("layout", "the `layout` prop"),
+    ("share", "the `share` prop"), ("dblclick", "the `dblclick` prop"), ("contextmenu", "the `contextmenu` prop"),
+    ("keydown", "the `keydown` prop"), ("shortcuts", "the `shortcuts` prop"), ("reveal", "the `reveal` prop"), ("copy", "the `copy` prop"),
+    ("drag", "the `drag` prop"), ("drag-axis", "the `drag_axis` prop"), ("drag-commit", "the `drag_commit` prop"),
+    ("drag-handle", "the `handle` prop"), ("reorder", "the `reorder` prop"), ("reorder-group", "the `reorder_group` prop"),
+    ("resize", "the `resize` prop"), ("drop", "the `drop` prop"),
+    ("modal", "`ui.dialog`"), ("open", "`ui.dialog`"), ("carousel", "`ui.carousel`"), ("scroll-target", "`ui.carousel`"),
+    ("scroll-step", "`ui.carousel`"), ("scroll-index", "`ui.carousel`"),
+    ("theme", "the runtime, from the app's `theme:`"), ("effects", "the runtime, from the design's `effects`"),
+    ("perf", "the runtime"), ("transport", "the runtime"), ("client", "the runtime"), ("version", "the runtime"), ("gesture", "the runtime"),
+];
+
+/// Why `data-<name>` cannot be a view's own data attribute, with what to write instead; `None`
+/// when it can. `written` is the key as the view wrote it (`row_id`, or markup's `row-id`). A
+/// name is lower-case ASCII letters, digits and `-`, starting with a letter: nothing a browser
+/// would fold to another name, and nothing the runtime reads ([`RUNTIME_DATA`]). Markup's
+/// `data-…` attributes are checked by this same function (src/parser.rs), so the two agree.
+pub(crate) fn data_name_problem(name: &str, written: &str) -> Option<(String, String)> {
+    if let Some((_, by)) = RUNTIME_DATA.iter().find(|(n, _)| *n == name) {
+        return Some((
+            format!("`data-{name}` is one of the runtime's own attributes (set by {by}), so a view's `data` cannot set it"),
+            "use that instead, or give a design system's own state a name of its own (`data: {state: \"open\"}`).".to_string(),
+        ));
+    }
+    let plain = name.starts_with(|c: char| c.is_ascii_lowercase())
+        && !name.ends_with('-')
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if plain {
+        return None;
+    }
+    let lower: String = written.chars().flat_map(|c| if c.is_ascii_uppercase() { vec!['_', c.to_ascii_lowercase()] } else { vec![c] }).collect();
+    let why = if written.chars().any(|c| c.is_ascii_uppercase()) && written.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        let snake = lower.trim_start_matches('_').replace('-', "_");
+        format!("a data attribute's name is lower case: `{snake}` in a record, `data-{}` in markup", snake.replace('_', "-"))
+    } else {
+        "a data attribute's name is lower-case letters, digits and `-` (`_` in a record), starting with a letter".to_string()
+    };
+    Some((format!("`{written}` cannot name a data attribute: {why}"), "e.g. `data: {variant: \"primary\", row_id: 7}`, or `data-variant=\"primary\"` in markup.".to_string()))
+}
+
 fn shape_err(what: &str, line: usize, col: usize) -> HelixError {
     HelixError::new(format!("a view node must be an element record {{tag, props, children}} or text; {what}"), line, col)
         .hint("build views with `ui.el(tag, props, children)` and `ui.text(s)`.")
@@ -295,6 +341,33 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
             if !matches!(v, Value::Missing) {
                 attrs.push((format!("aria-{}", k.replace('_', "-")), text_of(&v, line, col)?));
             }
+        }
+    }
+    // `data` is a record of the element's own `data-*` attributes, for a design system's
+    // variants and states: `{variant: "primary", size: "sm"}` is `data-variant="primary"
+    // data-size="sm"` (`_` becomes `-`). The runtime's own hooks are `data-*` attributes too
+    // (`data-click` is an event wire), so a name is checked before it is written: one of the
+    // runtime's is refused with the prop that sets it, and anything but a plain lower-case name
+    // is refused — a variant taken from data can never become a hook.
+    if let Some(data) = props.get("data") {
+        let Some(fields) = pairs(&data) else {
+            return Err(HelixError::new(format!("`data` is a record of attributes, like `{{variant: \"primary\"}}`, not {}", crate::value::with_article(data.type_name())), line, col));
+        };
+        for (k, v) in fields {
+            let name = k.replace('_', "-");
+            if let Some((why, hint)) = data_name_problem(&name, &k) {
+                return Err(HelixError::new(why, line, col).hint(hint));
+            }
+            let text = match &v {
+                Value::Missing => continue,
+                Value::Str(s) => s.as_str().to_string(),
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) => shown(&v, line, col)?,
+                other => {
+                    return Err(HelixError::new(format!("`data-{name}` is text, a number or a Bool, not {}", crate::value::with_article(other.type_name())), line, col)
+                        .hint("a data attribute holds one word or number a stylesheet can match: `data: {variant: \"primary\"}`."));
+                }
+            };
+            attrs.push((format!("data-{name}"), text));
         }
     }
     // `style` is a record of CSS properties (`border_radius` is `border-radius`), and
