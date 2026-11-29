@@ -1,0 +1,17 @@
+# The v0.16.0 release notes' ERROR claims: the cells whose answer is a refusal. One per line:
+#
+#   <substring the diagnostic must contain>	<program>
+#
+# Tab-separated, `#` comments ignored. Each program must exit NON-ZERO and its stderr must
+# contain the substring. Each program is ONE line.
+#
+# Most of this release's refusals exist only where a program cannot be run from here: an embedded
+# app's `listen`, `read_int`, `url` dependency, grant hints and second ceiling (`tests/embed.rs`), and
+# the Python bridge's column it cannot hold (`tests/cli.rs`, a python build). The claims program's
+# header names each test.
+
+# --- Added: "the new `host_link()` builtin" takes nothing: `host_link()`.
+`host_link` takes	print(host_link(1))
+# --- Fixed (Windows paths): "Nothing changes on Linux or macOS." The `-->` line names the file by
+# --- its own path, as before: `…/e.helix:1:…`, not a verbatim form.
+/e.helix:1:	print(1 +)

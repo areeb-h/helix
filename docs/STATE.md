@@ -11,6 +11,19 @@ dated by the release they describe).
 
 ## Released
 
+- **v0.16.0** — tag `v0.16.0`, release commit 2026-11-29. Helix is a library and the `helix`
+  executable a client of it (ADR 0069 step 2), every process-wide state is audited and an
+  embedded runtime reads no environment (step 3, `scripts/process-state.py` in the gate), and
+  `helix::embed` runs an app inside a native shell's own process, with no port and no child
+  process, under exactly the authority its host grants (step 4, docs/embedding.md). The JIT
+  generates native code on every released target — x86-64 and AArch64 Linux and macOS, x86-64
+  Windows, the static musl build — each held to it on real hardware by CI's `jit-platforms`
+  job. An unannotated numeric helper called with an Int now reaches the JIT through its all-Int
+  reading, and `helix jit-explain` lists each function's readings. The Python bridge carries a
+  frame of either DataFrame engine exactly, and CI builds and runs it, with hash-pinned
+  packages. On Windows an error names its file as `C:\…`, not `\\?\C:\…`. Release
+  notes run as a program before the tag: 22 value claims and 2 refusals. See CHANGELOG.md for
+  the full list.
 - **v0.15.0** — tag `v0.15.0`, release commit 2026-11-29. `for` loops and `+=` (ADR 0066
   phase 1), as notation for the `reduce` they stand for. The black box tapes the whole
   program — `main`'s startup, write methods, each call's arguments, which program ran — and
@@ -107,8 +120,8 @@ carries one has to be cut as `minor` by hand. This cycle is one.
 
 ## In flight for the next release
 
-Nothing yet: everything that was on `main` since v0.14.0 is in v0.15.0. After the tag,
-`scripts/post-release.sh 0.15.0` re-arms the tree and reopens CHANGELOG.md's "Unreleased".
+Nothing yet: everything that was on `main` since v0.15.0 is in v0.16.0. After the tag,
+`scripts/post-release.sh 0.16.0` re-arms the tree and reopens CHANGELOG.md's "Unreleased".
 
 ## What landed in v0.12.0
 
