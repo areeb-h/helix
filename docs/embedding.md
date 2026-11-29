@@ -18,6 +18,12 @@ helix = { path = "../helix", default-features = false, features = ["mobile"] }
 panic = "unwind"
 ```
 
+The host's build flags reach Helix's dependencies too. Until Helix takes `curve25519-dalek`
+5.1.0 (RUSTSEC-2026-0620, due 2026-12-06 under the tree's 7-day crate cooldown), do not build an
+x86-64 host with `-C target-cpu=native` on AVX-512 hardware, `target-feature=+avx512ifma`, or
+`--cfg curve25519_dalek_backend="avx512"`: those select the backend with the bug. Arm builds
+(every phone) and Helix's own release builds are unaffected.
+
 ```rust
 use std::sync::mpsc;
 use std::time::Duration;
