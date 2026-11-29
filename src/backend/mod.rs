@@ -67,18 +67,24 @@ pub enum ColData {
     /// and hands them over as they are, where `IntOpt` costs the engine another pass to pull
     /// the two apart. An invalid slot holds `0`.
     ///
-    /// (These three shapes have ONE reader filling them so far, PostgreSQL's, so a build
-    /// without that feature constructs none — which is what the narrowed `allow`s say. Every
-    /// engine reads them in every build.)
-    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    /// (These three shapes have TWO producers so far, PostgreSQL's reader and the Python
+    /// bridge, so a build with neither feature constructs none — which is what the narrowed
+    /// `allow`s say. Every engine reads them in every build.)
+    #[cfg_attr(not(any(feature = "postgres", feature = "python")), allow(dead_code))]
     IntValid(Vec<i64>, Vec<bool>),
     /// The same for floats; an invalid slot holds `0.0`.
-    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "postgres", feature = "python")), allow(dead_code))]
     FloatValid(Vec<f64>, Vec<bool>),
     /// Text interned as it arrived (see [`strbuild`]): one allocation per DISTINCT value, where
     /// `StrOpt` is one per cell that the engine then hashes and mostly throws away.
-    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "postgres", feature = "python")), allow(dead_code))]
     StrBuilt(strbuild::StrBuilder),
+    /// A column with NO value in it, of this many rows: the native engine's `Null` column and
+    /// polars' `Null` dtype — a column whose type nothing determined (every cell `missing`).
+    /// Only the Python bridge, which carries a frame between the two engines, builds one; a
+    /// reader always knows its column's type.
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
+    Null(usize),
 }
 
 /// Build an eager DataFrame from backend-agnostic [`ColData`] columns, routing any

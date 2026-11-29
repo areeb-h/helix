@@ -396,6 +396,18 @@
 - **The selected command-palette row failed contrast.** Its footnote text was drawn at 85%
   opacity on the accent colour, under 4.5:1; it is full strength now (the icon keeps the
   softer look, which needs only 3:1). Found by a newer axe-core in CI.
+- **The Python bridge refused the frames its own build makes.** `--features python` is a build
+  with both DataFrame engines, where the native one answers, and the bridge handed Python only a
+  polars frame: `examples/python/dataframe.helix` stopped at its first hand-off with "the Python
+  bridge requires the Polars DataFrame backend". A frame of either engine now crosses exactly —
+  `Int`/`Float`/`Bool`/`String` and an all-missing column become polars `Int64`/`Float64`/
+  `Boolean`/`String`/`Null` with the same values and nulls (NaN stays a value, -0.0 its sign) —
+  and `to_dataframe` brings a Python frame back onto the engine the run uses, not always polars.
+  A Python column no Helix frame can hold exactly (`Date`, `UInt64`, …) is an error naming the
+  column and the cast that fixes it; narrower integers and `Float32` widen, losing nothing.
+  The python build no longer changes engine to make this work (ADR 0033, Stage 4 correction).
+  CI's python job builds and runs now, where it only type-checked: the python tests with pinned
+  `polars` and `numpy` (a missing package fails rather than skips) and the example itself.
 - **A numeric helper called with an Int fell off the JIT.** `fn f(x) = x * x * 0.5 + x` read
   its parameter as a Float (the `0.5` says so) and got only that specialization, so
   `range(n).reduce(0.0, (acc, i) => acc + f(i))` — an Int counter — was never offered to the

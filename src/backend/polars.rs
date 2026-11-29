@@ -69,6 +69,16 @@ pub fn build_frame(
     line: usize,
     col: usize,
 ) -> Result<Df, HelixError> {
+    build_df(columns, line, col).map(from_polars_df)
+}
+
+/// The eager polars `DataFrame` for backend-agnostic columns — [`build_frame`] before it is
+/// wrapped, and what the Python bridge hands across.
+fn build_df(
+    columns: Vec<(String, super::ColData)>,
+    line: usize,
+    col: usize,
+) -> Result<DataFrame, HelixError> {
     use super::ColData;
     let cols: Vec<Column> = columns
         .into_iter()
@@ -102,27 +112,146 @@ pub fn build_frame(
                         .collect();
                     Column::new(n, cells)
                 }
+                ColData::Null(len) => Column::full_null(n, len, &DataType::Null),
             }
         })
         .collect();
-    let df = DataFrame::new_infer_height(cols)
-        .map_err(|e| HelixError::new(format!("could not build the table: {e}"), line, col))?;
+    DataFrame::new_infer_height(cols)
+        .map_err(|e| HelixError::new(format!("could not build the table: {e}"), line, col))
+}
+
+/// The eager polars `DataFrame` the Python bridge hands to Python's `polars` (pyo3-polars
+/// moves its Arrow buffers across; it does not re-serialize the values).
+///
+/// EITHER ENGINE'S FRAME. The native engine answers every DataFrame builtin in a build with
+/// both (ADR 0033 Stage 4), and `--features python` is such a build, so the frames a program
+/// makes are native ones. This used to accept only a polars frame and refuse the rest with
+/// "the Python bridge requires the Polars DataFrame backend" — which made the bridge's own
+/// example fail in the build it documents. A native frame is converted exactly: its columns
+/// are `Int`/`Float`/`Bool`/`String`/`Null` with validity alongside, and each becomes the
+/// polars column of that dtype with the same values and the same nulls (a `NaN` stays a
+/// value, a missing cell is a null). That is a copy into Arrow buffers — the one copy on the
+/// way out; the frame a polars-engine run makes still crosses without one.
+#[cfg(feature = "python")]
+pub fn to_python_df(h: &Df, line: usize, col: usize) -> Result<DataFrame, HelixError> {
+    if let Some(pf) = h.as_any().downcast_ref::<PolarsFrame>() {
+        return pf.lf.clone().collect().map_err(|e| {
+            HelixError::new(format!("failed to materialize the DataFrame for Python: {e}"), line, col)
+        });
+    }
+    #[cfg(feature = "native-df")]
+    if let Some(cols) = super::native::export_columns(h, line, col) {
+        return build_df(cols?, line, col);
+    }
+    // Every engine this build has is handled above; a frame of any other kind cannot exist.
+    Err(HelixError::new("this DataFrame's engine has no Python conversion", line, col))
+}
+
+/// A Python `polars.DataFrame` (pyo3-polars has already brought its Arrow buffers across) as
+/// a Helix frame of the engine this run answers with: the NATIVE one unless
+/// `HELIX_DF_ENGINE=polars` asked for the oracle, exactly as every other constructor routes.
+/// Wrapping it as a polars frame regardless — what this did — gave a native run one frame on
+/// the other engine: different arithmetic semantics on the way back in, and a join with any
+/// frame the program made itself refused as cross-engine.
+#[cfg(feature = "python")]
+pub fn from_python_df(df: DataFrame, line: usize, col: usize) -> Result<Df, HelixError> {
+    #[cfg(feature = "native-df")]
+    if !super::polars_selected() {
+        return super::native::build_frame(export_coldata(&df, line, col)?, line, col);
+    }
+    #[cfg(not(feature = "native-df"))]
+    let _ = (line, col); // a polars-only build has one engine, and nothing to convert
     Ok(from_polars_df(df))
 }
 
-/// Extract the underlying `LazyFrame` from a handle, for the Python bridge (which
-/// hands Arrow buffers to `polars.DataFrame`). Errors if the active backend isn't
-/// Polars — the bridge is Polars/Arrow-specific by construction.
-#[cfg(feature = "python")]
-pub fn as_lazyframe(h: &Df, line: usize, col: usize) -> Result<LazyFrame, HelixError> {
-    match h.as_any().downcast_ref::<PolarsFrame>() {
-        Some(pf) => Ok(pf.lf.clone()),
-        None => Err(HelixError::new(
-            "the Python bridge requires the Polars DataFrame backend",
+/// A polars frame's columns as [`super::ColData`], EXACTLY, or an error naming the column that
+/// cannot be and what to do about it.
+///
+/// What a Helix frame holds is `Int` (i64), `Float` (f64), `Bool`, `String` and an all-missing
+/// `Null` column, each with nulls. Polars' `Int64`/`Float64`/`Boolean`/`String`/`Null` are
+/// those. The narrower integers (`Int8`..`Int32`, `UInt8`..`UInt32`) and `Float32` WIDEN with
+/// no value changing — every one of their values is an i64 / f64 — so they are taken, as the
+/// `Int` / `Float` they are in Helix (they come back out as `Int64` / `Float64`). Anything else
+/// would change a value or invent a meaning (`UInt64` above i64::MAX, a `Date`'s epoch days
+/// read as a number, a `Categorical`'s codes) and is refused; the user converts it in Python,
+/// where the choice of meaning belongs.
+#[cfg(all(feature = "python", feature = "native-df"))]
+fn export_coldata(
+    df: &DataFrame,
+    line: usize,
+    col: usize,
+) -> Result<Vec<(String, super::ColData)>, HelixError> {
+    use super::ColData;
+    if df.width() == 0 && df.height() > 0 {
+        return Err(HelixError::new(
+            format!("a polars frame with {} rows and no columns has no Helix equivalent", df.height()),
             line,
             col,
-        )),
+        )
+        .hint("a Helix DataFrame's row count is its columns' length; add a column in Python first"));
     }
+    let cast_err = |name: &str, e: PolarsError| {
+        HelixError::new(format!("could not read column `{name}` from Python: {e}"), line, col)
+    };
+    let mut out = Vec::with_capacity(df.width());
+    for c in df.columns() {
+        let name = c.name().to_string();
+        let s = c.as_materialized_series();
+        let data = match s.dtype() {
+            DataType::Int64 | DataType::Int32 | DataType::Int16 | DataType::Int8
+            | DataType::UInt32 | DataType::UInt16 | DataType::UInt8 => {
+                let s = s.cast(&DataType::Int64).map_err(|e| cast_err(&name, e))?;
+                let ca = s.i64().map_err(|e| cast_err(&name, e))?;
+                let (vals, valid) = ca.iter().map(|v| (v.unwrap_or(0), v.is_some())).unzip();
+                ColData::IntValid(vals, valid)
+            }
+            DataType::Float64 | DataType::Float32 => {
+                let s = s.cast(&DataType::Float64).map_err(|e| cast_err(&name, e))?;
+                let ca = s.f64().map_err(|e| cast_err(&name, e))?;
+                let (vals, valid) = ca.iter().map(|v| (v.unwrap_or(0.0), v.is_some())).unzip();
+                ColData::FloatValid(vals, valid)
+            }
+            DataType::Boolean => {
+                let ca = s.bool().map_err(|e| cast_err(&name, e))?;
+                let (vals, valid) = ca.iter().map(|v| (v.unwrap_or(false), v.is_some())).unzip();
+                ColData::BoolValid(vals, valid)
+            }
+            DataType::String => {
+                let ca = s.str().map_err(|e| cast_err(&name, e))?;
+                let mut b = super::strbuild::StrBuilder::with_capacity(ca.len());
+                for v in ca.iter() {
+                    match v {
+                        Some(t) => b.push_str(t),
+                        None => b.push_missing(),
+                    }
+                }
+                ColData::StrBuilt(b)
+            }
+            DataType::Null => ColData::Null(s.len()),
+            other => {
+                // The cast to suggest: the one that keeps every value, where there is one.
+                let to = match other {
+                    DataType::UInt64 | DataType::Int128 | DataType::UInt128 => "pl.Int64",
+                    _ => "pl.String",
+                };
+                return Err(HelixError::new(
+                    format!(
+                        "column `{name}` from Python is `{other}`, which a Helix DataFrame cannot \
+                         hold exactly (its columns are Int, Float, Bool and String)"
+                    ),
+                    line,
+                    col,
+                )
+                .hint(format!(
+                    "convert it in Python before `to_dataframe`, choosing what it should mean, \
+                     e.g. `df.with_columns(pl.col(\"{name}\").cast({to}))`; a cast that cannot \
+                     keep a value fails rather than changing it"
+                )));
+            }
+        };
+        out.push((name, data));
+    }
+    Ok(out)
 }
 
 /// Marks an error Helix itself raised from inside a polars UDF, so it comes back

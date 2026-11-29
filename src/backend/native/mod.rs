@@ -319,6 +319,24 @@ impl NativeFrame {
     }
 }
 
+/// A NATIVE frame's columns as backend-agnostic [`ColData`], in order and exactly (see
+/// [`Col::to_coldata`]), or `None` when `h` is not a native frame. Decodes any column not yet
+/// decoded — the bridge hands Python the whole frame, so that is the honest cost.
+#[cfg(feature = "python")]
+pub fn export_columns(
+    h: &Df,
+    line: usize,
+    col: usize,
+) -> Option<Result<Vec<(String, ColData)>, HelixError>> {
+    let nf = h.as_any().downcast_ref::<NativeFrame>()?;
+    Some(
+        nf.cols
+            .iter()
+            .map(|(n, lc)| lc.get(line, col).map(|c| (n.clone(), c.to_coldata())))
+            .collect(),
+    )
+}
+
 /// Build an eager native frame from backend-agnostic reader columns.
 pub fn build_frame(
     columns: Vec<(String, ColData)>,
