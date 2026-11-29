@@ -107,6 +107,7 @@ mod module;
 mod namespace;
 mod net;
 mod parser;
+mod pathshow;
 mod pkg;
 mod python;
 mod registry;

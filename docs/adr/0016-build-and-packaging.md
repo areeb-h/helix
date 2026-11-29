@@ -22,6 +22,9 @@ Three facts shaped the design:
   ([rust#117220](https://github.com/rust-lang/rust/issues/117220)) does not apply.
 - The **Cranelift JIT is gated to x86_64-linux** (`src/jit.rs`); elsewhere the bytecode
   VM runs everything. The JIT is the branchy, hot code PGO most rewards.
+  *(True when this was decided. Since 2026-11 the JIT generates native code on every
+  released target — `jit::target_supported` — so the VM-only training run below is no
+  longer what the non-Linux builds mostly execute.)*
 - A Rust `#[global_allocator]` overrides only Rust allocations; it does not interpose
   libc `malloc` or CPython's allocators, so a custom allocator composes safely with the
   embedded-CPython `python` feature (mimalloc's `override` feature stays off).

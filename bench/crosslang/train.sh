@@ -18,8 +18,9 @@ python3 gen_data.py "$@"   # writes data/big.csv, data/big.vcf (stdlib only, no 
 for w in b1_scalar b2_pipeline b3_groupby b4_matmul b5_stats b6_vcf b7_inverse; do
   echo "train: $w"
   "$HELIX" run "$w.helix" >/dev/null
-  # Also profile the VM-only path (the JIT is x86_64-linux-only; the VM runs everywhere
-  # and is the fallback the instrumented build must also optimize).
+  # Also profile the VM-only path (the VM runs everywhere, and is what runs where the JIT
+  # has no native code or the system refuses executable memory — the fallback the
+  # instrumented build must also optimize).
   HELIX_NOJIT=1 "$HELIX" run "$w.helix" >/dev/null
 done
 echo "training complete"

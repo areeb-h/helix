@@ -302,8 +302,13 @@ pub(super) fn a_source_path(name: &str, args: Vec<Value>, line: usize, col: usiz
         }
         // `line` is the GLOBAL line in the flattened program, which is exactly what
         // identifies the module it came from.
-        let dir = crate::module::file_of_line(line)
-            .and_then(|f| std::path::Path::new(&f).parent().map(|d| d.to_path_buf()));
+        // The module's canonical path, as it is shown (`C:\proj`, not `\\?\C:\proj`, where
+        // that names the same directory): the answer is a string the program prints and
+        // builds on, and `dir + "/data.csv"` is not a path under a verbatim prefix, which
+        // takes `/` literally. A path that must stay verbatim (see `pathshow`) stays so.
+        let dir = crate::module::file_of_line(line).and_then(|f| {
+            std::path::Path::new(crate::pathshow::shown_str(&f).as_ref()).parent().map(|d| d.to_path_buf())
+        });
         let Some(dir) = dir else {
             return Err(HelixError::new(
                 "`source_path` needs a source file to resolve against",
@@ -510,7 +515,12 @@ pub(super) fn a_has_feature(
         "default" => cfg!(feature = "default"),
         "desktop" => cfg!(feature = "desktop"),
         "http" => cfg!(feature = "http"),
-        "jit" => cfg!(feature = "jit"),
+        // The one feature that also depends on the TARGET: the Cranelift code is compiled
+        // into every `jit` build, but it generates native code only where
+        // `jit::target_supported` says the result may be called. Answering `true` on a
+        // target with no codegen was a claim about speed the build could not keep. Still a
+        // compile-time constant, and the same on all three engines.
+        "jit" => cfg!(feature = "jit") && crate::jit::target_supported(),
         "managed" => cfg!(feature = "managed"),
         "mimalloc" => cfg!(feature = "mimalloc"),
         "mobile" => cfg!(feature = "mobile"),

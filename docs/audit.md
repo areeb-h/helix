@@ -41,6 +41,26 @@ layer. Every finding below is fixed and regression-tested unless marked otherwis
    undefined behaviour on Windows, macOS, and aarch64. Fix: the JIT is gated to
    x86-64 Linux and forces `CallConv::SystemV` explicitly; elsewhere it declines and
    the VM runs everything.
+
+   > **Corrected 2026-11-26.** That fix was sound and too narrow, and its second half
+   > was the wrong way round. The ISA default was never the hazard: Cranelift derives it
+   > from the target triple, and on every target it IS the platform's C convention —
+   > which is what `extern "C"` names there. *Forcing* System V is what made the code
+   > wrong off x86-64 Linux, so the gate had to keep the JIT off on four of the five
+   > released targets (both macOS builds, AArch64 Linux, Windows), and most developer
+   > laptops ran every kernel in the bytecode loop. The JIT now declares every function
+   > with the target's own C convention and is on for x86-64 and AArch64 Linux and
+   > macOS and for x86-64 Windows (`jit::target_supported`); anything else still
+   > declines. What the old gate was implicitly protecting is now checked rather than
+   > avoided: `make_module` compares Cranelift's convention with an independent
+   > per-target table and declines on a mismatch; every runner type in `jit/ffi.rs`
+   > is driven against generated code on each platform
+   > (`runner_types_match_on_this_target`); stack probes are on; the rounding libcalls
+   > an old x86-64 CPU needs are registered instead of looked up; an operating system
+   > that refuses executable memory, or an AArch64 Linux without `membarrier`, turns
+   > the JIT off instead of crashing; and CI's `jit-platforms` job fails on any of the
+   > five targets where native code is not generated. See
+   > [execution-engine.md](execution-engine.md#where-the-jit-runs).
 7. **Float division by zero** (JIT `fdiv` returns inf versus the interpreter's
    error). Fixed first by excluding `/` from JIT eligibility, then by a poison out-param
    that re-ran the bytecode loop to raise; resolved for good by ADR 0048 (2026-09-07):

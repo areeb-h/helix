@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::HelixError;
+use crate::pathshow::ShowPath;
 
 /// `helix.toml` — the hand-edited manifest.
 ///
@@ -101,7 +102,7 @@ impl Capabilities {
             }
             Err(err(format!(
                 "`capabilities.{key}` in `{}` is \"{v}\", which is not a grant",
-                path.display()
+                path.shown()
             ))
             .hint(format!(
                 "the values are {}. Scoped paths and host:port arrive with cap-std \
@@ -294,7 +295,7 @@ impl Manifest {
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(err(format!("could not read `{}`: {e}", path.display()))),
+            Err(e) => return Err(err(format!("could not read `{}`: {e}", path.shown()))),
         };
         let m: Manifest = toml::from_str(&text).map_err(|e| {
             let d = err(format!("invalid `helix.toml`: {e}"));
@@ -328,7 +329,7 @@ impl Manifest {
         if !is_helix_identifier(&self.package.name) {
             return Err(err(format!(
                 "`name` in `{}` must be a Helix identifier, got \"{}\"",
-                path.display(),
+                path.shown(),
                 self.package.name
             ))
             .hint(
@@ -343,7 +344,7 @@ impl Manifest {
             return Err(err(format!(
                 "`version` in `{}` must be MAJOR.MINOR.PATCH, optionally with the \
                  `-dev` marker (e.g. \"0.1.0\", \"0.2.0-dev\"), got \"{}\"",
-                path.display(),
+                path.shown(),
                 self.package.version
             )));
         }
@@ -353,7 +354,7 @@ impl Manifest {
                 return Err(err(format!(
                     "`helix` in `{}` must be a minimum version, `\">=X.Y.Z\"` or \
                      `\"X.Y.Z\"` (optionally `X.Y.Z-dev`), got \"{req}\"",
-                    path.display()
+                    path.shown()
                 )));
             };
             // THE CRATE'S OWN VERSION IS A BUILD-TIME FACT, NOT USER INPUT. This was an
@@ -369,7 +370,7 @@ impl Manifest {
                 return Err(err(format!(
                     "this project requires Helix >= {want}, and this binary is {cur_str} \
                      (declared in `{}`)",
-                    path.display()
+                    path.shown()
                 ))
                 .hint(
                     "upgrade from https://github.com/areeb-h/helix/releases — one clear \
@@ -389,7 +390,7 @@ impl Lockfile {
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(err(format!("could not read `{}`: {e}", path.display()))),
+            Err(e) => return Err(err(format!("could not read `{}`: {e}", path.shown()))),
         };
         toml::from_str(&text).map(Some).map_err(|e| err(format!("invalid `helix.lock`: {e}")))
     }
@@ -404,7 +405,7 @@ impl Lockfile {
              dependency by content hash for reproducible builds.\n\n{body}"
         );
         std::fs::write(&path, text)
-            .map_err(|e| err(format!("could not write `{}`: {e}", path.display())))
+            .map_err(|e| err(format!("could not write `{}`: {e}", path.shown())))
     }
 }
 
@@ -583,7 +584,7 @@ pub fn hash_tree(dir: &Path) -> Result<String, HelixError> {
         hasher.update(rel.to_string_lossy().replace('\\', "/").as_bytes());
         hasher.update([0]);
         let bytes = std::fs::read(f)
-            .map_err(|e| err(format!("could not read `{}`: {e}", f.display())))?;
+            .map_err(|e| err(format!("could not read `{}`: {e}", f.shown())))?;
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
     }
@@ -592,7 +593,7 @@ pub fn hash_tree(dir: &Path) -> Result<String, HelixError> {
 
 fn collect_package_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), HelixError> {
     let entries = std::fs::read_dir(dir)
-        .map_err(|e| err(format!("could not read directory `{}`: {e}", dir.display())))?;
+        .map_err(|e| err(format!("could not read directory `{}`: {e}", dir.shown())))?;
     for entry in entries {
         let entry = entry.map_err(|e| err(format!("could not read a directory entry: {e}")))?;
         if entry.file_name().to_string_lossy().starts_with('.') {
@@ -603,7 +604,7 @@ fn collect_package_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Helix
         // its own ancestor and loop forever) nor a file whose bytes are the package's.
         let ft = entry
             .file_type()
-            .map_err(|e| err(format!("could not inspect `{}`: {e}", entry.path().display())))?;
+            .map_err(|e| err(format!("could not inspect `{}`: {e}", entry.path().shown())))?;
         if ft.is_dir() {
             collect_package_files(&entry.path(), out)?;
         } else if ft.is_file() {
@@ -777,7 +778,7 @@ fn extract_tarball(bytes: &[u8], dest: &Path) -> Result<(), String> {
             || kind.is_block_special()
             || kind.is_fifo()
         {
-            let path = entry.path().map(|p| p.display().to_string()).unwrap_or_default();
+            let path = entry.path().map(|p| p.shown().to_string()).unwrap_or_default();
             return Err(format!(
                 "tarball entry `{path}` is a {kind:?}; only regular files and directories \
                  are allowed in a package"
@@ -973,7 +974,7 @@ pub fn add_dependency(
             {
                 return Err(err(format!(
                     "`{}` calls itself `{}`, but it is being added as `{name}`",
-                    target.display(),
+                    target.shown(),
                     m.package.name
                 ))
                 .hint(format!(

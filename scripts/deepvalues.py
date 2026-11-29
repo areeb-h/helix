@@ -110,7 +110,9 @@ OPS = [
     ("frequencies", "print([v, w].frequencies().count())", DATA, "ok"),
     ("count-where", "print([v, w].count_where((x) => x == w))", ALL, "ok"),
     ("to-json", "print(v.to_json().length())", DATA, "ok"),
-    ("write-json", 'print([v].write_json("/dev/null"))', DATA, "ok"),
+    # `@OUT@` is a fresh file in the harness's own temp directory (see `out_path`), so a
+    # writer is tested the same way on every platform: `/dev/null` is not a path on Windows.
+    ("write-json", 'print([v].write_json(@OUT@))', DATA, "ok"),
     ("json-roundtrip", "print(v.to_json().parse_json() == v)", {"array", "pair", "record"}, "error"),
     ("dict-value", 'print(dict().insert("a", v) == dict().insert("a", w))', ALL, "ok"),
     ("record-field", "print({a: v}.a == w)", ALL, "ok"),
@@ -132,7 +134,7 @@ OPS = [
     ("to-table", "print([{a: v}].to_table().length() > 0)", DATA, "ok"),
     ("to-markdown", "print([{a: v}].to_markdown().length() > 0)", DATA, "ok"),
     ("to-html", "print([{a: v}].to_html().length() > 0)", DATA, "ok"),
-    ("write-csv", 'print([{a: v}].write_csv("/dev/null"))', DATA, "ok"),
+    ("write-csv", 'print([{a: v}].write_csv(@OUT@))', DATA, "ok"),
 ]
 
 
@@ -149,6 +151,30 @@ def programs(depth):
                 expect = SHARED_EXPECT.get(name, expect)
             out.append(("%s/%s" % (shape, name), src, expect))
     return out
+
+
+def helix_string(text):
+    """`text` as a Helix string literal: a Windows path's backslashes are escapes there, and
+    a brace would start an interpolation."""
+    for ch in '\\"{}':
+        text = text.replace(ch, "\\" + ch)
+    return '"%s"' % text
+
+
+def out_path(tmp, name):
+    """The file a writer program writes: fresh (nothing there before the run), inside `tmp`."""
+    return os.path.join(tmp, name.replace("/", "__") + ".out")
+
+
+def write_program(tmp, name, src):
+    """Write program `name` into `tmp` with its `@OUT@` filled in; its path."""
+    path = os.path.join(tmp, name.replace("/", "__") + ".helix")
+    out = out_path(tmp, name)
+    if os.path.exists(out):
+        os.remove(out)
+    with open(path, "w", newline="\n") as fh:
+        fh.write(src.replace("@OUT@", helix_string(out)))
+    return path
 
 
 def run_one(binary, path, stack_mb, timeout, extra):
@@ -207,7 +233,7 @@ def selftest(binary, tmp, stack_mb, timeout):
 
     # One real run end to end, so the harness itself (paths, env, decoding) is exercised.
     path = os.path.join(tmp, "selftest.helix")
-    with open(path, "w") as fh:
+    with open(path, "w", newline="\n") as fh:
         fh.write(programs(1000)[0][1])
     res = {e: run_one(binary, path, stack_mb, timeout, extra) for e, extra in ENGINES}
     check("a real shallow program passes every oracle", judge("real", "ok", res) == [])
@@ -233,6 +259,8 @@ def main():
             print("== %s (expect %s)\n%s" % (name, expect, src))
         return 0
     binary = os.path.abspath(args.bin)
+    if os.name == "nt" and not binary.lower().endswith(".exe"):
+        binary += ".exe"
     if not os.access(binary, os.X_OK):
         print("deepvalues: no binary at %s (build with `cargo build --profile gate`)" % binary)
         return 2
@@ -246,9 +274,7 @@ def main():
 
         def work(item):
             name, src, expect = item
-            path = os.path.join(tmp, name.replace("/", "__") + ".helix")
-            with open(path, "w") as fh:
-                fh.write(src)
+            path = write_program(tmp, name, src)
             res = {e: run_one(binary, path, args.stack_mb, args.timeout, extra) for e, extra in ENGINES}
             return name, judge(name, expect, res), max(r[3] for r in res.values())
 

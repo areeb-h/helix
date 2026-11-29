@@ -88,10 +88,12 @@ Two natural models:
    query in one binary, no Python layer).
 2. **Function runtime** — a custom-runtime handler that runs a `.helix` script per event.
 
-Note: the Cranelift JIT emits executable memory and is x86_64-Linux-only; some
-serverless sandboxes restrict that (W^X). The bytecode **VM** (`HELIX_NOJIT=1`) is the
-universal fallback and remains fast, so run on the VM where the sandbox or architecture
-(e.g. arm64) precludes the JIT. Since v0.4.0 the JIT is also a build-time gate (cargo
+Note: the Cranelift JIT emits executable memory, which some serverless sandboxes restrict
+(W^X). Where the system refuses it — or, on arm64 Linux, where the sandbox filters the
+`membarrier` system call — Helix notices, generates no native code and runs everything on
+the bytecode **VM**; `helix jit-explain` says so. The VM is the universal fallback and
+remains fast, and `HELIX_NOJIT=1` selects it explicitly. The JIT runs on x86-64 and arm64
+Linux and macOS and on x86-64 Windows. Since v0.4.0 the JIT is also a build-time gate (cargo
 feature `jit`, on by default): a binary built without it carries no codegen at all and
 runs identical bytecode on the VM.
 

@@ -37,11 +37,14 @@ pub fn build(
     fused_kernels: &[crate::bytecode::FusedKernel],
     scan_loops: &[crate::bytecode::ReduceLoop],
 ) -> Option<Jit> {
-    // The native call transmutes Cranelift output to `extern "C"`, which matches
-    // the convention we force (SystemV) only on x86-64 Linux. On every other
-    // target, decline to JIT and let the VM run everything — correct, just not
-    // native. (This is the conservative fix for the ABI-soundness hazard.)
-    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+    // The native call transmutes Cranelift output to `extern "C"`, so native code may
+    // exist only on a target where the convention we generate IS that one and the rest
+    // of what `crate::jit::target_supported` lists has been established. On every other
+    // target, decline to JIT and let the VM run everything — correct, just not native.
+    // Likewise where the machine cannot publish code, or once the operating system has
+    // refused executable memory in this process (`Backend`): it will refuse again, and
+    // compiling first would be work thrown away.
+    if crate::jit::backend() != crate::jit::Backend::Ready {
         return None;
     }
 
@@ -63,7 +66,10 @@ pub fn build(
         return None;
     }
 
-    let mut module = make_module()?;
+    let Some(mut module) = make_module() else {
+        crate::jit::note_setup_failed();
+        return None;
+    };
     let host = HostFns::declare(&mut module)?;
     let mut compiled: Vec<(String, NumKind, FuncId, usize)> = Vec::new();
 
@@ -88,8 +94,8 @@ pub fn build(
         for f in &funcs {
             if int_eligible.contains(f.name) {
                 let mut sig = module.make_signature();
-                // Force SystemV to match the `extern "C"` transmute on x86-64 Linux.
-                sig.call_conv = CallConv::SystemV;
+                // The target's C convention, to match the `extern "C"` transmute (`c_abi`).
+                sig.call_conv = c_abi(&module);
                 for _ in f.params {
                     sig.params.push(AbiParam::new(kind.cl_type()));
                 }
@@ -107,7 +113,7 @@ pub fn build(
             if !int_eligible.contains(f.name) {
                 continue;
             }
-            ctx.func.signature.call_conv = CallConv::SystemV;
+            ctx.func.signature.call_conv = c_abi(&module);
             for _ in f.params {
                 ctx.func.signature.params.push(AbiParam::new(kind.cl_type()));
             }
@@ -191,7 +197,7 @@ pub fn build(
                 let nparams = f.params.len();
                 let total = nparams + caps.len();
                 let mut sig = module.make_signature();
-                sig.call_conv = CallConv::SystemV;
+                sig.call_conv = c_abi(&module);
                 for _ in 0..total {
                     sig.params.push(AbiParam::new(kind.cl_type()));
                 }
@@ -200,7 +206,7 @@ pub fn build(
                     .declare_function(&format!("{fname}$caploop"), Linkage::Local, &sig)
                     .ok()?;
 
-                ctx.func.signature.call_conv = CallConv::SystemV;
+                ctx.func.signature.call_conv = c_abi(&module);
                 for _ in 0..total {
                     ctx.func.signature.params.push(AbiParam::new(kind.cl_type()));
                 }
@@ -301,7 +307,7 @@ pub fn build(
                 // arity user slots + the trailing poison-pointer slot (see [`MixedFn`]).
                 let n_slots = f.params.len() + 1;
                 let mut sig = module.make_signature();
-                sig.call_conv = CallConv::SystemV;
+                sig.call_conv = c_abi(&module);
                 for _ in 0..n_slots {
                     sig.params.push(AbiParam::new(I64));
                 }
@@ -327,7 +333,7 @@ pub fn build(
         for (f, r, mask, param_kinds, ret_kind) in mixed_defs {
             let id = mixed_ids[f.name][r];
             let n_slots = f.params.len() + 1;
-            ctx.func.signature.call_conv = CallConv::SystemV;
+            ctx.func.signature.call_conv = c_abi(&module);
             for _ in 0..n_slots {
                 ctx.func.signature.params.push(AbiParam::new(I64));
             }
@@ -439,7 +445,7 @@ pub fn build(
             // its `init` and returns its result as `f64` (the i64 counter is still i64).
             let float = rl.bodies.len() == 1 && rl.float;
             let mut sig = module.make_signature();
-            sig.call_conv = CallConv::SystemV;
+            sig.call_conv = c_abi(&module);
             sig.params.push(AbiParam::new(I64)); // start
             sig.params.push(AbiParam::new(I64)); // end
             sig.params.push(AbiParam::new(if float { F64 } else { I64 })); // init (f64) / acc_ptr
@@ -591,7 +597,7 @@ pub fn build(
                 continue;
             }
             let mut sig = module.make_signature();
-            sig.call_conv = CallConv::SystemV;
+            sig.call_conv = c_abi(&module);
             for _ in 0..5 {
                 sig.params.push(AbiParam::new(I64)); // start, end, init, dst, caps
             }
@@ -632,7 +638,15 @@ pub fn build(
     {
         return None;
     }
-    module.finalize_definitions().ok()?;
+    // Relocate, then turn the code pages from read-write to read-execute. The only way
+    // this fails is the operating system refusing that last step (a hardened-runtime macOS
+    // app without an entitlement for it, SELinux `execmem`, a Windows process that prohibits
+    // dynamic code). That is the system's decision and Helix does not work around it: no
+    // native code, the VM runs everything, and `jit-explain` says why.
+    if module.finalize_definitions().is_err() {
+        crate::jit::note_os_refused_executable_memory();
+        return None;
+    }
 
     let mut by_name: HashMap<String, NativeFn> = HashMap::new();
     for (name, kind, id, arity) in compiled {
@@ -805,7 +819,7 @@ fn define_fused_kernels(
             }
         }
         let mut sig = module.make_signature();
-        sig.call_conv = CallConv::SystemV;
+        sig.call_conv = c_abi(module);
         sig.params.push(AbiParam::new(I64)); // src pointer / range start
         sig.params.push(AbiParam::new(I64)); // length / range end
         sig.params.push(AbiParam::new(if float_reduce { F64 } else { I64 })); // init (f64 for a float reduce)
@@ -995,7 +1009,7 @@ fn define_array_kernels(
             continue;
         }
         let mut sig = module.make_signature();
-        sig.call_conv = CallConv::SystemV;
+        sig.call_conv = c_abi(module);
         for _ in 0..3 {
             sig.params.push(AbiParam::new(I64)); // src, dst, len (pointers + length: i64)
         }
@@ -1041,7 +1055,7 @@ struct HostFns {
 impl HostFns {
     fn declare(module: &mut JITModule) -> Option<HostFns> {
         let mut sig1 = module.make_signature();
-        sig1.call_conv = CallConv::SystemV;
+        sig1.call_conv = c_abi(module);
         sig1.params.push(AbiParam::new(F64));
         sig1.returns.push(AbiParam::new(F64));
         let mut unary: HashMap<&'static str, FuncId> = HashMap::new();
@@ -1050,7 +1064,7 @@ impl HostFns {
             unary.insert(name, id);
         }
         let mut sig2 = module.make_signature();
-        sig2.call_conv = CallConv::SystemV;
+        sig2.call_conv = c_abi(module);
         sig2.params.push(AbiParam::new(F64));
         sig2.params.push(AbiParam::new(F64));
         sig2.returns.push(AbiParam::new(F64));
@@ -1083,6 +1097,63 @@ impl HostFns {
     }
 }
 
+/// The calling convention `extern "C"` names on this target, or `None` where the JIT is
+/// off. Written out per target rather than read from Cranelift, so it is an INDEPENDENT
+/// statement of what the transmutes in `jit/ffi.rs` assume: `make_module` compares
+/// Cranelift's own answer against it and declines on a mismatch, and a unit test holds it
+/// equal to `crate::jit::target_supported`.
+///
+/// - x86-64 Linux and macOS, AArch64 Linux: the System V psABI / AAPCS64.
+/// - AArch64 macOS: Apple's variant of AAPCS64 (it differs in how arguments on the STACK
+///   are packed and in who extends narrow integers; the runners pass at most seven
+///   64-bit values, all in registers, so neither rule is ever exercised).
+/// - x86-64 Windows: the x64 convention (four register slots shared by position between
+///   integer and float arguments, 32 bytes of shadow space, the rest on the stack).
+fn extern_c_call_conv() -> Option<CallConv> {
+    if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
+        Some(CallConv::WindowsFastcall)
+    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        Some(CallConv::AppleAarch64)
+    } else if cfg!(any(
+        all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")),
+        all(target_arch = "aarch64", target_os = "linux"),
+    )) {
+        Some(CallConv::SystemV)
+    } else {
+        None
+    }
+}
+
+/// The convention every generated function and every host import is declared with: the
+/// target's C convention, which is what the `extern "C"` types in `jit/ffi.rs` name.
+/// `make_module` has already checked it against [`extern_c_call_conv`].
+fn c_abi(module: &JITModule) -> CallConv {
+    module.isa().default_call_conv()
+}
+
+/// The rounding functions Cranelift calls instead of emitting an instruction, on an x86-64
+/// CPU without SSE4.1 (`roundsd`); every AArch64 CPU has the instructions. Registered by
+/// name so the JIT never has to find `floor` in the process by `dlsym` — a lookup that
+/// fails in a statically linked binary, and cranelift-jit panics on an unresolved libcall.
+/// They are the same `f64` operations the interpreter applies, and exact, so a kernel and
+/// the interpreter agree bit for bit either way.
+extern "C" fn jit_libcall_ceil(x: f64) -> f64 {
+    x.ceil()
+}
+extern "C" fn jit_libcall_floor(x: f64) -> f64 {
+    x.floor()
+}
+extern "C" fn jit_libcall_trunc(x: f64) -> f64 {
+    x.trunc()
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    /// Test-only: build the next modules on this thread as an x86-64 CPU without SSE4.1
+    /// would, so the rounders go through the registered libcalls.
+    pub(crate) static TEST_NO_SSE41: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn make_module() -> Option<JITModule> {
     let mut flag_builder = settings::builder();
     flag_builder.set("use_colocated_libcalls", "false").ok()?;
@@ -1091,14 +1162,42 @@ fn make_module() -> Option<JITModule> {
     // strength reduction, branch/alias opts). Default is "none"; this is a free
     // codegen-quality win, paid once at compile time.
     flag_builder.set("opt_level", "speed").ok()?;
+    // A frame larger than a page touches each page it spans, in order, before using it,
+    // so it cannot step over the guard page below the stack: on Windows that page is how
+    // the stack grows at all, and everywhere it is what turns an overflow into a fault
+    // instead of a write into whatever lies beyond. Inline probes need no runtime
+    // function, and a frame under a page (every kernel seen so far) emits nothing.
+    flag_builder.set("enable_probestack", "true").ok()?;
+    flag_builder.set("probestack_strategy", "inline").ok()?;
     let isa_builder = cranelift_native::builder().ok()?;
+    #[cfg(all(test, target_arch = "x86_64"))]
+    let isa_builder = {
+        let mut b = isa_builder;
+        if TEST_NO_SSE41.with(|c| c.get()) {
+            for flag in ["has_sse41", "has_sse42", "has_avx", "has_avx2", "has_fma"] {
+                b.set(flag, "false").ok()?;
+            }
+        }
+        b
+    };
     let isa = isa_builder.finish(settings::Flags::new(flag_builder)).ok()?;
+    // The transmutes in `jit/ffi.rs` are sound only if this is the target's C convention.
+    // It is derived from the target triple, so a mismatch would be a Cranelift or
+    // target-lexicon change — and then the answer is no native code, not undefined behaviour.
+    if Some(isa.default_call_conv()) != extern_c_call_conv() {
+        return None;
+    }
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     // The host functions kernels call by name (`HostFns`): the transcendentals and `**`.
     for (name, f) in crate::jit::JIT_HOST_UNARY {
         builder.symbol(format!("jit_host_{name}"), *f as usize as *const u8);
     }
     builder.symbol("jit_host_pow", crate::jit::jit_host_pow as *const () as *const u8);
+    // The libcalls a rounder can become (see `jit_libcall_floor`), under the names
+    // `default_libcall_names` gives them.
+    builder.symbol("ceil", jit_libcall_ceil as *const () as *const u8);
+    builder.symbol("floor", jit_libcall_floor as *const () as *const u8);
+    builder.symbol("trunc", jit_libcall_trunc as *const () as *const u8);
     Some(JITModule::new(builder))
 }
 
@@ -1125,7 +1224,7 @@ fn define_scan_loop<'a>(
     rl: &'a crate::bytecode::ReduceLoop,
     fn_ids: &HashMap<&'a str, FuncId>,
 ) -> Option<()> {
-    ctx.func.signature.call_conv = CallConv::SystemV;
+    ctx.func.signature.call_conv = c_abi(module);
     for _ in 0..5 {
         ctx.func.signature.params.push(AbiParam::new(I64));
     }
@@ -1243,7 +1342,7 @@ fn define_reduce_loop(
     // one field the compiler set, so they cannot drift — which is what makes it safe to widen
     // the predicate to cover calls, whose callee bodies the VM cannot even see.
     let needs_poison = float_scalar && !has_caps && rl.raises;
-    ctx.func.signature.call_conv = CallConv::SystemV;
+    ctx.func.signature.call_conv = c_abi(module);
     ctx.func.signature.params.push(AbiParam::new(I64)); // start
     ctx.func.signature.params.push(AbiParam::new(I64)); // end
     ctx.func.signature.params.push(AbiParam::new(third_ty)); // scalar: init; tuple: acc_ptr (i64)
@@ -1622,7 +1721,7 @@ fn define_array_kernel<'a>(
     // it `Float`; they differ in the ANALYSIS that admitted the body and the marshal that
     // enters the kernel.
     let promote_caps = value_scalars || float_caps;
-    ctx.func.signature.call_conv = CallConv::SystemV;
+    ctx.func.signature.call_conv = c_abi(module);
     for _ in 0..3 {
         ctx.func.signature.params.push(AbiParam::new(I64)); // src, dst, len
     }
@@ -1924,7 +2023,7 @@ fn define_fused_kernel<'a>(
     // The Int-source twin reads i64 elements into the f64 fold.
     let elem_ty = if float_sink && !int_src { F64 } else { I64 }; // Float-array element
 
-    ctx.func.signature.call_conv = CallConv::SystemV;
+    ctx.func.signature.call_conv = c_abi(module);
     ctx.func.signature.params.push(AbiParam::new(I64)); // src pointer / range start
     ctx.func.signature.params.push(AbiParam::new(I64)); // length / range end
     ctx.func.signature.params.push(AbiParam::new(acc_ty)); // init (f64 for a float reduce)
@@ -3940,5 +4039,45 @@ impl NumKind {
             NumKind::Int => I64,
             NumKind::Float => F64,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two statements of "where the JIT is on" agree: the public gate, and the table of
+    /// what `extern "C"` means per target that `make_module` checks Cranelift against. A
+    /// target added to one and not the other would either decline for no reason or — the
+    /// case this exists for — generate code under a convention nobody wrote down.
+    #[test]
+    fn the_target_gate_and_the_convention_table_name_the_same_targets() {
+        assert_eq!(crate::jit::target_supported(), extern_c_call_conv().is_some());
+    }
+
+    /// On a supported target the module builds, and the convention every function is
+    /// declared with is the one `extern "C"` means here — the claim the transmutes in
+    /// `jit/ffi.rs` rest on, read back from the module that will be used.
+    #[test]
+    fn generated_code_uses_this_targets_c_convention() {
+        if !crate::jit::target_supported() {
+            assert!(build(&[], &[], &[], &[], &[], &[], &[]).is_none());
+            return;
+        }
+        let module = make_module().expect("the JIT module builds on a supported target");
+        assert_eq!(Some(c_abi(&module)), extern_c_call_conv());
+        assert_eq!(module.make_signature().call_conv, c_abi(&module));
+        // Nothing may bring System V back on a target where it is not the C convention.
+        if cfg!(windows) {
+            assert_eq!(c_abi(&module), CallConv::WindowsFastcall);
+        }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(c_abi(&module), CallConv::AppleAarch64);
+        }
+        // A frame larger than a page must not step over the guard page.
+        let flags = module.isa().flags();
+        assert!(flags.enable_probestack(), "stack probes are off");
+        assert_eq!(flags.probestack_strategy(), settings::ProbestackStrategy::Inline);
+        assert!(flags.enable_verifier(), "the Cranelift verifier is off");
     }
 }

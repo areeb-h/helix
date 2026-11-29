@@ -348,7 +348,9 @@ fn build_with(
         if let Some(prev) = seen.insert(sp.key.as_str(), sp.filename.as_str()) {
             return Err(mkerr(format!(
                 "two modules would be stored under the same name `{}` in the bundle:\n  {}\n  {}",
-                sp.key, prev, sp.filename
+                sp.key,
+                crate::pathshow::shown_str(prev),
+                crate::pathshow::shown_str(&sp.filename)
             ))
             .hint(
                 "a package dependency and a project file resolved to the same import path. \

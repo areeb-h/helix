@@ -156,6 +156,57 @@ Five pieces worth knowing about:
   times is a pattern, so it is written down as a rule: **a gate has to be sabotaged once
   to prove it can fail.** Add the check, then break the thing it watches and confirm the
   build goes red. An untested gate is a claim, not a check.
+- **The JIT on every released target** (CI job `jit-platforms`): x86-64 and AArch64 Linux,
+  x86-64 and AArch64 macOS, x86-64 Windows, and the static musl build of x86-64 Linux, on
+  GitHub's hosted runners — real hardware, because the calling convention, the way
+  executable memory is mapped, how a static binary finds a function and what a CPU does
+  with a division or a NaN cannot be checked from one machine. Each leg builds once and
+  then runs, in this order, and no leg skips a step without the reason written beside it
+  in the workflow:
+
+  1. `scripts/jitlive.py` — **native code is generated here, or the leg fails.** Falling
+     off the JIT is silent (same answers, slower), so every check after this one would
+     pass on a platform where the JIT never produced an instruction; that is how it stayed
+     off on four of the five targets with every gate green. It requires
+     `has_feature("jit")`, `jit-explain --json` reporting `live` with all seven kernel
+     sites and three whole functions of a fixed program compiled, and the pinned answer
+     on all three engines. `--selftest` runs first and is the sabotage built in: the same
+     check against the same binary with `HELIX_NOJIT=1` must be rejected, and so must
+     six reports that are each wrong in one way.
+  2. The JIT's Rust tests (`cargo test --lib -- vm::tests:: jit:: …`): the
+     differential fuzzers, which assert the JIT engaged, and
+     `runner_types_match_on_this_target`, which drives every `extern "C"` runner type in
+     `src/jit/ffi.rs` against generated code with arguments only the right order and
+     class satisfy, then fails by name on any runner no program reached. Its programs are
+     `tests/corpus/jit_runner_abi.helix`, so the corpus test pins their output too. A
+     test filter that matches nothing passes, so the step then requires the tests it
+     exists for by name in the log. Then the CLI tests named `jit`, on every leg (the two
+     tests in `tests/cli.rs` that make symbolic links are `cfg(unix)`, so the file builds
+     on Windows).
+  3. `scripts/engineparity.py` over the examples and `tests/corpus`: exit status, stdout
+     and stderr byte-identical on the three engines, every corpus program printing exactly
+     its `.expected` golden (so a negative fixture fails the way its golden says), and
+     every example succeeding on all three. Three identical failures are not agreement:
+     an example may fail only where the script's `ALLOWED_TO_FAIL` names it for that
+     platform, with the reason, and must still agree there (no platform names one). A
+     golden holds the program's path as `<src>`, so it is the same on every platform: an
+     error on Windows names `C:\proj\x.helix`, never the verbatim `\\?\C:\…` form
+     (`src/pathshow.rs`). `vmparity.sh` itself runs on the Unix legs.
+  4. `scripts/opfuzz.py` and `scripts/deepvalues.py`, as below.
+  5. On macOS, the binary signed ad hoc with the hardened runtime: the JIT must work or
+     decline cleanly (`jitlive.py --allow-refused`), never crash — the state a notarized
+     app built with `helix build --app` is in. On Linux, `jitlive.py --simulate-refusal`:
+     the kernel is told to refuse write-then-execute memory (`PR_SET_MDWE`, Linux 6.3+)
+     and the JIT MUST decline cleanly; a kernel without the switch fails the step (and
+     the CLI test that runs it), since nothing would have been checked.
+
+  `macos-15-intel` is the last Intel macOS image GitHub hosts. When it is retired, x86-64
+  macOS has no leg and its release binary is unverified again; write that here, do not
+  just delete the row.
+
+  Not sabotaged on the other platforms before it was written — there was no hardware
+  to do it on — so the first run of this job is that experiment, and step 1's selftest is
+  what stands in for it on every later run.
 - **Certified answers** (`examples/statistics/nist.helix`): every other gate here compares
   Helix against itself — engine against engine, backend against backend, a release against
   an earlier one — and so can only prove consistency. This one compares it against answers

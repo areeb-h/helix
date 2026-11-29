@@ -91,7 +91,8 @@ if [ "$QUICK" = "1" ]; then
       src/fold/*) echo "fold" ;;
       src/view.rs|std/ui.helix|src/style.rs|src/style_palette.rs|src/uidocs.rs) echo "ui_ view app markup style" ;;
       src/serve.rs|src/http.rs|src/net.rs|src/localnet.rs|src/cookiejar.rs) echo "http serve" ;;
-      src/vm.rs|src/vm/*|src/bytecode.rs|src/bytecode/*|src/interp.rs|src/interp/*|src/jit.rs|src/jit/*|src/value.rs|tests/corpus/*) echo "engine corpus" ;;
+      src/jit.rs|src/jit/*) echo "engine corpus jit" ;;
+      src/vm.rs|src/vm/*|src/bytecode.rs|src/bytecode/*|src/interp.rs|src/interp/*|src/value.rs|tests/corpus/*) echo "engine corpus" ;;
       src/docs.rs|src/syntaxdocs.rs|src/apisearch.rs|src/envdocs.rs|docs/reference.md) echo "describe doc search reference" ;;
       src/fmt.rs) echo "fmt format" ;;
       src/emit_rust.rs) echo "emit rust" ;;
@@ -103,7 +104,7 @@ if [ "$QUICK" = "1" ]; then
       src/python.rs|src/managed.rs) echo "python" ;;
       src/tape.rs|src/devwatch.rs) echo "replay watch" ;;
       src/bundle.rs|src/hbc.rs|src/appbuild.rs) echo "build bundle" ;;
-      src/jitexplain.rs) echo "explain" ;;
+      src/jitexplain.rs|scripts/jitlive.py) echo "explain jit" ;;
     esac
   }
   WORDS=()
@@ -245,6 +246,16 @@ if [ ! -x "$BIN" ]; then cargo build "${TEST_ARGS[@]}" >/dev/null 2>&1 || rc=1; 
 # gate even once the script itself started exiting non-zero. `checkall` one phase below
 # always had it; this line did not.
 BIN="$BIN" bash scripts/vmparity.sh 2>&1 | tail -2 || rc=1
+
+# NATIVE CODE IS GENERATED HERE, or the parity above compared the VM with itself. Falling
+# off the JIT is silent, so nothing else in this gate can tell a working JIT from one that
+# declined everything; this fails unless `jit-explain` reports known kernels compiled, and
+# its selftest fails unless the same check rejects the binary with the JIT switched off.
+# Under 2 s. (On a target the JIT does not generate code for, this phase fails: that is
+# the truth about the gate on that machine, not a bug in it.)
+log "jitlive (native code is generated; the check can fail)"
+python3 scripts/jitlive.py --bin "$BIN" --selftest 2>&1 | tail -1 || rc=1
+python3 scripts/jitlive.py --bin "$BIN" 2>&1 | tail -1 || rc=1
 
 # Everything above RUNS its programs, so none of it covers a `bench/` program that needs
 # a generated fixture before it will start — which is how nine of them rotted against
