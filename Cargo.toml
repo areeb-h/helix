@@ -6,6 +6,12 @@ rust-version = "1.96"
 description = "Helix — a modern scientific programming language."
 license = "MIT"
 
+# The language and its runtime (ADR 0069 D2). The executable below is its command line.
+[lib]
+path = "src/lib.rs"
+# Doc comments here hold Helix, not Rust, so their code blocks are not doctests.
+doctest = false
+
 [[bin]]
 name = "helix"
 path = "src/main.rs"

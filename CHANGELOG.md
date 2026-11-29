@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed
+
+- **Helix is a library, and the `helix` executable a client of it** (ADR 0069 step 2). The
+  language, the runtime, std.ui and the backends are the crate's library target; `src/main.rs`
+  keeps the process (allocator, panic hook, SIGPIPE, thread pool) and the command line, and the
+  commands are `helix::cli`, the only public module and not a stable API. Nothing a program or
+  a command does changed; the unit tests run through `cargo test --lib`, and the stripped binary
+  is within 0.1% of its size before (docs/adr/0069-an-embeddable-runtime.md, "As implemented").
+
 ### Fixed
 
 - **The Python bridge refused the frames its own build makes.** `--features python` is a build

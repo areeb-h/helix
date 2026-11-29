@@ -1,7 +1,8 @@
 # ADR 0069 — Helix as an embeddable runtime, with a versioned frame protocol
 
 - **Status:** Proposed — the plan for the Helix side of mobile apps ([areeb-h/rust-mobile]),
-  in five steps, each with its own exit criterion. Step 1 (D1) is done on the Helix side.
+  in five steps, each with its own exit criterion. Step 1 (D1) is done on the Helix side;
+  step 2 (D2) is done.
 - **Date:** 2026-11-28
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -192,7 +193,7 @@ the same channel; a release build has no listener for it.
 | Step | What | Exit criterion |
 |---|---|---|
 | 1 | D1: `docs/frames.md`, `v` on every frame, the conformance test, the published fixture | every frame of the stopwatch, gallery and file-manager sessions passes the checker on three engines; the page script and rust-mobile's renderer accept `v: 1` — **done on the Helix side (2026-11-28):** `docs/frames.md`; `v: 1` on every frame; the page script refuses an unknown version or operation; `tests/frames/check.rs` and the three apps' wire tests in `tests/cli.rs`; `tests/frames/stopwatch.frames.jsonl`. rust-mobile's renderer accepts `v: 1` today (it ignores fields it does not know); refusing other versions is its change (see "As implemented") |
-| 2 | D2: `src/lib.rs`; `main.rs` a client of it | the gate passes unchanged; binary size within 1% |
+| 2 | D2: `src/lib.rs`; `main.rs` a client of it | the gate passes unchanged; binary size within 1% — **done (2026-11-29):** the module tree is the library's, `main.rs` is the process and the command line, the commands are `helix::cli`; the gate passes with every test it ran (the unit tests now through `--lib`); stripped size +0.08% (default, `gate`) and −0.02% (`mobile`, `release`) (see "As implemented") |
 | 3 | D5: the audit, and each piece per-runtime or proven shareable | the audit table in this ADR; a test that a second `start` is refused |
 | 4 | D3 + D4 + D6: `helix::embed` | a Rust integration test drives the stopwatch through `embed` and receives the same frames, byte for byte, that the SSE path sends for the same events; an embedded app with `Grants::none()` is refused `read_text`, `http_get`, `run` by name; a session recorded through `Config::record` replays with `helix replay` |
 | 5 | rust-mobile links the library (its repo) | the Helix child process and its port are gone; tap → paint and cold start measured against today's table |
@@ -282,6 +283,86 @@ Step 1 (D1), where the decision above left a choice open:
   theme, acks and title before the operations); and point its frame tests at Helix's
   `tests/frames/stopwatch.frames.jsonl`. It may also keep the hash of the sheet it parsed and
   skip a frame's `css`/`util` whose `css_hash`/`util_hash` is the same.
+
+Step 2 (D2), where the decision above left a choice open:
+
+- **The split.** `src/lib.rs` declares every module `main.rs` declared, unchanged (the `bio`,
+  `gff`, `sam` and `vcf` stubs of a build without `bio` included), plus two:
+  - *Runtime* — the library, crate-private: everything that was a module, and `src/run.rs`, the
+    pipeline every way of running a program shares, taken out of `main.rs` unchanged
+    (`run_source`, `run_file_capture`, `Entry`, `run_archive_capture`, `run_file_capture_args`:
+    load, bind argv to `fn main`, tape, run; `run_program`: check, fold, UFCS, engine;
+    `render_err`, `strip_mangling`). A shard worker of `listen(port, shards)` (`serve.rs`)
+    re-runs a program through it, so it could not stay on the CLI's side: the runtime would
+    have depended on the command line.
+  - *Commands* — `src/cli.rs`, `pub mod cli`: the rest of what was `main.rs` (`git show -B -M`
+    shows it as the rename it is), the command bodies, the REPL front end, `helix test`'s runner,
+    the linter, `replay`, `describe`, `build`. They stay in the library because each is built on
+    internals (the AST, the checker, the registry, the docs tables, the module loader): keeping
+    them in the executable's crate would have made those internals `pub`, which is the accident
+    D2 exists to prevent. The modules only the commands reach — `apisearch` (with `envdocs`
+    and `syntaxdocs`), `bundle` (with `appbuild`), `doctest`, `emit_rust`, `fmt`, `hbc`,
+    `jitexplain`, `managed` — are still declared at the root: moving them under `cli` would
+    have changed every path to them for no reader's benefit, and a host's linker drops what
+    nothing calls. `climain` (binding a command line to `fn main`) is the runtime's, reached
+    from `run.rs`, since a host passes arguments too (D3's `Config::args`).
+  - *Executable* — `src/main.rs`: what belongs to a process and is chosen by whoever owns it,
+    never by a library — the global allocator and mimalloc's options (`purge_delay`,
+    `purge_decommits`), SIGPIPE's disposition, the panic hook, `HELIX_THREADS` (rayon's global
+    pool), the last flush of stdout — and the command line: which command the arguments name,
+    and the help text. **A host chooses its own allocator**: the library sets no
+    `#[global_allocator]` in any build, and the `mimalloc` feature only gives the executable
+    one. The same holds for the panic hook and SIGPIPE, which a library has no business setting
+    in someone else's process.
+- **The public surface is `helix::cli` and nothing else**, documented in `src/lib.rs` as not a
+  stable API and not for hosts. It is 25 functions, each the executable's view of one command
+  (`fn(&[String]) -> ExitCode` and the like, no internal type in any signature). Seven of them
+  are small entry points named for what `main.rs` asks, where it had reached into an internal
+  module: `check_engine_selection`, `install_authority_from_env` (the CLI's env-driven
+  authority, ADR 0021), `run_built_program` (a `helix build` artifact's program),
+  `run_new`/`run_add`/`run_sync`/`run_verify` (`pkg`). So the Risks table's "one module,
+  `helix::embed`, is public" will be two when step 4 lands, and step 4 decides whether `cli`
+  then goes `#[doc(hidden)]`. Note that `install_authority_from_env` is reachable by a host
+  today; until step 4 the only safe answer is that nothing but `main.rs` calls `helix::cli`.
+- **Unsafe.** Helix is not `#![forbid(unsafe_code)]` and was not before: the JIT's runners, the
+  SIMD kernels, two socket options in `pg`, and `main.rs`'s mimalloc options and SIGPIPE are
+  `unsafe`, each block with its `// SAFETY:` (docs/memory-safety.md). The package's lints
+  (`unsafe_op_in_unsafe_fn = "deny"`, clippy's `undocumented_unsafe_blocks = "deny"`) are
+  `[lints]` in Cargo.toml, so they apply to both crate roots without a line in either. D2's
+  "`unsafe` stays forbidden" therefore means what the embedding API needs: no new `unsafe`, and
+  a safe API; it does not describe the crate as it stands.
+- **The tests.** The unit tests moved with their modules: `cargo test --lib` runs them (666
+  passed, 7 ignored, on the gate's `--features postgres`, the same set `--bin helix` ran; no
+  `#[test]` line changed), and the bin target has none. `[lib] doctest = false`: the doc comments
+  hold Helix, not Rust, and no doctest ran before. `scripts/gate.sh --quick` runs `--lib --bins`
+  and keeps its guard that a step which ran no test fails; the full gate's dual-engine step said
+  `--bins backend::native`, which after the move matches nothing and reports `ok. 0 passed`, so
+  it says `--lib` and has the same guard now. The integration tests still find the binary by
+  `CARGO_BIN_EXE_helix`; `tests/cli.rs` still includes `src/doctest.rs` by `#[path]`, since the
+  library keeps it private. No `cfg` named `main`, `bin` or `test` a crate root, no
+  `include_str!` path moved (`std/ui.helix`, `std/model.helix`, `view.rs` are relative to files
+  that stayed put), and there is no `build.rs`.
+- **Size and start-up, measured.** Stripped bytes, x86_64 Linux, Rust 1.100.0; before is
+  6ed9e4f, after is cd8a5b8 (the merge of 6434b90 after it changes only the version):
+
+  | Build | Before | After | |
+  |---|---|---|---|
+  | default, `cargo build --profile gate` | 23,500,648 | 23,520,184 | +0.08% |
+  | `--no-default-features --features mobile`, `release` | 16,321,040 | 16,318,416 | −0.02% |
+
+  Cold start in instructions (callgrind `Ir`, three runs each, median; within one binary the
+  runs agree to 0.02%): `helix run` of a three-line program; a one-button `std.ui` app's first
+  screen through `ui.replay`; `examples/apps/stopwatch.helix --replay` (seven screens):
+
+  | Build | small program | first screen | stopwatch |
+  |---|---|---|---|
+  | `gate`, default | 3.561 → 3.574 M (+0.4%) | 206.51 → 208.71 M (+1.1%) | 217.95 → 220.27 M (+1.1%) |
+  | `release`, `mobile` | 1.807 → 1.811 M (+0.2%) | 185.98 → 184.88 M (−0.6%) | 196.81 → 195.67 M (−0.6%) |
+
+  The two profiles move the same programs in opposite directions by about 1%, inside the 2–4%
+  that builds differ by in code layout alone, so neither is a regression or an improvement:
+  the move changed which functions share a codegen unit, not what runs. (`gate` has no LTO, so
+  a call from `main.rs` into the library is a call across crates; only the dispatch makes one.)
 
 ## Not doing
 

@@ -95,7 +95,7 @@ example parity diff). Its current shape as of 0.13.1-dev (2026-11-07): **621 lib
 programs** run under both DataFrame backends by `scripts/dfdiff.sh` — which needs the `dataframes`
 feature, since polars is the oracle rather than the default now.
 `bash scripts/gate.sh --quick < /dev/null` is the loop for the middle of a change: clippy, the
-unit tests (`--bin helix`), `helix check` and `fmt --check` on the changed `.helix` files, and
+unit tests (`--lib --bins`: since ADR 0069 step 2 they are the library's), `helix check` and `fmt --check` on the changed `.helix` files, and
 the CLI tests whose names contain a word a small table in the script gives for each changed file
 (plus any test whose `fn` line the diff adds). It is not the merge bar, and prints so.
 Five pieces worth knowing about:
@@ -173,7 +173,7 @@ Five pieces worth knowing about:
      on all three engines. `--selftest` runs first and is the sabotage built in: the same
      check against the same binary with `HELIX_NOJIT=1` must be rejected, and so must
      six reports that are each wrong in one way.
-  2. The JIT's Rust tests (`cargo test --bin helix -- vm::tests:: jit:: …`): the
+  2. The JIT's Rust tests (`cargo test --lib -- vm::tests:: jit:: …`): the
      differential fuzzers, which assert the JIT engaged, and
      `runner_types_match_on_this_target`, which drives every `extern "C"` runner type in
      `src/jit/ffi.rs` against generated code with arguments only the right order and

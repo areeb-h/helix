@@ -335,7 +335,7 @@ jobs:
       # in the log: moving them (to the library, say) fails the step instead of emptying it.
       - name: JIT and VM unit tests (differential fuzzers, runner types)
         run: |
-          cargo test --profile gate --bin helix ${TARGET:+--target "$TARGET"} -- vm::tests:: jit:: jitexplain:: simd:: pathshow:: 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          cargo test --profile gate --lib ${TARGET:+--target "$TARGET"} -- vm::tests:: jit:: jitexplain:: simd:: pathshow:: 2>&1 | tee "$RUNNER_TEMP/unit.log"
           for t in runner_types_match_on_this_target \
                    the_diagnostic_line_shows_the_path_a_person_would_type \
                    the_jit_backend_is_ready_exactly_where_the_target_is_supported \
