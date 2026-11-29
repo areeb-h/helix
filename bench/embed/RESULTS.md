@@ -446,3 +446,26 @@ The trade, plainly: a host that starts its app once per process pays 3.5 M Ir (1
 docs/embedding.md tells a host to, gets back about 65 M Ir (30%) on every return after the first.
 Keeping the parse only from the second load on would make the first start free, but leave the
 first return paying the parse plus the copy; not done here.
+
+### 9.5 All four, against main + the harness (`df936b0`)
+
+| | before | after | change |
+|---|---:|---:|---:|
+| stopwatch start-up (Ir) | 250,183,974 | 220,054,237 | **−12.0%** |
+| clock start-up (Ir) | 244,701,751 | 214,493,011 | **−12.3%** |
+| gallery start-up (Ir; its own design, so it pays for the literal and gains nothing from it) | 511,156,009 | 517,879,342 | +1.3% |
+| stopwatch, second start in a process (Ir; before, a second start cost what a first did) | 215,820,880 (9.3) | 151,984,598 | **−29.6%** |
+| gallery tab switch, send → on_frame → wait (Ir) | 59,370,786 | 34,513,674 | **−41.9%** |
+| stopwatch events (Ir) | 608,962–698,497 | 459,169–532,731 | **−22 to −25%** |
+| clock tick, one loop round (Ir) | 393,375 | 347,480 | −11.7% |
+| idle embedded app: the runtime thread's wake-ups in 30 s | 30 | **0** | |
+| stopwatch first frame, fresh process / restart in-process (ms) | 50.03 / 42.80 | 42.06 / 27.02 | −16% / −37% |
+| gallery first frame, fresh process / restart in-process (ms) | 88.65 / 77.33 | 87.98 / 68.78 | −1% / −11% |
+| gallery tab switch (ms) | 9.61 | 5.59 | **−42%** |
+| stopwatch events (ms) | 0.36–0.38 | 0.30–0.33 | −12 to −17% |
+
+Gate (`scripts/gate.sh`, merged with main at 4caf9e4): `GATE_RC=0`; `engineparity` (182 programs
+× 3 engines), `deepvalues` and `opfuzz` (0 aborts, 0 divergences) clean on the gate binary;
+`cargo audit` exits 0 (no vulnerabilities; main's 7 allowed warnings). Not taken here: the props
+lookup (9.1), keeping the parse only from a second load (9.4), and the larger items of section 8
+(a precompiled front end, a cheaper fold, opt-level "s" for the phone).
