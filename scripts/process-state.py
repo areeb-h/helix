@@ -273,6 +273,9 @@ def scan_file(path, rel, test_files):
                     hit = sorted(set(after) & names) if names is not None else [v for v in after if v not in ("::", "{", "}", ",", "self")]
                     for h in hit:
                         sites.append((line, "import", f"use {mod}::{h}"))
+            # `use rustix::thread::…` brings process-level calls in unqualified, as `rustix::` would.
+            if len(vals) >= 3 and vals[0] == "rustix" and vals[1] == "::" and vals[2] not in ("net", "event"):
+                sites.append((line, "rustix", f"use rustix::{vals[2]}"))
             i = j
             continue
         elif kind == "id" and val == "static":

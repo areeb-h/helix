@@ -194,7 +194,7 @@ the same channel; a release build has no listener for it.
 |---|---|---|
 | 1 | D1: `docs/frames.md`, `v` on every frame, the conformance test, the published fixture | every frame of the stopwatch, gallery and file-manager sessions passes the checker on three engines; the page script and rust-mobile's renderer accept `v: 1` — **done on the Helix side (2026-11-28):** `docs/frames.md`; `v: 1` on every frame; the page script refuses an unknown version or operation; `tests/frames/check.rs` and the three apps' wire tests in `tests/cli.rs`; `tests/frames/stopwatch.frames.jsonl`. rust-mobile's renderer accepts `v: 1` today (it ignores fields it does not know); refusing other versions is its change (see "As implemented") |
 | 2 | D2: `src/lib.rs`; `main.rs` a client of it | the gate passes unchanged; binary size within 1% — **done (2026-11-29):** the module tree is the library's, `main.rs` is the process and the command line, the commands are `helix::cli`; the gate passes with every test it ran (the unit tests now through `--lib`); stripped size +0.08% (default, `gate`) and −0.02% (`mobile`, `release`) (see "As implemented") |
-| 3 | D5: the audit, and each piece per-runtime or proven shareable | the audit table in this ADR; a test that a second `start` is refused — **done (2026-11-29):** the table (207 sites, every one classified, kept true by `scripts/process-state.py` in the gate and CI); the library reads no environment, executable or arguments but what `helix::cli::enter` hands it, so an embedded runtime reads none of the host's; `launch::start` refuses a second app, the command line's process and another authority, tested in a process of its own (see "As implemented") |
+| 3 | D5: the audit, and each piece per-runtime or proven shareable | the audit table in this ADR; a test that a second `start` is refused — **done (2026-11-29):** the table (209 sites, every one classified, kept true by `scripts/process-state.py` in the gate and CI); the library reads no environment, executable or arguments but what `helix::cli::enter` hands it, so an embedded runtime reads none of the host's; `launch::start` refuses a second app, the command line's process and another authority, tested in a process of its own (see "As implemented") |
 | 4 | D3 + D4 + D6: `helix::embed` | a Rust integration test drives the stopwatch through `embed` and receives the same frames, byte for byte, that the SSE path sends for the same events; an embedded app with `Grants::none()` is refused `read_text`, `http_get`, `run` by name; a session recorded through `Config::record` replays with `helix replay` |
 | 5 | rust-mobile links the library (its repo) | the Helix child process and its port are gone; tap → paint and cold start measured against today's table |
 
@@ -376,7 +376,7 @@ Step 3 (D5), where the decision above left a choice open:
   (`std::env::var*`/`vars*`/`args*`/`current_exe`/`current_dir`/`temp_dir`, and the
   `launch::` readers below), every process-wide call (`#[global_allocator]`, `panic::set_hook`,
   `process::exit`, rayon's `ThreadPoolBuilder`/`build_global`, `mi_option_set`, any `libc::`
-  call, `rustix` outside `net` and `event`), every use of rayon's global pool, every read of
+  call, `rustix` outside `net` and `event`, called or imported), every use of rayon's global pool, every read of
   stdin, and every `use` that would import one of those readers under another name. A site is
   keyed by its **file and name** — the item's, the variable's, or `call@enclosing_fn` — never
   by a count or a line, so an unrelated edit cannot fail it and a new site in a covered file
@@ -512,6 +512,9 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/value.rs:1195` | `TYPE_NAMES` | immutable | per thread (`Rc`) | the type names, fixed |
 | `src/symbol.rs:50,134` | `INTERNER`, `RC_NAMES` | immutable | shared | append-only: a name, once interned, keeps its id and is never removed, so every run and thread agrees; behind an `RwLock`. Its cost is memory for every distinct name ever interned, which one app per process bounds by that app's names. `RC_NAMES` is a per-thread cache of it |
 | `src/regexes.rs:42` | `CACHE` | immutable | per thread | a cache of a pure function (pattern → compiled regex) |
+| `src/jit.rs:139` | `BACKEND_FAULT` | immutable | shared | a fact about the process, latched once (the OS refused executable memory, or Cranelift could not set up) and never cleared; its only effect is that the VM runs what the JIT would have, with the same answers |
+| `src/jit.rs:196,212` | `USABLE`, `use rustix::thread` | immutable | shared | the kernel's answer to a read-only `membarrier` query (AArch64 Linux), which does not change while the process runs |
+| `src/pathshow.rs:136` | `current_dir@shown_under_cwd` | environment | the working directory, to show a path relative to it | display only, for `helix check --lint` and `helix jit-explain`, commands |
 | `src/http.rs:167` | `AGENT` | immutable | shared | one ureq agent with Helix's fixed policy (timeouts, no redirects, `proxy(None)`); its pool holds idle connections and nothing a program set (cookies are the program's own jar) |
 | `src/capability.rs:186` | `AUTHORITY` | policy | write-once; installed by `install_authority_from_env` (command line, its environment through `launch`) or `launch::start` (exactly, refusing another) | ADR 0021, D4. *Step 4:* `current()` still falls back to unconfined when nothing is installed; only code that runs a program without either entry reaches that (the library's unit tests, a host misusing `helix::cli`), and step 4 decides it with `cli`'s visibility |
 | `src/capability.rs:195` | `CEILING` | policy | write-once; installed from the governing manifest at load (`module.rs`) or a built artifact's trailer | it only narrows. *Step 4:* a second app in one process keeps the first's ceiling; `start` must refuse a program whose declared ceiling differs from the installed one, as it refuses another authority |
@@ -534,8 +537,8 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/desktop.rs:94` | `BUILT_APP` | policy | set by `run_embedded` for a `helix build --app` artifact, before its program | never set in an embedded runtime, where `built_app()` is false |
 | `src/desktop.rs:171–470` | `LINE`, `WINDOWED`, `exit@run_main` | per-run | the command line's window loop (`desktop::run_main`), which owns the main thread and exits the process | an embedded runtime never calls `run_main`: it gets the host's link (D3). *Step 4:* keep it so |
 | `src/desktop.rs:183,184` | `DISPLAY`, `WAYLAND_DISPLAY` | environment | through `launch`; unset embedded | whether a window can open; an embedded app opens none |
-| `src/module.rs:86` | `FILE_LINES` | per-run | replaced by every `run_program`, cleared by `start` | shards publish the same map; one app per process |
-| `src/module.rs:146,149` | `HELIX_PATH`, `current_exe@search_roots` | environment | through `launch`: no search roots outside the command line | a host's environment or a `std/` beside its executable must never be read as code (D4) |
+| `src/module.rs:87` | `FILE_LINES` | per-run | replaced by every `run_program`, cleared by `start` | shards publish the same map; one app per process |
+| `src/module.rs:147,150` | `HELIX_PATH`, `current_exe@search_roots` | environment | through `launch`: no search roots outside the command line | a host's environment or a `std/` beside its executable must never be read as code (D4) |
 | `src/tape.rs:59–90` | `MODE`, `FILE`, `ENTRIES`, `DIVERGED`, `SEGMENT_BYTES`, `SEGMENT_FULL` | per-run | per thread | the runtime's thread is its own and new (D3) |
 | `src/tape.rs:375,393` | `SESSION_READ`, `PROGRAM` | per-run | reset by `start` (`tape::new_run`) | a second run must not report the first's program, nor count the first's session as read |
 | `src/tape.rs:380–632` | `HELIX_REPLAY`, `HELIX_RECORD`, `HELIX_REPLAY_VIEW`, `HELIX_REPLAY_ACCEPT` | environment | through `launch`: unset embedded, so an embedded app records nothing | *Step 4 (D6):* the tape's mode and session path come from a per-run setting the CLI fills from these and `start` fills from `Config::record`; replaying stays the CLI's |
@@ -544,17 +547,16 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/serve.rs:226` | `HELIX_STACK_MB` | environment | through `launch`; 128 MiB embedded | *Step 4:* a `Config` field if a host needs another stack |
 | `src/run.rs:111,224,238` | `HELIX_DOC_EXAMPLE`, `HELIX_NOVM`, `HELIX_NOJIT` | environment | through `launch`; unset embedded (the default engine) | engine choice is the oracle's A/B, not an app's |
 | `src/cli.rs:56` | `var@install_authority_from_env` | environment | the reader of `HELIX_CAP`, `HELIX_ALLOW_FS`/`NET`/`PROCESS`/`DB`, from `launch`; refuses outside the command line | D4: a host's environment is never authority |
-| `src/cli.rs:64,2467,2468` | `current_exe@run_built_program`, `args@run_embedded`, `current_exe@run_embedded` | environment | through `launch`: a host's executable is never read as a built program or ceiling | D4 |
+| `src/cli.rs:64,2462,2463` | `current_exe@run_built_program`, `args@run_embedded`, `current_exe@run_embedded` | environment | through `launch`: a host's executable is never read as a built program or ceiling | D4 |
 | `src/cli.rs:663` | `HELIX_NOJIT` | environment | through `launch` | `helix jit-explain`, a command |
-| `src/cli.rs:1991,2143,3648,3704` | `current_exe@run_emit_rust`, `current_exe@run_replay`, `current_exe@engine_divergence`, `current_exe@run_example_once` | environment | through `launch` | commands that run `helix` again as a child |
+| `src/cli.rs:1986,2138,3636,3692` | `current_exe@run_emit_rust`, `current_exe@run_replay`, `current_exe@engine_divergence`, `current_exe@run_example_once` | environment | through `launch` | commands that run `helix` again as a child |
 | `src/devwatch.rs:162` | `current_exe@run_watch` | environment | through `launch` | `helix run --watch` restarts `helix` |
-| `src/bundle.rs:381` | `current_exe@build_with` | environment | through `launch` | `helix build`'s default runtime is the running `helix` |
-| `src/cli.rs:943,2613,2740` | `current_dir@run_eval`, `current_dir@lint_units`, `current_dir@cli_test` | environment | the commands' working directory | commands only; `load_source` takes the directory from its caller |
-| `src/cli.rs:1984` | `temp_dir@run_emit_rust` | environment | `TMPDIR`, for `helix emit rust`'s check | a command |
-| `src/cli.rs:3840` | `stdin@repl` | environment | the REPL's input | a command |
-| `src/jitexplain.rs:304` | `current_dir@display_path` | environment | paths shown relative to it | `helix jit-explain`, a command |
-| `src/pkg.rs:1150` | `current_dir@cwd` | environment | `helix new`/`add`/`sync`/`verify` start from it | commands |
-| `src/pkg.rs:831,835,837,839` | `HELIX_CACHE`, `LOCALAPPDATA`, `XDG_CACHE_HOME`, `HOME` | environment | through `launch`; no cache embedded | *Step 4:* an app with `url` dependencies resolves them before it ships (an archive, as `helix build` does); a cache is not read from a host's home |
+| `src/bundle.rs:383` | `current_exe@build_with` | environment | through `launch` | `helix build`'s default runtime is the running `helix` |
+| `src/cli.rs:938,2728` | `current_dir@run_eval`, `current_dir@cli_test` | environment | the commands' working directory | commands only; `load_source` takes the directory from its caller |
+| `src/cli.rs:1979` | `temp_dir@run_emit_rust` | environment | `TMPDIR`, for `helix emit rust`'s check | a command |
+| `src/cli.rs:3828` | `stdin@repl` | environment | the REPL's input | a command |
+| `src/pkg.rs:1151` | `current_dir@cwd` | environment | `helix new`/`add`/`sync`/`verify` start from it | commands |
+| `src/pkg.rs:832,836,838,840` | `HELIX_CACHE`, `LOCALAPPDATA`, `XDG_CACHE_HOME`, `HOME` | environment | through `launch`; no cache embedded | *Step 4:* an app with `url` dependencies resolves them before it ships (an archive, as `helix build` does); a cache is not read from a host's home |
 | `src/managed.rs:45,47` | `XDG_DATA_HOME`, `HOME` | environment | through `launch` | managed Python (`managed` feature), a command |
 | `src/render.rs:211–290` | `BASE`, `HELIX_RICH`, `NO_COLOR`, `HELIX_COLOR`, `HELIX_THEME`, `HELIX_BOX`, `HELIX_PLOT`, `COLUMNS`, `rustix::termios::tcgetwinsize` | environment | through `launch` (`BASE` caches them once); plain output embedded | how `print` draws on a terminal; harmless |
 | `src/fold/mod.rs:390–863` | `HELIX_NOFOLD`, `HELIX_NOSPECIALIZE`, `HELIX_FOLD_DUMP`, `DUMPING` | environment | through `launch` (`DUMPING` caches one); unset embedded | debugging switches; the fold's default is the program every engine runs |
@@ -566,15 +568,17 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/parser.rs:4755` | `GONE_USES` | per-run | per thread, drained by each parse | |
 | `src/interp/builtins/mod.rs:14` | `ASSERTIONS_RUN` | per-run | a process-wide counter that only `helix test` reads, resetting it per file | an embedded app's assertions add to it and nothing reads it |
 | `src/interp/builtins/output.rs:20,22` | `CAPTURING`, `CAPTURE` | per-run | armed only by `helix test` | off in every other run, embedded included |
-| `src/interp/builtins/output.rs:573` | `START` | per-run | the origin of `clock_monotonic()`, once per process | its values only mean differences; a later run's are larger, which no program can tell from a long-running one |
+| `src/interp/builtins/output.rs:583` | `START` | per-run | the origin of `clock_monotonic()`, once per process | its values only mean differences; a later run's are larger, which no program can tell from a long-running one |
 | `src/interp/builtins/output.rs:190` | `stdin@a_read_int` | environment | `read_int()` reads the process's stdin | *Step 4:* in an embedded runtime that is the host's stdin; `read_int` must read the runtime's own input (missing when the host gives none) |
 | `src/python.rs:227` | `GLOBALS` | per-run | the embedded CPython's `__main__` dictionary (`python` feature) | *Step 4:* shared by every run in a process, as CPython is; a second app would see the first's Python names. The `mobile` build has no `python`; `start` must refuse a second run in a `python` build, or clear it |
 | `src/pg/connect.rs:141` | `libc::setsockopt` | per-run | per socket: keep-alive on one connection | not process state |
 | `src/pg/stream.rs:404` | `libc::poll` | per-run | per descriptor | not process state |<!-- process-state:end -->
 
-**By category**, 207 sites under 154 names in 71 rows: **immutable** 36 sites (13 rows),
-**policy** 60 (18; 45 of them the rayon-pool uses), **per-run** 41 (16), **environment** 70
-(24). Changed in this step: every environment, executable and argument read outside `main.rs`
+**By category**, 209 sites under 156 names in 73 rows: **immutable** 39 sites (15 rows),
+**policy** 60 (18; 45 of them the rayon-pool uses), **per-run** 41 (16), **environment** 69
+(24). (Counted after merging the JIT's portability work, whose `jit::BACKEND_FAULT`,
+`USABLE` and `membarrier` query and `pathshow`'s working-directory read the check named
+until they had rows.) Changed in this step: every environment, executable and argument read outside `main.rs`
 (through `launch`); `capability::install_from_env` (takes its reader); `bundle::embedded`
 (takes the executable); `module::load_source` (takes its directory); `tape::new_run` and
 `FILE_LINES` reset by `start`; `ROLE` and `RUNNING` added.
