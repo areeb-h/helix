@@ -117,7 +117,10 @@ pub fn to_array(arg: Value, line: usize, col: usize) -> Result<Value, HelixError
 }
 
 /// `to_dataframe(pyobj)` — bring a Python `polars.DataFrame` (or anything
-/// pyo3-polars can read) into Helix as a native `DataFrame`, zero-copy via Arrow.
+/// pyo3-polars can read) into Helix as a first-class `DataFrame`. The Arrow buffers cross
+/// without a copy; the frame then lands on the engine this run answers with, converted
+/// exactly (see `backend::polars::from_python_df`) — a column no Helix frame can hold
+/// (`Date`, `UInt64`, …) is an error that says how to convert it in Python.
 pub fn to_dataframe(arg: Value, line: usize, col: usize) -> Result<Value, HelixError> {
     #[cfg(feature = "python")]
     {
@@ -494,7 +497,9 @@ mod imp {
                 Kind::Object(obj) => Python::attach(|py| {
                     let pydf: pyo3_polars::PyDataFrame =
                         obj.bind(py).extract().map_err(|e| py_err(py, e, line, col))?;
-                    Ok(Value::dataframe(crate::backend::polars::from_polars_df(pydf.0)))
+                    // Onto the engine this run answers with (native unless
+                    // `HELIX_DF_ENGINE=polars`), exactly, or an error naming the column.
+                    Ok(Value::dataframe(crate::backend::polars::from_python_df(pydf.0, line, col)?))
                 }),
                 Kind::Namespace => Err(HelixError::new(
                     "`to_dataframe` cannot convert the `python` namespace",
@@ -638,18 +643,11 @@ mod imp {
                 // rather than aliasing a shared immutable buffer.
                 (**t).to_pyarray(py).into_any()
             }
-            Value::DataFrame(lf) => {
-                // Materialize the lazy plan, then hand the Arrow buffers to Python
-                // as a `polars.DataFrame` — zero-copy across the boundary (pyo3-polars
-                // moves the Arrow data, doesn't re-serialize the values).
-                let lazy = crate::backend::polars::as_lazyframe(lf, line, col)?;
-                let df = lazy.collect().map_err(|e| {
-                    HelixError::new(
-                        format!("failed to materialize the DataFrame for Python: {e}"),
-                        line,
-                        col,
-                    )
-                })?;
+            Value::DataFrame(h) => {
+                // The frame as an eager polars `DataFrame` — a native one converted exactly,
+                // a polars one collected — whose Arrow buffers pyo3-polars then moves to
+                // Python as a `polars.DataFrame` without re-serializing the values.
+                let df = crate::backend::polars::to_python_df(h, line, col)?;
                 pyo3_polars::PyDataFrame(df)
                     .into_pyobject(py)
                     .map_err(|e| py_err(py, e, line, col))?

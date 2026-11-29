@@ -346,7 +346,11 @@ appliance = ["http", "mimalloc", "native-df"]
 # what ships on a phone.
 mobile = ["http", "mimalloc", "native-df", "regex"]
 # Enable the embedded-CPython bridge: `cargo build --features python`. It hands whole
-# frames across via Arrow, so it needs the polars engine.
+# frames across via Arrow, and the polars crate (with pyo3-polars) is how it carries them:
+# a frame of EITHER engine converts to that exactly (src/backend/polars.rs, `to_python_df`)
+# and one from Python lands on the engine the run answers with -- native unless
+# HELIX_DF_ENGINE=polars, as in every build with both. `dataframes` is the carrier, not a
+# change of engine.
 python = ["dataframes", "dep:pyo3", "dep:pyo3-polars", "dep:numpy"]
 # Managed runtimes: verified downloads + extraction (managed Python, etc.).
 managed = ["http"]

@@ -5224,14 +5224,35 @@ a = f({k})\ng = {g1}\n(a * 1000000) + f({k})"
             table.contains_key("inty"),
             "an unannotated i64-closed function needs the Float reading for its Float call sites"
         );
-        assert_eq!(table["inty"].0, vec![NumKind::Float]);
-        assert_eq!(table["inty"].1, NumKind::Float);
+        assert_eq!(table["inty"][0].0, vec![NumKind::Float]);
+        assert_eq!(table["inty"][0].1, NumKind::Float);
         assert!(!table.contains_key("nontail"), "non-tail recursion is excluded");
 
-        assert_eq!(table["plain"].0, vec![NumKind::Float]);
-        assert_eq!(table["plain"].1, NumKind::Float);
-        assert_eq!(table["twoarg"].0, vec![NumKind::Float, NumKind::Int]);
-        assert_eq!(table["twoarg"].1, NumKind::Float);
+        assert_eq!(table["plain"][0].0, vec![NumKind::Float]);
+        assert_eq!(table["plain"][0].1, NumKind::Float);
+        assert_eq!(table["twoarg"][0].0, vec![NumKind::Float, NumKind::Int]);
+        assert_eq!(table["twoarg"][0].1, NumKind::Float);
+        // An annotated signature is the author's word: ONE reading, never a second.
+        assert_eq!(table["plain"].len(), 1);
+        assert_eq!(table["twoarg"].len(), 1);
+
+        // AN UNANNOTATED HELPER WHOSE BODY TAINTS ITS PARAMETER FLOAT ALSO GETS THE ALL-`Int`
+        // READING. `fn f(x) = x * x * 0.5 + x` infers `(Float)`, so an `Int` call site — a
+        // range counter — matched nothing and the reduce around it was never offered to the
+        // JIT (0 sites, ~40x slower than the Float call). The Int reading is the one an
+        // annotated `x: Int` gets: `x * x` wraps as an `i64`, `* 0.5` promotes.
+        let helper = "fn f(x) = x * x * 0.5 + x
+fn g(x: Float) = x * x * 0.5 + x
+f(1)
+";
+        let t4 = crate::jit::mixed_fn_sigs(
+            &parser::parse(lexer::lex(helper).expect("lex")).expect("parse"),
+        );
+        assert_eq!(
+            t4["f"],
+            vec![(vec![NumKind::Float], NumKind::Float), (vec![NumKind::Int], NumKind::Float)]
+        );
+        assert_eq!(t4["g"], vec![(vec![NumKind::Float], NumKind::Float)], "annotated: no Int reading");
 
         // But an ANNOTATED `Int` parameter is evidence, not a default, and must not be
         // promoted — the promotion applies only when EVERY parameter is unannotated.

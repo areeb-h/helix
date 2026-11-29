@@ -216,6 +216,18 @@ pub struct CompiledFn {
     /// The VM declines this entry point when a capture is not an `Int` at call time, so
     /// it is worth distinguishing: it is compiled, and still conditional.
     pub captures: bool,
+    /// The parameter-kind patterns its MIXED specializations take, as `(Int, Float) -> Float`.
+    /// A call runs native only when its arguments have exactly one of these patterns (or all
+    /// `Int`/all `Float` for the plain specializations), so this is what answers "why did my
+    /// Int call not compile" — the reading it needed is absent from the list.
+    pub readings: Vec<String>,
+}
+
+/// `(Int, Float) -> Float` for a mixed specialization's mask and result.
+fn reading_text(m: &crate::jit::MixedFn, arity: usize) -> String {
+    let kinds: Vec<&str> =
+        (0..arity).map(|j| if m.float_mask >> j & 1 == 1 { "Float" } else { "Int" }).collect();
+    format!("({}) -> {}", kinds.join(", "), if m.ret_float { "Float" } else { "Int" })
 }
 
 /// Every user function the JIT holds native code for.
@@ -229,8 +241,12 @@ pub fn functions(prog: &Program, jit: Option<&Jit>) -> Vec<CompiledFn> {
         .iter()
         .filter_map(|n| {
             let captures = j.capture_loop(n).is_some();
-            (j.lookup(n).is_some() || captures)
-                .then(|| CompiledFn { name: crate::strip_mangling(n), captures })
+            let nf = j.lookup(n);
+            let readings = nf
+                .map(|nf| nf.mixed.iter().flatten().map(|m| reading_text(m, nf.arity)).collect())
+                .unwrap_or_default();
+            (nf.is_some() || captures)
+                .then(|| CompiledFn { name: crate::strip_mangling(n), captures, readings })
         })
         .collect()
 }
@@ -379,9 +395,15 @@ pub fn render(
     if !fns.is_empty() {
         s.push_str("\nfunctions compiled whole (entered by name, not through a kernel site):\n");
         for f in fns {
+            let readings = if f.readings.is_empty() {
+                String::new()
+            } else {
+                format!("   mixed: {}", f.readings.join(", "))
+            };
             s.push_str(&format!(
-                "  {}{}\n",
+                "  {}{}{}\n",
                 f.name,
+                readings,
                 if f.captures { "   (takes captured globals; the VM declines a non-Int capture)" } else { "" }
             ));
         }
@@ -492,6 +514,7 @@ pub fn to_json(
         "functions": fns.iter().map(|f| serde_json::json!({
             "name": f.name,
             "captures_globals": f.captures,
+            "mixed_readings": f.readings,
         })).collect::<Vec<_>>(),
         "sites": sites.iter().map(|x| {
             let (f, local) = locate(x.line);

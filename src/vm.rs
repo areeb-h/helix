@@ -1025,15 +1025,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                     // case the result is DISCARDED (stack untouched) and the ordinary
                     // bytecode call below re-runs and raises the interpreter's exact
                     // "cannot compare these values (NaN?)" error.
-                    if let Some(m) = nf.mixed
-                        && tail.iter().enumerate().all(|(j, v)| {
-                            if m.float_mask >> j & 1 == 1 {
-                                matches!(v, Value::Float(_))
-                            } else {
-                                matches!(v, Value::Int(_))
-                            }
-                        })
-                    {
+                    if let Some(m) = nf.mixed_for(tail) {
                         let mut iargs: Vec<i64> = tail
                             .iter()
                             .map(|v| match v {
@@ -1570,15 +1562,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         // SAFETY: as in `CallFn`: `ptr` is the `f64 x arity` specialization and
                         // `fargs` has `nargs == nf.arity` values.
                         Some(Value::Float(unsafe { crate::jit::call_f64(ptr, &fargs) }))
-                    } else if let Some(m) = nf.mixed
-                        && tail.iter().enumerate().all(|(j, v)| {
-                            if m.float_mask >> j & 1 == 1 {
-                                matches!(v, Value::Float(_))
-                            } else {
-                                matches!(v, Value::Int(_))
-                            }
-                        })
-                    {
+                    } else if let Some(m) = nf.mixed_for(tail) {
                         let mut iargs: Vec<i64> = tail
                             .iter()
                             .map(|v| match v {

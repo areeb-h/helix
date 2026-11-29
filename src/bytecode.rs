@@ -388,7 +388,7 @@ pub struct Compiler {
     /// kind. The names alone are not enough to type a call inside a mixed map body — a
     /// `Float`-parameter callee needs its signature — so this carries them. Same
     /// single-source-of-truth contract as `jit_fns`: `jit::build` re-derives it.
-    mixed_sigs: std::collections::HashMap<String, (Vec<crate::jit::NumKind>, crate::jit::NumKind)>,
+    mixed_sigs: crate::jit::MixedSigTable,
     /// Inferred receiver types from the type checker (see [`crate::types::TypeMap`]),
     /// used to route receiver-polymorphic methods. `None` when compiling without a
     /// prior type-check (tests/fuzzers) — then such methods fall back as before.

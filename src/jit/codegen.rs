@@ -19,8 +19,8 @@ use crate::bytecode::CaptureKind;
 #[allow(unused_imports)]
 use super::*;
 use super::analysis::{
-    bodies_eligible, eligible_set, float_reduce_body_eligible, infer_f64_typed, mixed_fn_sig,
-    recursive_funcs, reduce_bodies_eligible, reduce_multiacc_term, tail_loop_captures,
+    bodies_eligible, eligible_set, float_reduce_body_eligible, infer_f64_typed, mixed_fn_readings,
+    mixed_reading, recursive_funcs, sig_reading, reduce_bodies_eligible, reduce_multiacc_term, tail_loop_captures,
     tail_loopable_set, MixedSig, ACC_IDENTS,
 };
 
@@ -279,8 +279,10 @@ pub fn build(
     let mut compiled_mixed: Vec<(String, FuncId, u16, bool, usize)> = Vec::new();
     // Hoisted out of the block below so the MAP kernels can call these specializations too
     // (a `Float`-parameter callee inside a map body): the sigs to marshal by, and their ids.
-    let mut mixed_sigs: HashMap<&str, MixedSig> = HashMap::new();
-    let mut mixed_ids: HashMap<&str, FuncId> = HashMap::new();
+    // A function can hold more than one READING (see `mixed_fn_readings`); both maps list
+    // them in the same order, so a reading's index is its key in each.
+    let mut mixed_sigs: HashMap<&str, Vec<MixedSig>> = HashMap::new();
+    let mut mixed_ids: HashMap<&str, Vec<FuncId>> = HashMap::new();
     // The same signatures in the OWNED, name-keyed shape the map analyses take — the twin of
     // what the bytecode compiler computed via `mixed_fn_sigs`, so compile gate and build gate
     // are reading one table.
@@ -293,38 +295,43 @@ pub fn build(
         // functions qualify only in the tail-loopable shape; non-recursive ones
         // compile straight-line with the same walker/codegen.
         let recursive = recursive_funcs(&funcs);
-        let mut mixed_defs: Vec<(&FnDef, u16, Vec<NumKind>, NumKind)> = Vec::new();
+        let mut mixed_defs: Vec<(&FnDef, usize, u16, Vec<NumKind>, NumKind)> = Vec::new();
         for f in &funcs {
-            let Some((mask, param_kinds, ret_kind)) =
-                mixed_fn_sig(f, &tail_loop, &recursive, &int_eligible, &mixed_sigs, &user_fns)
-            else {
-                continue;
-            };
-            // A body whose every path re-loops never returns; `Int` is a placeholder.
-            let ret_kind = ret_kind.unwrap_or(NumKind::Int);
-            // arity user slots + the trailing poison-pointer slot (see [`MixedFn`]).
-            let n_slots = f.params.len() + 1;
-            let mut sig = module.make_signature();
-            sig.call_conv = c_abi(&module);
-            for _ in 0..n_slots {
-                sig.params.push(AbiParam::new(I64));
+            let readings =
+                mixed_fn_readings(f, &tail_loop, &recursive, &int_eligible, &mixed_sigs, &user_fns);
+            let mut fsigs: Vec<MixedSig> = Vec::with_capacity(readings.len());
+            let mut fids: Vec<FuncId> = Vec::with_capacity(readings.len());
+            for (r, (mask, param_kinds, ret_kind)) in readings.into_iter().enumerate() {
+                // A body whose every path re-loops never returns; `Int` is a placeholder.
+                let ret_kind = ret_kind.unwrap_or(NumKind::Int);
+                // arity user slots + the trailing poison-pointer slot (see [`MixedFn`]).
+                let n_slots = f.params.len() + 1;
+                let mut sig = module.make_signature();
+                sig.call_conv = c_abi(&module);
+                for _ in 0..n_slots {
+                    sig.params.push(AbiParam::new(I64));
+                }
+                sig.returns.push(AbiParam::new(I64));
+                let Ok(id) =
+                    module.declare_function(&format!("{}$mixed{r}", f.name), Linkage::Local, &sig)
+                else {
+                    break;
+                };
+                fsigs.push(MixedSig { params: param_kinds.clone(), ret: ret_kind });
+                fids.push(id);
+                mixed_defs.push((f, r, mask, param_kinds, ret_kind));
             }
-            sig.returns.push(AbiParam::new(I64));
-            let Ok(id) =
-                module.declare_function(&format!("{}$mixed", f.name), Linkage::Local, &sig)
-            else {
-                continue;
-            };
-            mixed_sigs.insert(f.name, MixedSig { params: param_kinds.clone(), ret: ret_kind });
-            mixed_ids.insert(f.name, id);
-            mixed_defs.push((f, mask, param_kinds, ret_kind));
+            if !fsigs.is_empty() {
+                mixed_sigs.insert(f.name, fsigs);
+                mixed_ids.insert(f.name, fids);
+            }
         }
 
         // PHASE 2 — define every declared body (each sees the FULL sig registry).
         let mut ctx = module.make_context();
         let mut bctx = FunctionBuilderContext::new();
-        for (f, mask, param_kinds, ret_kind) in mixed_defs {
-            let id = mixed_ids[f.name];
+        for (f, r, mask, param_kinds, ret_kind) in mixed_defs {
+            let id = mixed_ids[f.name][r];
             let n_slots = f.params.len() + 1;
             ctx.func.signature.call_conv = c_abi(&module);
             for _ in 0..n_slots {
@@ -646,7 +653,7 @@ pub fn build(
         let ptr = module.get_finalized_function(id);
         let entry = by_name
             .entry(name)
-            .or_insert(NativeFn { i64_ptr: None, f64_ptr: None, mixed: None, arity });
+            .or_insert(NativeFn { i64_ptr: None, f64_ptr: None, mixed: [None; MAX_MIXED_READINGS], arity });
         match kind {
             NumKind::Int => entry.i64_ptr = Some(ptr),
             NumKind::Float => entry.f64_ptr = Some(ptr),
@@ -656,8 +663,12 @@ pub fn build(
         let ptr = module.get_finalized_function(id);
         let entry = by_name
             .entry(name)
-            .or_insert(NativeFn { i64_ptr: None, f64_ptr: None, mixed: None, arity });
-        entry.mixed = Some(MixedFn { ptr, float_mask, ret_float });
+            .or_insert(NativeFn { i64_ptr: None, f64_ptr: None, mixed: [None; MAX_MIXED_READINGS], arity });
+        // Readings arrive in table order; a slot past the last one cannot occur (see
+        // `mixed_fn_readings`, which yields at most `MAX_MIXED_READINGS`).
+        if let Some(slot) = entry.mixed.iter_mut().find(|m| m.is_none()) {
+            *slot = Some(MixedFn { ptr, float_mask, ret_float });
+        }
     }
 
     // name -> (entry point, the globals to marshal in order, real arity)
@@ -862,7 +873,7 @@ fn define_array_kernels(
     float_caps: bool,
     // The mixed specializations a kernel body may CALL, and their codegen identities.
     msigs: &MixedSigTable,
-    mixed_ids: &HashMap<&str, FuncId>,
+    mixed_ids: &HashMap<&str, Vec<FuncId>>,
     host: &HostFns,
 ) -> Vec<Option<FuncId>> {
     let mut ids: Vec<Option<FuncId>> = Vec::with_capacity(kernels.len());
@@ -1687,7 +1698,7 @@ fn define_array_kernel<'a>(
     value_scalars: bool,
     float_caps: bool,
     msigs: &MixedSigTable,
-    mixed_ids: &HashMap<&str, FuncId>,
+    mixed_ids: &HashMap<&str, Vec<FuncId>>,
     host: &HostFns,
 ) -> Option<()> {
     // Element + capture values are `i64` (map over an `Int` array) or `f64` (map over a
@@ -2484,15 +2495,20 @@ fn gen_value_env<'a>(
             }
         }
         Expr::Call { name, args, .. } => {
-            if let Some(sig) = tl.sigs.get(name.as_str()) {
-                // A mixed sibling: marshal args to the bits ABI (Float → raw bits in
-                // i64 slots), pass OUR poison pointer as its trailing slot, call.
-                let fref = module.declare_func_in_func(tl.ids[name.as_str()], b.func);
+            if tl.sigs.contains_key(name.as_str()) {
+                // A mixed sibling: generate the arguments, take the READING compiled for
+                // exactly their kinds (`infer_typed_env` admitted the call only if one
+                // exists), marshal to the bits ABI (Float → raw bits in i64 slots), pass OUR
+                // poison pointer as its trailing slot, call.
+                let generated: Vec<(ClValue, NumKind)> =
+                    args.iter().map(|a| gen_value_env(b, a, vars, env, module, tl)).collect();
+                let kinds: Vec<NumKind> = generated.iter().map(|(_, k)| *k).collect();
+                let Some((r, sig)) = sig_reading(tl.sigs, name, &kinds) else {
+                    unreachable!("a mixed call with no reading for its argument kinds reached codegen")
+                };
+                let fref = module.declare_func_in_func(tl.ids[name.as_str()][r], b.func);
                 let mut argv: Vec<ClValue> = Vec::with_capacity(args.len() + 1);
-                for (a, &k) in args.iter().zip(&sig.params) {
-                    let (v, ak) = gen_value_env(b, a, vars, env, module, tl);
-                    debug_assert!(ak == k, "mixed-call arg kind drifted from the callee sig");
-                    let _ = k;
+                for (v, ak) in generated {
                     argv.push(match ak {
                         NumKind::Int => v,
                         NumKind::Float => b.ins().bitcast(I64, MemFlagsData::new(), v),
@@ -2697,10 +2713,11 @@ struct MixedTail<'p> {
     poison_ptr: ClValue,
     /// The mixed siblings this body may call (all declared before any body is
     /// defined, so a later function can call an earlier one — `escape` → `step`).
-    sigs: &'p HashMap<&'p str, MixedSig>,
-    /// Their codegen identities, keyed by the same names — parallel to `sigs`, which is
-    /// id-free so its inference can also run at bytecode-compile time.
-    ids: &'p HashMap<&'p str, FuncId>,
+    sigs: &'p HashMap<&'p str, Vec<MixedSig>>,
+    /// Their codegen identities, keyed by the same names and listed by the same reading
+    /// index — parallel to `sigs`, which is id-free so its inference can also run at
+    /// bytecode-compile time.
+    ids: &'p HashMap<&'p str, Vec<FuncId>>,
     /// The host functions a body may call: the transcendentals and `**`.
     host: &'p HostFns,
 }
@@ -3080,7 +3097,7 @@ fn gen_arm_cond<'a>(
 /// pointer). Bundled so the walker's signature stays readable.
 struct MixedCallCtx<'c> {
     sigs: &'c MixedSigTable,
-    ids: &'c HashMap<&'c str, FuncId>,
+    ids: &'c HashMap<&'c str, Vec<FuncId>>,
     poison_cell: cranelift_codegen::ir::StackSlot,
 }
 
@@ -3089,7 +3106,7 @@ struct MixedCallCtx<'c> {
 /// there is a `FunctionBuilder`, which is inside the builder, not at its call site.
 struct MixedTables<'c> {
     sigs: &'c MixedSigTable,
-    ids: &'c HashMap<&'c str, FuncId>,
+    ids: &'c HashMap<&'c str, Vec<FuncId>>,
 }
 
 /// Everything [`gen_value_typed`] threads through its recursion unchanged. Bundled for the
@@ -3282,8 +3299,13 @@ fn gen_value_typed<'a>(
             // inside the callee poisons the whole map, and the VM discards the output and
             // re-runs on bytecode for the exact interpreter error — the same contract as a
             // rounder leaving i64 range.
-            let (params, ret) = &cx.mixed.sigs[name.as_str()];
-            let fref = cx.module.declare_func_in_func(cx.mixed.ids[name.as_str()], b.func);
+            // The reading compiled for exactly these argument kinds — the one
+            // `infer_mixed_kind` / `infer_mixed_kind_indexed` admitted the call by.
+            let kinds: Vec<NumKind> = argv.iter().map(|(_, k)| *k).collect();
+            let Some((r, ret)) = mixed_reading(cx.mixed.sigs, name, &kinds) else {
+                unreachable!("a mixed call with no reading for its argument kinds reached map codegen")
+            };
+            let fref = cx.module.declare_func_in_func(cx.mixed.ids[name.as_str()][r], b.func);
             // ORDERING CHANGE, AND IT IS SOUND. The cell used to be zeroed BEFORE the
             // arguments were generated; now the arguments come first, because their kinds
             // decide which call this is. There is one `poison_cell` per kernel, so a nested
@@ -3300,8 +3322,7 @@ fn gen_value_typed<'a>(
             let zero8 = b.ins().iconst(I8, 0);
             b.ins().store(MemFlagsData::new(), zero8, cell_ptr, 0);
             let mut vals: Vec<ClValue> = Vec::with_capacity(args.len() + 1);
-            for ((v, ak), &want) in argv.iter().zip(params) {
-                debug_assert!(*ak == want, "mixed-call arg kind drifted from the callee sig");
+            for (v, ak) in argv.iter() {
                 vals.push(match ak {
                     NumKind::Int => *v,
                     NumKind::Float => b.ins().bitcast(I64, MemFlagsData::new(), *v),
@@ -3319,7 +3340,7 @@ fn gen_value_typed<'a>(
                 NumKind::Int => raw,
                 NumKind::Float => b.ins().bitcast(F64, MemFlagsData::new(), raw),
             };
-            (v, *ret)
+            (v, ret)
         }
         // The pure builtins (eligibility guaranteed the names + arities, and same-kind
         // `min`/`max`): `sqrt` promotes its arg to f64 (fsqrt → Float); `abs` is `iabs`
@@ -3746,8 +3767,13 @@ fn gen_f64_typed<'a>(
             let Some(mx) = cx.mixed else {
                 unreachable!("cx.mixed call reached f64 reduce codegen without a cx.poison cell")
             };
-            let (params, ret) = &mx.sigs[name.as_str()];
-            let fref = cx.module.declare_func_in_func(mx.ids[name.as_str()], b.func);
+            // The reading compiled for exactly these argument kinds — the one
+            // `infer_reduce_f64_kind` admitted the call by.
+            let kinds: Vec<NumKind> = argv.iter().map(|(_, k)| *k).collect();
+            let Some((r, ret)) = mixed_reading(mx.sigs, name, &kinds) else {
+                unreachable!("a mixed call with no reading for its argument kinds reached f64 reduce codegen")
+            };
+            let fref = cx.module.declare_func_in_func(mx.ids[name.as_str()][r], b.func);
             // Zero the cell and read it back through its ADDRESS, not `stack_store`/
             // `stack_load`: the callee writes through the pointer, which slot promotion cannot
             // see, so slot-relative accesses could be folded away as "loads what was stored".
@@ -3755,8 +3781,7 @@ fn gen_f64_typed<'a>(
             let zero8 = b.ins().iconst(I8, 0);
             b.ins().store(MemFlagsData::new(), zero8, cell_ptr, 0);
             let mut vals: Vec<ClValue> = Vec::with_capacity(args.len() + 1);
-            for ((v, ak), &want) in argv.iter().zip(params) {
-                debug_assert!(*ak == want, "cx.mixed-call arg kind drifted from the callee sig");
+            for (v, ak) in argv.iter() {
                 vals.push(match ak {
                     NumKind::Int => *v,
                     NumKind::Float => b.ins().bitcast(I64, MemFlagsData::new(), *v),
@@ -3775,7 +3800,7 @@ fn gen_f64_typed<'a>(
                 NumKind::Int => raw,
                 NumKind::Float => b.ins().bitcast(F64, MemFlagsData::new(), raw),
             };
-            (v, *ret)
+            (v, ret)
         }
         Expr::Float(f) => (b.ins().f64const(*f), NumKind::Float),
         // Negation preserves its operand's kind: `ineg` wraps like the walker's
