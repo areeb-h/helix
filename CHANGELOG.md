@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Security
+
+- **`parquet` 59.3.2 -> 59.3.3 (RUSTSEC-2026-0595).** parquet-rs wrote Bloom filters as plaintext
+  when writing *encrypted* Parquet. Helix is not affected: its `parquet` dependency enables only
+  the `snap`, `zstd`, `lz4` and `flate2-zlib-rs` features, never `encryption`, so the affected
+  writer is not compiled into any build (v0.16.0 included). Updated anyway, because a fix is
+  reachable inside the declared `"59"` range and the audit rule is to fix rather than list.
+
 ## v0.16.0 — 2026-11-29
 
 ### Added
