@@ -462,7 +462,8 @@ Step 3 (D5), where the decision above left a choice open:
   `a_second_start_is_refused_while_one_runs` and `the_command_line_cannot_start_an_embedded_app`
   on cells of their own, and `a_second_start_in_one_process_is_refused`, which runs the
   process's own `start` in a child process of the test binary (so the authority it installs is
-  not the test process's) and checks all three refusals, the restart, and the cleared state.
+  not the test process's) and checks the refusal of a second app and of another authority,
+  that `enter` is then refused, the restart, and the cleared state.
 
 - **Per-run state.** Moved now, because the change is local and the command line cannot see
   it: the tape's process-wide `PROGRAM` and `SESSION_READ` and `module::FILE_LINES` are reset by
@@ -481,7 +482,8 @@ Step 3 (D5), where the decision above left a choice open:
   thread boundary, and changing it could only change the `helix` binary — no measurement was
   needed, since nothing changed. **What a host must set:** its own profile's `panic` must be
   `unwind` (the default) for the embedded runtime's thread boundary to catch a panic;
-  rust-mobile's `Cargo.toml` must not say `panic = "abort"` for the crate that links Helix.
+  rust-mobile's workspace must not set `panic = "abort"` in the profile it builds its native
+  library with (profiles are the workspace root's, for every crate in the build).
   *Step 4:* `helix::embed` documents that in a host built with `panic = "abort"` a panic in the
   runtime ends the host (it can tell, `cfg!(panic = "abort")`), and its integration test runs
   in an `unwind` build. The library sets no panic hook (the executable's prints its one line; a
