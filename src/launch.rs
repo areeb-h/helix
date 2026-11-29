@@ -11,8 +11,9 @@
 //!   host's own process, which Helix has no business reading. Here nothing was handed over, so
 //!   every variable reads as unset, there is no executable to find a `helix build` overlay or a
 //!   `std/` directory beside, and there are no arguments: the host's environment cannot become
-//!   authority (`HELIX_CAP`, `HELIX_ALLOW_*`), code (`HELIX_PATH`, the executable's
-//!   neighbourhood) or a place to write a session (`HELIX_RECORD`). That is also what any other
+//!   authority (`HELIX_CAP` and the grants beside it, `HELIX_ALLOW_FS` and the rest), code
+//!   (`HELIX_PATH`, the executable's neighbourhood) or a place to write a session
+//!   (`HELIX_RECORD`). That is also what any other
 //!   process that links the library gets, whether it calls [`start`] or not: the safe answer is
 //!   the default, and only the executable can choose the other one.
 //!
