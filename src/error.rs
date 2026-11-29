@@ -31,6 +31,8 @@ impl HelixError {
     pub fn render(&self, src: &str, filename: &str) -> String {
         let mut out = String::new();
         out.push_str(&format!("error: {}\n", self.message));
+        // Shown, not compared: on Windows a module's canonical path is `\\?\C:\…`.
+        let filename = crate::pathshow::shown_str(filename);
         out.push_str(&format!("  --> {}:{}:{}\n", filename, self.line, self.col));
 
         if let Some(line_str) = src.lines().nth(self.line.saturating_sub(1)) {

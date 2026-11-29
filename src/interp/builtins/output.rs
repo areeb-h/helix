@@ -302,8 +302,13 @@ pub(super) fn a_source_path(name: &str, args: Vec<Value>, line: usize, col: usiz
         }
         // `line` is the GLOBAL line in the flattened program, which is exactly what
         // identifies the module it came from.
-        let dir = crate::module::file_of_line(line)
-            .and_then(|f| std::path::Path::new(&f).parent().map(|d| d.to_path_buf()));
+        // The module's canonical path, as it is shown (`C:\proj`, not `\\?\C:\proj`, where
+        // that names the same directory): the answer is a string the program prints and
+        // builds on, and `dir + "/data.csv"` is not a path under a verbatim prefix, which
+        // takes `/` literally. A path that must stay verbatim (see `pathshow`) stays so.
+        let dir = crate::module::file_of_line(line).and_then(|f| {
+            std::path::Path::new(crate::pathshow::shown_str(&f).as_ref()).parent().map(|d| d.to_path_buf())
+        });
         let Some(dir) = dir else {
             return Err(HelixError::new(
                 "`source_path` needs a source file to resolve against",

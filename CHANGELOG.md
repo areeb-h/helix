@@ -31,6 +31,21 @@
   `tests/corpus/j17_int_arg_float_helper.helix` pins the three engines on overflow, rounding
   above 2^53, inf/NaN and a raising callee.
 
+- **On Windows, every error named its file as `\\?\C:\…`.** The loader keeps each module under
+  its canonical path, which is how two spellings of one file stay one module, and on Windows
+  `std::fs::canonicalize` answers in the verbatim form: `--> \\?\D:\proj\app.helix:1:5`, which
+  is not what anyone types or what Explorer shows. A path is now shown without the prefix
+  wherever that names exactly the same file (`\\?\C:\…` as `C:\…`, `\\?\UNC\server\share\…` as
+  `\\server\share\…`) and verbatim where it would not (260 UTF-16 units or more, a component
+  Win32 would rewrite, a device name such as `NUL`): in the `-->` line of every error, `helix
+  check --json`'s `file`, the loader's and the package manager's messages, `helix jit-explain`
+  and lint notes, which also show a module relative to the working directory on Windows now,
+  as they always did elsewhere. `source_path` answers in the same form, so a path built onto
+  its answer with `/` works there (a verbatim path takes `/` literally). The canonical path is
+  still what every comparison uses: module identity, de-duplication, confinement. Nothing
+  changes on Linux or macOS. `src/pathshow.rs` has the rule and a test for each form, run on
+  every platform; CI's Windows leg runs them and a CLI test of each place a path is shown.
+
 ### Changed
 
 - **The JIT runs on every released platform, not only x86-64 Linux.** On an Apple Silicon or

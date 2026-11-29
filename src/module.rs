@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::{ImportNames, Expr, InterpPart, Stmt};
 use crate::error::HelixError;
+use crate::pathshow::ShowPath;
 
 /// One source file's place in the flattened program: the global line it starts at
 /// (1-based), and its source text and filename. Errors are rendered against the file
@@ -161,7 +162,7 @@ fn search_roots() -> Vec<PathBuf> {
 fn project_context(entry: &Path) -> Result<ProjectContext, String> {
     let canon = entry
         .canonicalize()
-        .map_err(|e| format!("error: cannot read `{}`: {}\n", entry.display(), e))?;
+        .map_err(|e| format!("error: cannot read `{}`: {}\n", entry.shown(), e))?;
     let entry_dir = canon.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
 
     // The NEAREST manifest walking up — the anchor as it has always been chosen.
@@ -249,8 +250,8 @@ fn workspace_root_for(member: &Path) -> Result<Option<PathBuf>, String> {
                         "error: the workspace at `{}` lists the member `{name}`, but there \
                          is no `helix.toml` in `{}`\n  a member is a package directory; \
                          remove the entry or add its manifest\n",
-                        d.join("helix.toml").display(),
-                        d.join(name).display()
+                        d.join("helix.toml").shown(),
+                        d.join(name).shown()
                     ));
                 }
             }
@@ -270,8 +271,8 @@ fn workspace_root_for(member: &Path) -> Result<Option<PathBuf>, String> {
                     "error: `{}` is a member of the workspace at `{}`, so its \
                      `[dependencies]` are not resolved\n  declare them in the workspace \
                      root's manifest instead\n",
-                    member.join("helix.toml").display(),
-                    d.join("helix.toml").display()
+                    member.join("helix.toml").shown(),
+                    d.join("helix.toml").shown()
                 ));
             }
             return Ok(Some(d.to_path_buf()));
@@ -641,14 +642,14 @@ impl Loader {
         let canon = self
             .store
             .canonicalize(path)
-            .map_err(|e| format!("error: cannot read `{}`: {}\n", path.display(), e))?;
+            .map_err(|e| format!("error: cannot read `{}`: {}\n", path.shown(), e))?;
         if let Some(&i) = self.by_path.get(&canon) {
             return Ok(i); // already loaded (shared dependency)
         }
         if self.in_progress.contains(&canon) {
             return Err(Diag::from(format!(
                 "error: import cycle detected involving `{}`\n",
-                canon.display()
+                canon.shown()
             )));
         }
         self.in_progress.push(canon.clone());
@@ -656,7 +657,7 @@ impl Loader {
         let src = self
             .store
             .read_to_string(&canon)
-            .map_err(|e| format!("error: cannot read `{}`: {}\n", canon.display(), e))?;
+            .map_err(|e| format!("error: cannot read `{}`: {}\n", canon.shown(), e))?;
         let fname = canon.to_string_lossy().into_owned();
         let toks = crate::lexer::lex(&src).map_err(|e| e.into_diag(&src, &fname))?;
         let mut stmts = crate::parser::parse(toks).map_err(|e| e.into_diag(&src, &fname))?;
@@ -778,18 +779,18 @@ impl Loader {
                     let anchor = if self.anchored_by_manifest {
                         format!(
                             "the project root is `{}`, set by the `helix.toml` there",
-                            self.project_root.display()
+                            self.project_root.shown()
                         )
                     } else {
                         format!(
                             "the project root is `{}` — the entry file's own directory, as no \
                              `helix.toml` was found above it",
-                            self.project_root.display()
+                            self.project_root.shown()
                         )
                     };
                     let mut hint = format!(
                         "expected `{}` beside this file or under the project root; {anchor}",
-                        rel.display()
+                        rel.shown()
                     );
                     // A DEPENDENCY'S MODULE IS LOOKED FOR IN THE DEPENDENCY. The hint above was
                     // about the project root, which is not where `import rm.widgets.x` looks when
@@ -805,9 +806,9 @@ impl Loader {
                         hint = format!(
                             "`{first}` is the dependency declared in `{}`, whose source is `{}`, and it has no \
                              `{}`{}",
-                            self.project_root.join("helix.toml").display(),
-                            d.display(),
-                            inside.display(),
+                            self.project_root.join("helix.toml").shown(),
+                            d.shown(),
+                            inside.shown(),
                             if segments.len() == 1 {
                                 format!(" (`import {first}` loads the package's own `{first}.helix`)")
                             } else {
@@ -822,7 +823,7 @@ impl Loader {
                         // Nothing called `rmx` is anywhere near, so it may be a library — which
                         // is a dependency, not a path to find.
                         let manifest = if self.anchored_by_manifest {
-                            format!("`{}`", self.project_root.join("helix.toml").display())
+                            format!("`{}`", self.project_root.join("helix.toml").shown())
                         } else {
                             "a `helix.toml` (`helix new <name>` writes one)".to_string()
                         };
@@ -845,7 +846,7 @@ impl Loader {
                             ".\nnote: `{first}` is also the name of that root directory, so this \
                              import looks for `{}` inside it. If `{first}` is a package within a \
                              larger project, its `helix.toml` is what anchors imports here",
-                            rel.display()
+                            rel.shown()
                         ));
                     }
                     let err = HelixError::new(format!("cannot find module `{shown}`"), *line, *col)

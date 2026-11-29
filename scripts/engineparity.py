@@ -48,11 +48,10 @@ ABORT_MARKS = [b"panicked at", b"fatal runtime error", b"stack overflow", b"Abor
 # must succeed. An entry is a statement that the PROGRAM cannot run there, never that an
 # engine may differ: agreement is still required. Keep it short, and remove an entry the
 # run reports as having succeeded.
-ALLOWED_TO_FAIL = {
-    "win32": {
-        "examples/dataframes/io.helix": "its scratch directory is the Unix path /tmp/helix_io_demo",
-    },
-}
+# Empty: `examples/dataframes/io.helix` was listed for Windows (its scratch directory is
+# `/tmp/helix_io_demo`), and the first Windows run showed it succeeding there, since `/tmp`
+# is `\tmp` on the current drive.
+ALLOWED_TO_FAIL = {}
 
 
 def find_programs(dirs):

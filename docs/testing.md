@@ -187,10 +187,11 @@ Five pieces worth knowing about:
      and stderr byte-identical on the three engines, every corpus program printing exactly
      its `.expected` golden (so a negative fixture fails the way its golden says), and
      every example succeeding on all three. Three identical failures are not agreement:
-     the only example allowed to fail is one the script's `ALLOWED_TO_FAIL` names for that
-     platform, with the reason (`examples/dataframes/io.helix` on Windows: its scratch
-     directory is a Unix path), and it must still agree. `vmparity.sh` itself runs on the
-     Unix legs.
+     an example may fail only where the script's `ALLOWED_TO_FAIL` names it for that
+     platform, with the reason, and must still agree there (no platform names one). A
+     golden holds the program's path as `<src>`, so it is the same on every platform: an
+     error on Windows names `C:\proj\x.helix`, never the verbatim `\\?\C:\…` form
+     (`src/pathshow.rs`). `vmparity.sh` itself runs on the Unix legs.
   4. `scripts/opfuzz.py` and `scripts/deepvalues.py`, as below.
   5. On macOS, the binary signed ad hoc with the hardened runtime: the JIT must work or
      decline cleanly (`jitlive.py --allow-refused`), never crash — the state a notarized

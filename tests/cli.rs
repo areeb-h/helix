@@ -3889,6 +3889,65 @@ fn test_runner_skips_generated_directories_but_says_so() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every path Helix shows is one a person could type, and names the file it means. The loader
+/// keeps modules under their canonical paths, which on Windows are verbatim (`\\?\C:\…`): every
+/// error there began `--> \\?\D:\a\…` until the shown form was split from the compared one
+/// (`src/pathshow.rs`). On Unix this holds trivially, and the same assertions run; on the
+/// Windows CI leg it is the check that would have failed.
+#[test]
+fn paths_are_shown_as_a_person_would_type_them() {
+    let dir = std::env::temp_dir().join(format!("helix_shown_paths_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let w = |name: &str, src: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, src).unwrap();
+        p
+    };
+    let bad = w("bad.helix", "x = True\n");
+    w("lib.helix", "export fn f(x) = x + y_is_not_defined\n");
+    let main = w("main.helix", "import lib\nprint(lib.f(1))\n");
+    let missing = w("missing.helix", "import nowhere\nprint(1)\n");
+    let same = |shown: &str, file: &std::path::Path| {
+        assert!(!shown.contains(r"\\?\"), "a verbatim path was shown: {shown}");
+        assert_eq!(
+            std::fs::canonicalize(shown).ok(),
+            std::fs::canonicalize(file).ok(),
+            "`{shown}` does not name {}",
+            file.display()
+        );
+    };
+    // The `-->` line names the file, of the entry and of an imported module.
+    let arrow = |err: &str| -> String {
+        let line = err.lines().find_map(|l| l.trim_start().strip_prefix("--> ")).unwrap_or_else(|| panic!("no `-->` line: {err}"));
+        // `<path>:<line>:<col>`; a drive letter has a colon of its own.
+        let mut parts = line.rsplitn(3, ':');
+        let (_, _) = (parts.next(), parts.next());
+        parts.next().unwrap().to_string()
+    };
+    for engine in [&[][..], &[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+        let (_, err, code) = run(&[bad.to_str().unwrap()], engine, "");
+        assert_eq!(code, Some(1), "{err}");
+        same(&arrow(&err), &bad);
+        let (_, err, code) = run(&[main.to_str().unwrap()], engine, "");
+        assert_eq!(code, Some(1), "{err}");
+        same(&arrow(&err), &dir.join("lib.helix"));
+    }
+    // `helix check --json` gives an editor the file to open.
+    let (out, _, _) = run(&["check", "--json", main.to_str().unwrap()], &[], "");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+    let d = &v["files"][0]["diagnostics"][0];
+    same(d["file"].as_str().unwrap(), &dir.join("lib.helix"));
+    same(&arrow(d["rendered"].as_str().unwrap()), &dir.join("lib.helix"));
+    // The loader's own messages: a missing module names the project root it looked under.
+    let (_, err, code) = run(&["check", missing.to_str().unwrap()], &[], "");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(!err.contains(r"\\?\"), "a verbatim path was shown: {err}");
+    let root = err.split("the project root is `").nth(1).and_then(|r| r.split('`').next()).unwrap_or_else(|| panic!("no project root named: {err}"));
+    same(root, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `helix jit-explain` — is my hot loop actually compiled?
 ///
 /// AGENTS.md footgun #5: falling off a JIT kernel is SILENT. The answer stays correct
@@ -8923,6 +8982,8 @@ fn no_new_panicking_calls_on_user_reachable_paths() {
         ("src/strfmt.rs", 0),
         ("src/module.rs", 2),
         ("src/sam.rs", 0),
+        // Every error's `-->` line goes through it.
+        ("src/pathshow.rs", 0),
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut over: Vec<String> = Vec::new();

@@ -335,8 +335,9 @@ jobs:
       # in the log: moving them (to the library, say) fails the step instead of emptying it.
       - name: JIT and VM unit tests (differential fuzzers, runner types)
         run: |
-          cargo test --profile gate --bin helix ${TARGET:+--target "$TARGET"} -- vm::tests:: jit:: jitexplain:: simd:: 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          cargo test --profile gate --bin helix ${TARGET:+--target "$TARGET"} -- vm::tests:: jit:: jitexplain:: simd:: pathshow:: 2>&1 | tee "$RUNNER_TEMP/unit.log"
           for t in runner_types_match_on_this_target \
+                   the_diagnostic_line_shows_the_path_a_person_would_type \
                    the_jit_backend_is_ready_exactly_where_the_target_is_supported \
                    generated_code_uses_this_targets_c_convention \
                    the_target_gate_and_the_convention_table_name_the_same_targets \
@@ -346,19 +347,24 @@ jobs:
           if [ "$(uname -m)" = "x86_64" ] || [ "$(uname -m)" = "amd64" ]; then
             grep -qE "^test .*::rounders_agree_without_sse41 \.\.\. .*ok" "$RUNNER_TEMP/unit.log" || { echo "FAIL: rounders_agree_without_sse41 did not run"; exit 1; }
           fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            grep -qE "^test .*::a_canonical_path_on_windows_is_shown_without_the_prefix \.\.\. .*ok" "$RUNNER_TEMP/unit.log" || { echo "FAIL: a_canonical_path_on_windows_is_shown_without_the_prefix did not run"; exit 1; }
+          fi
       # The tests that drive the binary, on every leg (Windows included: the two tests in
       # tests/cli.rs that make symbolic links are `cfg(unix)`, so the file builds there), and
-      # required by name for the same reason as above.
+      # required by name for the same reason as above. `paths_are_shown` (and `pathshow::` in
+      # the unit tests) ride along because this job is the only one that runs on Windows,
+      # where a canonical path is verbatim (`\\?\C:\…`) and must not be what an error shows.
       - name: JIT tests through the binary
         run: |
-          cargo test --profile gate ${TARGET:+--target "$TARGET"} --test cli jit 2>&1 | tee "$RUNNER_TEMP/cli.log"
-          for t in jit_explain_reports_which_kernels_compiled jit_explain_lists_any_and_all_sites; do
+          cargo test --profile gate ${TARGET:+--target "$TARGET"} --test cli -- jit paths_are_shown 2>&1 | tee "$RUNNER_TEMP/cli.log"
+          for t in jit_explain_reports_which_kernels_compiled jit_explain_lists_any_and_all_sites paths_are_shown_as_a_person_would_type_them; do
             grep -qE "^test $t \.\.\. .*ok" "$RUNNER_TEMP/cli.log" || { echo "FAIL: \`$t\` did not run and pass"; exit 1; }
           done
       # Every example and every pinned corpus program, on the JIT, the VM and the
       # tree-walker: exit status, stdout and stderr byte-identical; every corpus program
-      # printing exactly its `.expected` golden; and every example SUCCEEDING, except one
-      # that `ALLOWED_TO_FAIL` in the script names for this platform with its reason.
+      # printing exactly its `.expected` golden; and every example SUCCEEDING, except any
+      # that `ALLOWED_TO_FAIL` in the script names for this platform with its reason (none).
       - name: Three-engine parity (examples and corpus)
         run: |
           "$PY" scripts/engineparity.py --selftest

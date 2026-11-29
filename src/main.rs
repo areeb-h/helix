@@ -86,6 +86,7 @@ mod module;
 mod namespace;
 mod net;
 mod parser;
+mod pathshow;
 mod pkg;
 mod python;
 mod registry;
@@ -3081,7 +3082,7 @@ fn run_file_capture_args(
 fn diag_json(severity: &str, file: &str, d: &module::Diag) -> serde_json::Value {
     let mut v = serde_json::json!({
         "severity": severity,
-        "file": d.filename.clone().unwrap_or_else(|| file.to_string()),
+        "file": d.filename.as_deref().map(|f| pathshow::shown_str(f).into_owned()).unwrap_or_else(|| file.to_string()),
         "rendered": d.rendered,
     });
     if let Some(e) = &d.err {
@@ -3191,7 +3192,6 @@ fn lint_units(
     shown: &str,
     seen: &mut std::collections::HashSet<String>,
 ) -> Vec<(String, String)> {
-    let cwd = std::env::current_dir().ok();
     // The loader emits spans in post-order with the entry LAST (see `load_diag`), which
     // is also the order a reader wants: a library's notes before the file that imports it.
     let entry = loaded.spans.len().saturating_sub(1);
@@ -3209,13 +3209,7 @@ fn lint_units(
         let name = if i == entry {
             shown.to_string()
         } else {
-            match &cwd {
-                Some(c) => std::path::Path::new(&sp.filename)
-                    .strip_prefix(c)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| sp.filename.clone()),
-                None => sp.filename.clone(),
-            }
+            pathshow::shown_under_cwd(&sp.filename)
         };
         out.push((name, sp.source.clone()));
     }

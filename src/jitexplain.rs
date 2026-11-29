@@ -358,11 +358,7 @@ fn site_where(spans: &[crate::module::Span], multi: bool, line: u32, col: u32) -
 /// loader canonicalizes every path, so the raw value is an absolute one that would wrap
 /// the terminal on every row.
 fn display_path(abs: &str) -> String {
-    let p = std::path::Path::new(abs);
-    std::env::current_dir()
-        .ok()
-        .and_then(|cwd| p.strip_prefix(&cwd).ok().map(|r| r.display().to_string()))
-        .unwrap_or_else(|| abs.to_string())
+    crate::pathshow::shown_under_cwd(abs)
 }
 
 /// The human report. `file` is shown as the reader typed it.
