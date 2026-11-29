@@ -453,25 +453,37 @@ docs/embedding.md tells a host to, gets back about 65 M Ir (30%) on every return
 Keeping the parse only from the second load on would make the first start free, but leave the
 first return paying the parse plus the copy; not done here.
 
-### 9.5 All four, against main + the harness (`df936b0`)
+### 9.5 Items 1–3 together, against main
+
+Fresh runs of both builds, on the same machine, one after the other: "before" is main at
+`4caf9e4` with this harness copied in, and "after" is this branch's head (9.1, 9.2 and 9.3; 9.4
+reverted). The wall rows are an interleaved A/B (before, after, before, …) on a quiet machine:
+20 fresh processes per first frame (40 for the gallery, whose spread is widest), 5 restarts in
+each of 4 processes, and 10 event cycles after a warm-up cycle, in each of 4 processes.
 
 | | before | after | change |
 |---|---:|---:|---:|
-| stopwatch start-up (Ir) | 250,183,974 | 220,054,237 | **−12.0%** |
-| clock start-up (Ir) | 244,701,751 | 214,493,011 | **−12.3%** |
-| gallery start-up (Ir; its own design, so it pays for the literal and gains nothing from it) | 511,156,009 | 517,879,342 | +1.3% |
-| stopwatch, second start in a process (Ir; before, a second start cost what a first did) | 215,820,880 (9.3) | 151,984,598 | **−29.6%** |
-| gallery tab switch, send → on_frame → wait (Ir) | 59,370,786 | 34,513,674 | **−41.9%** |
-| stopwatch events (Ir) | 608,962–698,497 | 459,169–532,731 | **−22 to −25%** |
-| clock tick, one loop round (Ir) | 393,375 | 347,480 | −11.7% |
-| idle embedded app: the runtime thread's wake-ups in 30 s | 30 | **0** | |
-| stopwatch first frame, fresh process / restart in-process (ms) | 50.03 / 42.80 | 42.06 / 27.02 | −16% / −37% |
-| gallery first frame, fresh process / restart in-process (ms) | 88.65 / 77.33 | 87.98 / 68.78 | −1% / −11% |
-| gallery tab switch (ms) | 9.61 | 5.59 | **−42%** |
-| stopwatch events (ms) | 0.36–0.38 | 0.30–0.33 | −12 to −17% |
+| stopwatch start-up, `App::start` → first frame (Ir) | 250,642,259 | 216,951,019 | **−13.4%** |
+| clock start-up (Ir) | 245,165,430 | 211,467,305 | **−13.7%** |
+| gallery start-up (Ir; it has its own design, and pays for reading the literal) | 511,252,578 | 514,780,415 | +0.7% |
+| stopwatch, second start in a process (Ir) | 249,898,641 | 216,286,371 | −13.5% |
+| gallery tab switch, send → on_frame → wait (Ir) | 59,208,261 | 34,567,977 | **−41.6%** |
+| stopwatch events (Ir) | 609,464–698,659 | 457,694–532,012 | **−22 to −25%** |
+| clock tick, one loop round (Ir) | 393,611 | 346,748 | −11.9% |
+| idle stopwatch, embedded: runtime-thread wake-ups in 30 s | 30 | **0** (and no syscall) | |
+| clock (`ui.every(1000)`), embedded: wake-ups in 30 s | 30 | 30 (its timer) | |
+| idle stopwatch, child `helix run`: wake-ups in 30 s | 30 | 30 (a socket: unchanged) | |
+| stopwatch first frame, fresh process, wall (ms, median) | 60.10 | 49.40 | **−18%** |
+| stopwatch restart in-process, wall (ms) | 46.90 | 44.53 | −5% |
+| stopwatch events, wall (ms) | 0.39 | 0.35 | −10% |
+| gallery first frame, fresh process, wall (ms; 40 runs; p10–p90 80–121 for both) | 99.98 | 95.02 | (within its spread) |
+| gallery restart in-process, wall (ms) | 87.59 | 87.00 | −1% |
+| gallery tab switch, wall (ms) | 11.33 | 7.02 | **−38%** |
 
-Gate (`scripts/gate.sh`, merged with main at 4caf9e4): `GATE_RC=0`; `engineparity` (182 programs
-× 3 engines), `deepvalues` and `opfuzz` (0 aborts, 0 divergences) clean on the gate binary;
-`cargo audit` exits 0 (no vulnerabilities; main's 7 allowed warnings). Not taken here: the props
-lookup (9.1), keeping the parse only from a second load (9.4), and the larger items of section 8
-(a precompiled front end, a cheaper fold, opt-level "s" for the phone).
+Gate (`scripts/gate.sh` on this code, merged with main at 4caf9e4): `GATE_RC=0` (library 693
+tests, CLI 464, embed 17, both clippies, dual-engine, dfdiff, vmparity, jitlive, checkall,
+doclinks, process-state); on the gate binary `engineparity` (182 programs × 3 engines),
+`deepvalues` and `opfuzz` (0 aborts, 0 divergences); `cargo audit` exits 0 (no
+vulnerabilities; main's 7 allowed warnings). Not taken here:
+the props lookup (9.1), the per-process parse (9.4, rejected), and the larger items of section
+8 (a precompiled std.ui image, a cheaper fold, opt-level "s" for the phone).
