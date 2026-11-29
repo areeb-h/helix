@@ -2520,6 +2520,24 @@ fn python_exception_becomes_a_helix_error() {
     );
 }
 
+/// Whether a python test should SKIP because a Python package it needs is not installed —
+/// true only on a machine that did not promise one. CI's python job installs pinned
+/// `polars` and `numpy` and sets `HELIX_PY_TESTS_REQUIRE_MODULES=1`, so there a missing
+/// package FAILS the test: a skip that can happen silently in CI is a test that can pass by
+/// never running, which is how the bridge's own example went unrun.
+#[cfg(feature = "python")]
+fn python_module_missing(stderr: &str, module: &str, test: &str) -> bool {
+    if !stderr.contains(&format!("No module named '{module}'")) {
+        return false;
+    }
+    assert!(
+        std::env::var_os("HELIX_PY_TESTS_REQUIRE_MODULES").is_none(),
+        "{test}: Python `{module}` is not installed, and HELIX_PY_TESTS_REQUIRE_MODULES says it must be"
+    );
+    eprintln!("skipping {test}: Python {module} not installed");
+    true
+}
+
 #[cfg(feature = "python")]
 #[test]
 fn python_dataframe_round_trips_zero_copy() {
@@ -2534,8 +2552,7 @@ fn python_dataframe_round_trips_zero_copy() {
         "print(back.count())\n",
     );
     let (out, stderr, code) = run_script(src, &[], "dfroundtrip");
-    if stderr.contains("No module named 'polars'") {
-        eprintln!("skipping python_dataframe_round_trips_zero_copy: Python polars not installed");
+    if python_module_missing(&stderr, "polars", "python_dataframe_round_trips_zero_copy") {
         return;
     }
     assert_eq!(code, Some(0), "stderr:\n{stderr}");
@@ -2554,12 +2571,136 @@ fn python_tensor_round_trips_via_numpy() {
         "print(to_tensor(np.transpose(t)).shape())\n", // round-trip -> native verb
     );
     let (out, stderr, code) = run_script(src, &[], "tensorroundtrip");
-    if stderr.contains("No module named 'numpy'") {
-        eprintln!("skipping python_tensor_round_trips_via_numpy: Python numpy not installed");
+    if python_module_missing(&stderr, "numpy", "python_tensor_round_trips_via_numpy") {
         return;
     }
     assert_eq!(code, Some(0), "stderr:\n{stderr}");
     assert_eq!(out.trim(), "10.0\n[2, 2]", "got: {out:?}");
+}
+
+/// The bridge's own example, `examples/python/dataframe.helix`, run as it is documented:
+/// `--features python` is a build with BOTH engines, where the native one answers every
+/// DataFrame builtin unless `HELIX_DF_ENGINE=polars` asks for the oracle. The bridge used to
+/// accept only a polars frame, so in that build the example failed at its first hand-off with
+/// "the Python bridge requires the Polars DataFrame backend", and nothing ran it (CI only
+/// type-checked the feature). Same output on both engines and on the tree-walker.
+#[cfg(feature = "python")]
+#[test]
+fn python_dataframe_example_runs_on_either_engine() {
+    let ex = "examples/python/dataframe.helix";
+    let (out, stderr, code) = run(&[ex], &[], "");
+    if python_module_missing(&stderr, "polars", "python_dataframe_example_runs_on_either_engine") {
+        return;
+    }
+    assert_eq!(code, Some(0), "stderr:\n{stderr}");
+    assert!(out.starts_with("rows (counted in Python): 8\nover-40 patients:\n"), "got: {out}");
+    for env in [&[("HELIX_DF_ENGINE", "polars")][..], &[("HELIX_NOVM", "1")][..]] {
+        let (o, e, c) = run(&[ex], env, "");
+        assert_eq!(c, Some(0), "{env:?} stderr:\n{e}");
+        assert_eq!(o, out, "{env:?} disagrees with the default run");
+    }
+}
+
+/// A frame crosses to Python and back EXACTLY, from either engine: every dtype a Helix frame
+/// has (`Int`, `Float`, `Bool`, `String`, and the all-missing column), each with a missing
+/// cell, plus the values a lossy path would change — i64::MAX, a NaN that is a value and not
+/// a null, and -0.0. Python sees the matching polars dtypes and null counts; the frame that
+/// comes back prints and types exactly as the one that left.
+#[cfg(feature = "python")]
+#[test]
+fn python_dataframe_crosses_exactly_with_dtypes_and_nulls() {
+    let dir = std::env::temp_dir().join("helix_py_dfexact");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("edge.csv");
+    std::fs::write(&csv, "i,f,b,s,n\n1,NaN,true,x,\n,,,,\n9223372036854775807,-0.0,false,x,\n").unwrap();
+    let src = format!(
+        "df = read_csv(\"{}\")\n\
+         pl = python.import(\"polars\")\n\
+         p = pl.concat([df])\n\
+         print(p.dtypes)\n\
+         print(p.null_count().row(0))\n\
+         print(p.get_column(\"f\").is_nan().to_list())\n\
+         print(p.get_column(\"i\").to_list())\n\
+         back = to_dataframe(p)\n\
+         print(back.schema() == df.schema())\n\
+         print(\"{{back}}\" == \"{{df}}\")\n\
+         print(back)\n\
+         w = to_dataframe(python.eval(\"\"\"__import__('polars').DataFrame({{'a': [1, None]}}, schema={{'a': __import__('polars').Int32}})\"\"\"))\n\
+         print(w.schema())\n",
+        csv.display()
+    );
+    let path = dir.join("main.helix");
+    std::fs::write(&path, &src).unwrap();
+    let p = path.to_str().unwrap();
+    let (out, stderr, code) = run(&[p], &[], "");
+    if python_module_missing(&stderr, "polars", "python_dataframe_crosses_exactly_with_dtypes_and_nulls") {
+        return;
+    }
+    assert_eq!(code, Some(0), "stderr:\n{stderr}");
+    assert_eq!(
+        out,
+        "[Int64, Float64, Boolean, String, Null]\n\
+         (1, 1, 1, 1, 3)\n\
+         [True, None, False]\n\
+         [1, None, 9223372036854775807]\n\
+         true\n\
+         true\n\
+         \x20                 i        f  b        s              n\n\
+         -------------------  -------  -------  -------  -------\n\
+         \x20                 1      NaN  true     x        missing\n\
+         \x20           missing  missing  missing  missing  missing\n\
+         9223372036854775807     -0.0  false    x        missing\n\
+         (3 rows)\n\
+         [{{name: \"a\", type: \"Int\"}}]\n"
+            .replace("{{", "{")
+            .replace("}}", "}"),
+    );
+    let (o, e, c) = run(&[p], &[("HELIX_NOVM", "1")], "");
+    assert_eq!(c, Some(0), "tree-walker stderr:\n{e}");
+    assert_eq!(o, out, "the tree-walker disagrees with the default run");
+    // The polars engine's OWN CSV reader types the all-empty column `String` where the native
+    // one leaves it `Null` (a reader difference, not the bridge's), so Python sees `String`
+    // there; everything else, the frame that comes back included, is the same.
+    let (o, e, c) = run(&[p], &[("HELIX_DF_ENGINE", "polars")], "");
+    assert_eq!(c, Some(0), "polars engine stderr:\n{e}");
+    assert_eq!(
+        o,
+        out.replacen("[Int64, Float64, Boolean, String, Null]", "[Int64, Float64, Boolean, String, String]", 1),
+        "the polars engine disagrees with the default run"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Python column no Helix frame can hold exactly is REFUSED, with the column, its dtype and
+/// the cast that fixes it — never read as something else (a `Date` as its epoch days, a
+/// `UInt64` above i64::MAX wrapped).
+#[cfg(feature = "python")]
+#[test]
+fn python_dataframe_refuses_a_column_it_cannot_hold_and_says_how_to_convert() {
+    let src = concat!(
+        "pl = python.import(\"polars\")\n",
+        "p = python.eval(\"\"\"__import__('polars').DataFrame({'when': [__import__('datetime').date(2024, 1, 2)]})\"\"\")\n",
+        "print(to_dataframe(p))\n",
+    );
+    let (_, stderr, code) = run_script(src, &[], "dfrefuse");
+    if python_module_missing(&stderr, "polars", "python_dataframe_refuses_a_column_it_cannot_hold") {
+        return;
+    }
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("column `when` from Python is `date`, which a Helix DataFrame cannot hold exactly"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("df.with_columns(pl.col(\"when\").cast(pl.String))"), "stderr: {stderr}");
+    let src = concat!(
+        "p = python.eval(\"\"\"__import__('polars').DataFrame({'n': [1]}, schema={'n': __import__('polars').UInt64})\"\"\")\n",
+        "print(to_dataframe(p))\n",
+    );
+    let (_, stderr, code) = run_script(src, &[], "dfrefuse_u64");
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("column `n` from Python is `u64`"), "stderr: {stderr}");
+    assert!(stderr.contains("pl.col(\"n\").cast(pl.Int64)"), "stderr: {stderr}");
 }
 
 #[cfg(not(feature = "python"))]
@@ -19541,6 +19682,53 @@ fn a_bound_argument_reaches_a_function_value_as_the_value() {
         assert_eq!(code, Some(0), "{env:?}: {err}");
         assert_eq!(out, "4 31\n2\n", "{env:?}");
     }
+}
+
+/// An unannotated numeric helper called with an INT argument inside a kernel compiles. `fn
+/// f(x) = x * x * 0.5 + x` infers `x: Float` from its own body, and that was its only
+/// specialization, so `range(n).reduce(0.0, (acc, i) => acc + f(i))` — an Int range counter —
+/// matched none and the reduce was never offered to the JIT: "0 kernel site(s)", ~0.85 s at
+/// n = 5M against ~0.02 s for the Float call. The helper now holds its all-`Int` reading too,
+/// and `jit-explain` names the readings, which is what says why an Int call would not have
+/// compiled. The three engines agree on the values a wrong reading would change (wrapping
+/// `x * x` past 3037000499; one rounding above 2^53, not two); `tests/corpus/
+/// j17_int_arg_float_helper.helix` pins the rest.
+#[test]
+fn an_unannotated_float_helper_called_with_an_int_compiles_in_a_kernel() {
+    let dir = std::env::temp_dir().join("helix_jit_int_arg_helper");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let prog = dir.join("hot.helix");
+    std::fs::write(
+        &prog,
+        "fn f(x) = x * x * 0.5 + x\n\
+         print(range(2000).reduce(0.0, (acc, i) => acc + f(i)))\n\
+         print(range(3037000498, 3037000502).reduce(0.0, (acc, i) => acc + f(i)))\n\
+         print(range(9007199254740993, 9007199254740995).map(f))\n",
+    )
+    .unwrap();
+    let p = prog.to_str().unwrap();
+    // The last line is what wrapping Int arithmetic gives; squaring the promoted Floats would
+    // print `[4.056481920730335e31, 4.056481920730337e31]`.
+    let want = "1334332500.0\n6364950528.0\n[1.8014398509481984e16, 2.7021597764222976e16]\n";
+    for env in [&[][..], &[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+        let (out, err, code) = run(&[p], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, want, "{env:?}");
+    }
+    let (out, err, code) = run(&["jit-explain", p], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    if !out.contains("produced no native code") {
+        assert!(out.contains("3 kernel site(s) offered to the JIT, 3 compiled"), "{out}");
+        assert!(out.contains("  f   mixed: (Float) -> Float, (Int) -> Float\n"), "{out}");
+        assert!(out.contains("2:18  reduce         compiled\n"), "{out}");
+        assert!(out.contains("3:36  reduce         compiled\n"), "{out}");
+        assert!(out.contains("4:48  map            compiled (mixed, f64-typed)\n"), "{out}");
+        let (j, _, _) = run(&["jit-explain", "--json", p], &[], "");
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        assert_eq!(v["functions"][0]["mixed_readings"], serde_json::json!(["(Float) -> Float", "(Int) -> Float"]), "{j}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A bare bound function is the argument of EVERY verb that takes one — `filter`/`where`/

@@ -435,6 +435,32 @@ impl Col {
                 Col::F64 { vals, valid }
             }
             ColData::StrBuilt(b) => b.finish(),
+            ColData::Null(len) => Col::Null { len },
+        }
+    }
+
+    /// This column as backend-agnostic [`ColData`], EXACTLY: every value, every missing
+    /// cell (validity, not a sentinel), and the dtype — an all-missing `Str` stays text and
+    /// only a `Null` column is `Null`. The Python bridge's way out of the native engine
+    /// (`backend::polars::to_python_df`), so a frame reaches Python as it is.
+    #[cfg(feature = "python")]
+    pub fn to_coldata(&self) -> ColData {
+        match self {
+            Col::I64 { vals, valid } => ColData::IntValid(vals.clone(), valid.clone()),
+            Col::F64 { vals, valid } => ColData::FloatValid(vals.clone(), valid.clone()),
+            Col::Bool { vals, valid } => ColData::BoolValid(vals.clone(), valid.clone()),
+            Col::Str { dict, codes, valid } => {
+                let mut b = StrBuilder::with_capacity(codes.len());
+                for (c, ok) in codes.iter().zip(valid) {
+                    if *ok {
+                        b.push_rc(&dict[*c as usize]);
+                    } else {
+                        b.push_missing();
+                    }
+                }
+                ColData::StrBuilt(b)
+            }
+            Col::Null { len } => ColData::Null(*len),
         }
     }
 

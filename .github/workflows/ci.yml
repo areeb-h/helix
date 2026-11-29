@@ -287,8 +287,16 @@ jobs:
   # of which CI would have caught and the 15th of which was in `python.rs`. It was found by
   # running `cargo check --features python` by hand, and this job is so that nobody has to.
   #
-  # `check` rather than `build`: it type-checks the file, which is the whole point, without
-  # needing a libpython to link against.
+  # The python step BUILDS and RUNS, where it used to only `check`. Type-checking caught the
+  # non-exhaustive match and nothing else: the bridge's own example, examples/python/
+  # dataframe.helix, failed at its first hand-off in the build it documents ("the Python
+  # bridge requires the Polars DataFrame backend" -- `--features python` is a build with both
+  # engines, and the native one answers) and no job ran it. So this links a libpython, installs
+  # the Python packages the tests use (polars, whose Series export is the ABI pyo3-polars
+  # speaks, its runtime, and numpy) from ci/python-requirements.txt -- exact versions and
+  # sha256 per wheel, to the standard the SHA-pinned actions here are held to -- runs every
+  # `python_` CLI test with a missing package made a failure rather than a skip, and runs the
+  # example itself.
   features:
     name: non-default features
     runs-on: ubuntu-latest
@@ -300,8 +308,21 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: helix-features
-      - name: python interop
-        run: cargo check --features python
+      - name: python interop (build, the python tests, the example)
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-dev python3-venv
+          python3 -V
+          python3 -m venv "$RUNNER_TEMP/py"
+          # Every wheel hash-checked, nothing resolved: see the file's header for how it is
+          # made. An unlisted dependency is an ImportError below, never a silent fetch.
+          "$RUNNER_TEMP/py/bin/pip" install --disable-pip-version-check --require-hashes \
+            --only-binary :all: --no-deps -r ci/python-requirements.txt
+          # The embedded interpreter is the system one pyo3 linked; the packages are found
+          # through the venv's site-packages.
+          export PYTHONPATH="$("$RUNNER_TEMP/py/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          export HELIX_PY_TESTS_REQUIRE_MODULES=1
+          cargo test --features python --test cli python_
+          ./target/debug/helix examples/python/dataframe.helix
       # `managed` (verified HTTPS downloads for runtimes/packages/toolchains) is the other
       # off-by-default feature, and is likewise built by no other job.
       - name: managed runtimes

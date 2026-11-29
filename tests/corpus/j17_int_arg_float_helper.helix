@@ -1,0 +1,45 @@
+# An unannotated numeric helper called with an INT argument from inside a kernel.
+#
+# `fn f(x) = x * x * 0.5 + x` infers `x: Float` from its own body (the `0.5` taints it), and
+# that was the only specialization it got. An `Int` call site — a range counter — matched
+# none, so `range(n).reduce(0.0, (acc, i) => acc + f(i))` was never offered to the JIT: 0
+# kernel sites, ~40x slower than the same loop over Floats. The fix gives such a helper its
+# all-`Int` reading too, the one an annotated `x: Int` gets. It must compute what the walker
+# computes, which a Float reading would NOT: `x * x` on an Int is a WRAPPING i64 multiply,
+# promoted to f64 only at the `0.5`.
+
+fn f(x) = x * x * 0.5 + x
+
+# the reported shape: a reduce over a range, the helper called by name
+print(range(1000).reduce(0.0, (acc, i) => acc + f(i)))
+
+# the same helper in a map over Ints, and inside a tail loop
+print(range(6).map(f))
+fn go(i, n, acc) = if i >= n then acc else go(i + 1, n, acc + f(i))
+print(go(0, 1000, 0.0))
+
+# Int overflow: past 3037000499, `x * x` wraps negative in every engine. A Float reading
+# would square a rounded f64 and stay positive.
+print(range(3037000498, 3037000502).reduce(0.0, (acc, i) => acc + f(i)))
+print(range(3037000498, 3037000502).map(f))
+
+# Int -> Float promotion above 2^53 happens AFTER the Int arithmetic: 3 * (2^53 + 1) is
+# exact as an Int and rounds once, to ...980; promoting first would round twice, to ...976.
+fn p(x) = x * 3 + 0.5
+print([9007199254740993, 9007199254740995].map(p))
+print(range(9007199254740993, 9007199254740995).reduce(0.0, (acc, i) => acc + p(i)))
+
+# Infinities and NaN are values on every engine.
+fn big(x) = x * 1.0e308 * 10.0
+fn undef(x) = big(x) - big(x)
+print(range(1, 3).map(big))
+print(range(1, 3).reduce(0.0, (acc, i) => acc + undef(i)))
+
+# An ANNOTATED Float parameter keeps its one reading; an Int call runs the bytecode and the
+# engines agree all the same (the walker ignores the annotation).
+fn g(x: Float) = x * x * 0.5 + x
+print(range(3037000498, 3037000502).reduce(0.0, (acc, i) => acc + g(i)))
+
+# A raising callee: a NaN comparison stops the program with the same error on every engine.
+fn r(x) = if x * 0.0 / 0.0 > 1.0 then 1.0 else 2.0
+print(range(3).reduce(0.0, (acc, i) => acc + r(i)))

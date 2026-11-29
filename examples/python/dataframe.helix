@@ -3,9 +3,11 @@
 #   pip install polars
 #   cargo run --features python examples/python/dataframe.helix
 #
-# A Helix DataFrame is Polars/Arrow-backed, so it crosses to/from Python's polars
-# by sharing the Arrow buffers — no row-by-row copying. `to_dataframe(x)` brings a
-# Python frame back as a first-class Helix DataFrame the normal verbs operate on.
+# A Helix DataFrame crosses to Python's polars as Arrow buffers: the frame's columns
+# (Int, Float, Bool, String, each with its missing cells) become the polars columns of
+# the same dtype, values and nulls unchanged. `to_dataframe(x)` brings a Python frame
+# back as a first-class Helix DataFrame the normal verbs operate on; a column no Helix
+# frame can hold exactly (a Date, a UInt64) is an error that says how to convert it.
 
 df = read_csv("examples/data/patients.csv")
 
