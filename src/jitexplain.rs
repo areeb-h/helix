@@ -246,7 +246,7 @@ pub fn functions(prog: &Program, jit: Option<&Jit>) -> Vec<CompiledFn> {
                 .map(|nf| nf.mixed.iter().flatten().map(|m| reading_text(m, nf.arity)).collect())
                 .unwrap_or_default();
             (nf.is_some() || captures)
-                .then(|| CompiledFn { name: crate::strip_mangling(n), captures, readings })
+                .then(|| CompiledFn { name: crate::run::strip_mangling(n), captures, readings })
         })
         .collect()
 }

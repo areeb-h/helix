@@ -20,7 +20,7 @@ struct Binding {
 /// Guards against runaway NON-TAIL recursion with a graceful error well before
 /// the dedicated 2 GiB eval thread's stack overflows. Calibrated conservatively:
 /// a debug build costs ~25 KB of native stack per Helix call, so even a complex
-/// function body stays comfortably inside the stack at this depth. See `main.rs`.
+/// function body stays comfortably inside the stack at this depth. See `run_on_big_stack` (cli.rs).
 /// SHARED with the bytecode VM (whose heap frames could go far deeper) so both
 /// engines exhaust recursion at the same depth with the identical error — the
 /// bit-identical mandate. Tail calls don't count: both engines reuse the frame

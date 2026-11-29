@@ -9058,8 +9058,8 @@ fn unterminated_string_hints_name_their_own_delimiter() {
 }
 
 // THE extractor, not a copy of it: the same file `helix test` uses to run a user's doc
-// examples. The crate has no library target, so `#[path]` is how an integration test
-// shares source with the binary. Two extractors could drift, and the failure mode of a
+// examples. The library keeps it private (only `helix::cli` is public, ADR 0069 D2), so
+// `#[path]` is how an integration test shares its source. Two extractors could drift, and the failure mode of a
 // drifted one is silent — it finds nothing and reports success.
 #[path = "../src/doctest.rs"]
 mod doctest;

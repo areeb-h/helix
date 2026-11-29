@@ -7,7 +7,7 @@
 //! The hard requirement is **zero false positives** — a program that runs today
 //! must never be rejected.
 //!
-//! The pass runs after parse, before interpretation (see `main.rs`). It is
+//! The pass runs after parse, before interpretation (see `run_program`, run.rs). It is
 //! compile-time only — no runtime contracts — so it sidesteps the gradual-typing
 //! performance cliff documented in ADR-0002.
 
