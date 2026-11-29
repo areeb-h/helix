@@ -231,10 +231,11 @@ jobs:
   # native code on x86-64 Linux only: the VM calls generated code through an `extern "C"`
   # function type, and the code was built with the System V convention whatever the
   # target, so everywhere else it had to be off (docs/audit.md item 6). It is on now for
-  # the five targets release.yml ships, each of which has a leg here, because none of what
-  # makes that sound can be checked from one machine: the calling convention, how the
-  # system maps executable memory, and what the CPU does with a NaN are all properties of
-  # the platform.
+  # every target release.yml ships — five architectures and systems, and the static musl
+  # build of x86-64 Linux — each of which has a leg here, because none of what makes that
+  # sound can be checked from one machine: the calling convention, how the system maps
+  # executable memory, how a static binary resolves a symbol, and what the CPU does with a
+  # NaN are all properties of the platform.
   #
   # ORDER MATTERS. Falling off the JIT is silent — same answers, slower — so every parity
   # check below passes on a platform where the JIT never produced an instruction. That is
@@ -245,12 +246,21 @@ jobs:
   # switched off and requiring a failure. Only then do the three-engine checks mean
   # "native code agrees with the interpreter here".
   #
+  # NO STEP IS SKIPPED ON A LEG WITHOUT ITS REASON BESIDE IT, and none of the reasons is
+  # "the JIT is not checked there". The `if:` conditions below are: the hardened-runtime
+  # signature (macOS only exists there), the kernel's write-then-execute switch (Linux only),
+  # and `vmparity.sh` (bash and /tmp; on Windows `engineparity.py` asks the same of every
+  # example, and names the one that cannot run there).
+  #
   # RUNNERS. `ubuntu-latest` is the control: x86-64 Linux, where the JIT has always run, so
   # a failure on every leg including this one is the scripts and a failure on the others
   # is the platform. `macos-15-intel` is the last Intel macOS image GitHub hosts (macos-13
   # is retired; this one is scheduled to go in 2027) — when it does, x86-64 macOS loses its
   # leg and the release job's cross-built binary for it is unverified again; say so in
   # docs/testing.md rather than deleting the row quietly. `macos-latest` is Apple Silicon.
+  # The musl leg builds the static binary release.yml ships (`build-musl`): there the JIT
+  # cannot find a function in the process by name, so anything it needs and Helix did not
+  # register (the rounding libcalls, say) is a panic only this leg can see.
   #
   # Default features and one build per leg: no Polars, no Postgres — neither touches the
   # JIT, and Polars alone would double the build.
@@ -263,17 +273,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: "Linux x86-64 (control)", os: ubuntu-latest,    exe: "" }
-          - { name: "Linux arm64",            os: ubuntu-24.04-arm, exe: "" }
-          - { name: "macOS arm64",            os: macos-latest,     exe: "" }
-          - { name: "macOS x86-64",           os: macos-15-intel,   exe: "" }
-          - { name: "Windows x86-64",         os: windows-latest,   exe: ".exe" }
+          - { name: "Linux x86-64 (control)",   os: ubuntu-latest,    exe: "",     target: "" }
+          - { name: "Linux x86-64 static musl", os: ubuntu-latest,    exe: "",     target: x86_64-unknown-linux-musl }
+          - { name: "Linux arm64",              os: ubuntu-24.04-arm, exe: "",     target: "" }
+          - { name: "macOS arm64",              os: macos-latest,     exe: "",     target: "" }
+          - { name: "macOS x86-64",             os: macos-15-intel,   exe: "",     target: "" }
+          - { name: "Windows x86-64",           os: windows-latest,   exe: ".exe", target: "" }
     # Git Bash on Windows, so one script text runs on every leg.
     defaults:
       run:
         shell: bash
     env:
-      BIN: target/gate/helix${{ matrix.exe }}
+      # Empty for the runner's own target; set, cargo builds for it and puts it under its name.
+      TARGET: ${{ matrix.target }}
+      BIN: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}gate/helix${{ matrix.exe }}
     steps:
       # Git for Windows rewrites LF to CRLF on checkout by default. The programs under test
       # should be the bytes that are committed, on every leg.
@@ -281,20 +294,35 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (the version in rust-toolchain.toml)
-        run: rustup toolchain install
+        run: |
+          rustup toolchain install
+          if [ -n "$TARGET" ]; then rustup target add "$TARGET"; fi
+      - name: Install the musl C toolchain (the C in the tree, as release.yml builds it)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: helix-jit-${{ matrix.os }}
+          shared-key: helix-jit-${{ matrix.os }}-${{ matrix.target }}
       # `python3` is the Microsoft Store stub on a Windows runner; `python` is the real one.
       - name: Pick the Python
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then echo "PY=python" >> "$GITHUB_ENV"; else echo "PY=python3" >> "$GITHUB_ENV"; fi
       - name: Build the binary
-        run: cargo build --profile gate --bin helix
+        run: cargo build --profile gate --bin helix ${TARGET:+--target "$TARGET"}
       - name: What this leg is
         run: |
           uname -a
           "$BIN" version
+      # The musl leg is only worth its minutes if the binary really is static.
+      - name: The static build is static
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          file "$BIN"
+          out="$(ldd "$BIN" 2>&1 || true)"
+          case "$out" in
+            *"not a dynamic executable"*|*"statically linked"*) echo "static: ok" ;;
+            *) echo "musl build is NOT static:" >&2; echo "$out" >&2; exit 1 ;;
+          esac
       # THE GATE THAT MAKES THE REST MEAN ANYTHING: native code is generated here, or fail.
       - name: Native code is generated on this platform (and the check can fail)
         run: |
@@ -302,27 +330,41 @@ jobs:
           "$PY" scripts/jitlive.py --bin "$BIN"
       # The JIT's own tests: every runner type in jit/ffi.rs against generated code
       # (`runner_types_match_on_this_target`), the differential fuzzers, the kernels' edge
-      # cases. They assert the JIT ENGAGED, so they too fail where it is off.
+      # cases. They assert the JIT ENGAGED, so they too fail where it is off. A filter that
+      # matches nothing passes, so the tests this job exists for are then required BY NAME
+      # in the log: moving them (to the library, say) fails the step instead of emptying it.
       - name: JIT and VM unit tests (differential fuzzers, runner types)
         run: |
-          cargo test --profile gate --bin helix -- vm::tests:: jit:: jitexplain:: simd::
-      # tests/cli.rs does not build on Windows (two of its tests import
-      # `std::os::unix::fs::symlink` unconditionally), so the tests that drive the binary run
-      # on the Unix legs; on Windows `jitlive.py` above and the parity steps below are what
-      # drive it. Making that file build there is its own piece of work.
+          cargo test --profile gate --bin helix ${TARGET:+--target "$TARGET"} -- vm::tests:: jit:: jitexplain:: simd:: 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          for t in runner_types_match_on_this_target \
+                   the_jit_backend_is_ready_exactly_where_the_target_is_supported \
+                   generated_code_uses_this_targets_c_convention \
+                   the_target_gate_and_the_convention_table_name_the_same_targets \
+                   a_backend_that_cannot_compile_is_not_a_declined_shape; do
+            grep -qE "^test .*::$t \.\.\. .*ok" "$RUNNER_TEMP/unit.log" || { echo "FAIL: \`$t\` did not run and pass"; exit 1; }
+          done
+          if [ "$(uname -m)" = "x86_64" ] || [ "$(uname -m)" = "amd64" ]; then
+            grep -qE "^test .*::rounders_agree_without_sse41 \.\.\. .*ok" "$RUNNER_TEMP/unit.log" || { echo "FAIL: rounders_agree_without_sse41 did not run"; exit 1; }
+          fi
+      # The tests that drive the binary, on every leg (Windows included: the two tests in
+      # tests/cli.rs that make symbolic links are `cfg(unix)`, so the file builds there), and
+      # required by name for the same reason as above.
       - name: JIT tests through the binary
-        if: runner.os != 'Windows'
-        run: cargo test --profile gate --test cli jit
-      # Every example and every pinned corpus program: exit status, stdout and stderr
-      # byte-identical on the JIT, the VM and the tree-walker. Agreement only — an example
-      # that cannot run on this platform fails the same way three times and is listed, not
-      # failed (examples/dataframes/io.helix writes under /tmp).
+        run: |
+          cargo test --profile gate ${TARGET:+--target "$TARGET"} --test cli jit 2>&1 | tee "$RUNNER_TEMP/cli.log"
+          for t in jit_explain_reports_which_kernels_compiled jit_explain_lists_any_and_all_sites; do
+            grep -qE "^test $t \.\.\. .*ok" "$RUNNER_TEMP/cli.log" || { echo "FAIL: \`$t\` did not run and pass"; exit 1; }
+          done
+      # Every example and every pinned corpus program, on the JIT, the VM and the
+      # tree-walker: exit status, stdout and stderr byte-identical; every corpus program
+      # printing exactly its `.expected` golden; and every example SUCCEEDING, except one
+      # that `ALLOWED_TO_FAIL` in the script names for this platform with its reason.
       - name: Three-engine parity (examples and corpus)
         run: |
           "$PY" scripts/engineparity.py --selftest
           "$PY" scripts/engineparity.py --bin "$BIN" examples/language examples/numerics examples/dataframes examples/statistics examples/bio tests/corpus
-      # ...and where bash and every example work, the gate itself: each example must also
-      # SUCCEED on all three engines.
+      # ...and where bash and /tmp exist, the gate's own script as well (it is what the
+      # `test` job and scripts/gate.sh run), so this job and the gate cannot drift apart.
       - name: Example parity, every example succeeding (scripts/vmparity.sh)
         if: runner.os != 'Windows'
         run: bash scripts/vmparity.sh

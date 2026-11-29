@@ -3916,10 +3916,15 @@ fn the_jit_declines_cleanly_when_the_system_refuses_executable_memory() {
         .output()
         .expect("python3 is needed to run scripts/jitlive.py");
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    if out.status.code() == Some(77) {
-        eprintln!("skipped: this kernel has no PR_SET_MDWE (Linux 6.3), so nothing can refuse: {text}");
-        return;
-    }
+    // Exit 77 is a kernel older than 6.3, with no switch to make it refuse. That is a FAILURE
+    // here, not a skip: a test that passes without checking anything is how this claim would
+    // go unverified on a machine nobody looks at. Run the gate on a newer kernel.
+    assert_ne!(
+        out.status.code(),
+        Some(77),
+        "this kernel has no PR_SET_MDWE (Linux 6.3), so a refusal of executable memory cannot \
+         be produced and nothing was checked: {text}"
+    );
     assert_eq!(out.status.code(), Some(0), "{text}");
     assert!(text.contains("refused executable memory and Helix declined cleanly"), "{text}");
     assert!(text.contains("not built (no codegen)"), "{text}");
@@ -4743,6 +4748,9 @@ fn a_subscribed_app_replays_identically_on_every_engine() {
 /// Trash and brings it back. The screens must agree on every engine, and the DISK must show
 /// exactly that: the folder outside untouched, nothing made outside the root, the Trash empty
 /// again. Read-only, the same session changes nothing at all.
+// Symbolic links are made with `std::os::unix::fs::symlink`; Windows needs a privilege for
+// them. The file manager's confinement is checked on the Unix legs.
+#[cfg(unix)]
 #[test]
 fn the_file_manager_stays_in_its_root_and_changes_only_what_it_should() {
     use std::fs;
@@ -4839,6 +4847,8 @@ fn the_file_manager_stays_in_its_root_and_changes_only_what_it_should() {
 /// - a folder made in a folder that has become a link;
 /// - a `.trash` that is a link to outside;
 /// - the palette's recent folders asked for a folder it never visited.
+// As above: the races it stages are made of symbolic links (`std::os::unix::fs::symlink`).
+#[cfg(unix)]
 #[test]
 fn the_file_manager_asks_the_disk_again_before_it_acts() {
     use std::fs;

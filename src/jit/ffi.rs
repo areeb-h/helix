@@ -45,27 +45,37 @@ fn note_native_call() {}
 // then requires every name in `RUNNERS` to have been called, so on each platform CI runs on,
 // every `extern "C"` type in this file has carried real arguments to real generated code and
 // brought back the right answer. A runner added without a program there fails that test.
+// A module, not loose `#[cfg(test)]` items, so the panicking-call ratchet in tests/cli.rs
+// (which skips an inline test module's span, and nothing else) sees it as the test code it is.
 #[cfg(test)]
-thread_local! {
-    static RUNNERS_CALLED: std::cell::RefCell<std::collections::BTreeSet<&'static str>> =
-        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+mod runner_record {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    thread_local! {
+        static RUNNERS_CALLED: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
+    }
+
+    pub(super) fn note_runner(name: &'static str) {
+        assert!(super::RUNNERS.contains(&name), "`{name}` is missing from ffi::RUNNERS");
+        RUNNERS_CALLED.with(|r| {
+            r.borrow_mut().insert(name);
+        });
+    }
+
+    /// The runners called on this thread since the last [`reset_runners_called`] (test-only).
+    pub fn runners_called() -> BTreeSet<&'static str> {
+        RUNNERS_CALLED.with(|r| r.borrow().clone())
+    }
+
+    pub fn reset_runners_called() {
+        RUNNERS_CALLED.with(|r| r.borrow_mut().clear());
+    }
 }
 #[cfg(test)]
-fn note_runner(name: &'static str) {
-    assert!(RUNNERS.contains(&name), "`{name}` is missing from ffi::RUNNERS");
-    RUNNERS_CALLED.with(|r| {
-        r.borrow_mut().insert(name);
-    });
-}
-/// The runners called on this thread since the last [`reset_runners_called`] (test-only).
+use runner_record::note_runner;
 #[cfg(test)]
-pub fn runners_called() -> std::collections::BTreeSet<&'static str> {
-    RUNNERS_CALLED.with(|r| r.borrow().clone())
-}
-#[cfg(test)]
-pub fn reset_runners_called() {
-    RUNNERS_CALLED.with(|r| r.borrow_mut().clear());
-}
+pub use runner_record::{reset_runners_called, runners_called};
 /// Every runner in this file, by the name it records (test-only). `call_i64` is listed once
 /// per argument count because each count is its own transmute; `call_f64` is the dormant
 /// `f64` specialization (see `jit.rs`) and is recorded if it ever runs.

@@ -77,6 +77,9 @@ const MAX_ARITY: usize = 6;
 /// Anything else — AArch64 Windows (Cranelift would pick the x64 Windows convention for
 /// it), 32-bit targets, RISC-V, s390x, the BSDs, Android, iOS — keeps declining: correct,
 /// just not native. Adding a target means establishing all three, not editing this list.
+/// Android in particular fails the third: CI's `mobile` job builds an Android binary but
+/// nothing runs it, and the phone profile (`--features mobile`) leaves the `jit` feature
+/// out in any case, so a phone build carries no Cranelift at all.
 ///
 /// Ungated (no `jit` feature needed) so `has_feature("jit")` and `helix jit-explain` can
 /// tell the truth in every build.

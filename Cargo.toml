@@ -245,9 +245,9 @@ libc = "0.2"
 # Safe wrappers for the few system calls `std` lacks: the shared-port listener and the
 # readiness wait in serve.rs, and the terminal width in render.rs. With them those files
 # need no `unsafe`. Already in the tree (through tempfile), so no new crate.
-# `thread` is for one read-only question on AArch64 Linux: which `membarrier` commands the
-# kernel supports (src/jit.rs, `code_publication_available`), asked before the JIT builds.
-rustix = { version = "1.1.6", features = ["std", "net", "event", "termios", "thread"] }
+# (The `jit` feature adds rustix's `thread` module, for one read-only question on AArch64
+# Linux; see that feature. A build without the JIT, such as `mobile`, does not compile it.)
+rustix = { version = "1.1.6", features = ["std", "net", "event", "termios"] }
 bytes = { version = "1", optional = true }
 # Parquet for the native engine (ADR 0033 Stage 2) — the apache crate WITHOUT its
 # arrow half. The codec set exists for cross-engine truth: the polars engine
@@ -307,6 +307,11 @@ jit = [
     "dep:cranelift-jit",
     "dep:cranelift-module",
     "dep:cranelift-native",
+    # One read-only question on AArch64 Linux before the JIT builds: which `membarrier`
+    # commands the kernel supports (src/jit.rs, `code_publication_available`). Here rather
+    # than on the rustix line so a build without the JIT (`mobile`, `appliance`) is
+    # unchanged by it.
+    "rustix/thread",
 ]
 # The native DataFrame engine (ADR 0033 Stage 1): eager, deterministic, frames
 # that follow the language's own scalar semantics (ADR 0034). Serves builds

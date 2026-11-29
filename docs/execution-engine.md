@@ -19,8 +19,9 @@ runs the identical bytecode on the VM.
 
 ### Where the JIT runs
 
-Native code is generated on the five targets Helix is released for: x86-64 and AArch64
-Linux, x86-64 and AArch64 macOS, and x86-64 Windows. On any other target the JIT is
+Native code is generated on every target Helix is released for: x86-64 and AArch64
+Linux (and the static musl build of x86-64 Linux), x86-64 and AArch64 macOS, and x86-64
+Windows. On any other target the JIT is
 compiled in but declines, and the VM runs every guard's bytecode fallback — the same
 answers, slower. `has_feature("jit")` is true only where native code is generated, and
 `helix jit-explain` says which of the cases below applies instead of marking a program's
@@ -59,7 +60,7 @@ Being on for a target rests on four things, none of which is assumed:
   so a NaN's bits are whatever the same CPU gives the interpreter. Transcendentals are
   calls into the interpreter's own functions.
 
-CI's `jit-platforms` job runs on all five targets on real hardware. Its first check
+CI's `jit-platforms` job runs on each of those targets on real hardware. Its first check
 fails if native code is NOT generated there (`scripts/jitlive.py`, which also proves it
 can fail by running itself with the JIT switched off); the three-engine checks follow.
 

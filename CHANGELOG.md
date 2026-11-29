@@ -458,7 +458,7 @@
   tail-recursive numeric functions ran in the bytecode loop — the same answers, many times
   slower — and nothing said so: `has_feature("jit")` answered `true` there, and
   `helix jit-explain` listed every site as "not built". They now compile to native code on
-  all five targets Helix ships for. The reason they did not was the calling convention: the VM
+  every target Helix ships for (the static musl build of x86-64 Linux included). The reason they did not was the calling convention: the VM
   calls generated code as an `extern "C"` function, and the code was generated with the System
   V convention whatever the target, which is only the same thing on x86-64 Linux. It is now
   generated with each target's own C convention, and Helix declines if Cranelift's choice ever
@@ -475,8 +475,11 @@
   stack on the way down, the rounding functions a pre-2008 x86-64 CPU needs are supplied by
   Helix instead of looked up in the process (the lookup fails in a static binary, and the JIT
   library panics), and a refusal of executable memory is remembered for the process instead of
-  recompiling on every run. CI's new `jit-platforms` job runs on all five targets and fails on
-  any where native code is not generated.
+  recompiling on every run. CI's new `jit-platforms` job runs on each of those targets and
+  fails on any where native code is not generated. The phone build (`--features mobile`) has
+  no JIT, as before: the feature is not in that profile, and Android is not a target the JIT
+  generates code for. Its dependency tree and every crate's features are what they were: the
+  one addition the JIT needs from rustix (`thread`) comes with the `jit` feature.
 - **`to_json` writes JSON directly.** It used to build a `serde_json` tree and serialize that;
   it now writes straight into one buffer, byte-for-byte what the old route wrote (checked
   against it on 20,000 random values), without the intermediate tree. One visible difference:
