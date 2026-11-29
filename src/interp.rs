@@ -84,7 +84,7 @@ pub struct Interp {
     /// `take_heads_for` per function body, computed once. The entry holds the body's `Rc`,
     /// which keeps its address from being reused by a different body (a REPL frees old
     /// statements) — a stale entry would license a take the analysis never proved.
-    take_cache: FxHashMap<usize, (Rc<Expr>, TakeHeads)>,
+    take_cache: FxHashMap<usize, (std::sync::Arc<Expr>, TakeHeads)>,
     fold_mut_names: std::collections::HashSet<String>,
     /// Every top-level name the program binds — what a frame verb's resolver must tell from
     /// a column's name when the sandbox does not hold it (`fold_unknown_name`).
@@ -443,7 +443,7 @@ impl Interp {
                 let param_names: Vec<String> = params.iter().map(|(n, _)| n.clone()).collect();
                 let f = Value::Function(Rc::new(crate::value::FuncVal {
                     params: Rc::new(param_names),
-                    body: Rc::new(body.clone()),
+                    body: std::sync::Arc::new(body.clone()),
                     captured: Rc::new(Vec::new()),
                     defaults: Rc::new(trailing_defaults(defaults)),
                     decl_name: Some(std::rc::Rc::from(name.as_str())),
@@ -490,7 +490,7 @@ impl Interp {
                 let param_names: Vec<String> = params.iter().map(|(n, _)| n.clone()).collect();
                 let f = Value::Function(Rc::new(crate::value::FuncVal {
                     params: Rc::new(param_names),
-                    body: Rc::new(body.clone()),
+                    body: std::sync::Arc::new(body.clone()),
                     captured: Rc::new(Vec::new()), // top-level fn: free names are globals
                     defaults: Rc::new(trailing_defaults(defaults)),
                     decl_name: Some(std::rc::Rc::from(name.as_str())),
@@ -1104,7 +1104,7 @@ impl Interp {
                 // sites: `values_equal` compares that pointer.
                 Ok(Value::Function(Rc::new(crate::value::FuncVal {
                     params: Rc::new(params.clone()),
-                    body: Rc::clone(body),
+                    body: std::sync::Arc::clone(body),
                     captured: Rc::new(captured),
                     defaults: Rc::new(defaults.iter().filter_map(const_default_value).collect()),
                     decl_name: None,
@@ -1254,8 +1254,8 @@ impl Interp {
     }
 
     /// `take_heads_for` over a function body's parameters, cached per body.
-    fn take_heads_of(&mut self, body: &Rc<Expr>, params: &[String]) -> TakeHeads {
-        let key = Rc::as_ptr(body) as usize;
+    fn take_heads_of(&mut self, body: &std::sync::Arc<Expr>, params: &[String]) -> TakeHeads {
+        let key = std::sync::Arc::as_ptr(body) as usize;
         if let Some((_, heads)) = self.take_cache.get(&key) {
             return heads.clone();
         }

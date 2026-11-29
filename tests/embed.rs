@@ -634,3 +634,22 @@ fn main() = ui.app(spec)
     assert!(t.elapsed() < Duration::from_secs(1), "dropping the app took {:?}", t.elapsed());
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected));
 }
+
+/// A second start in one process — a host that stops its app in the background and restores it
+/// in the foreground — reads the standard library the first start parsed and kept, and its
+/// screens are the same bytes: the first frame, and the patch an event sends.
+#[test]
+fn a_second_start_in_a_process_sends_the_same_frames() {
+    let _one = one_at_a_time();
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let (on_frame, rx) = frames_into();
+        let app = App::start(Config::new(stopwatch(), on_frame)).expect("the stopwatch starts");
+        let first = next_frame(&rx, "the first screen");
+        app.send(Event::from_json(r#"{"mods":"","msg":"lap","value":null}"#).unwrap()).unwrap();
+        let lap = next_frame(&rx, "a lap");
+        assert_eq!(app.stop(), Exit::Stopped);
+        runs.push((first, lap));
+    }
+    assert_eq!(runs[0], runs[1], "a second start drew something else");
+}

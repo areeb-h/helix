@@ -412,3 +412,37 @@ commit.
 
 (The sequential wall run after this change read events 20–30% slower; the same binaries
 interleaved on a quiet machine, above, do not differ: that run was the machine's load.)
+
+### 9.4 std.ui parsed once per process (`src/module.rs`, the AST's lambda bodies)
+
+In a process that runs apps for a host, the first load of a compiled-in std module keeps its
+parse (`PARSED_STD`, a `OnceLock` per module), and every later load gets a copy instead of lexing
+and parsing 300 KB again. A copy costs 5.0 M Ir against 72 M for the parse, measured on its own.
+Two things had to be true for that. First, the AST must cross threads, since each app has a
+thread of its own: lambda bodies, the AST's one `Rc`, are now `Arc`s. Second, a copy must own
+every lambda body, as a fresh parse does: fold rewrites a body in place only where it is the one
+owner, so a body shared with the kept copy would leave the program folded less.
+`fold::owned_copy` gives each body its own allocation, both when the parse is kept and when it is
+handed out. The tests: the kept parse's `Debug` text equals a fresh parse's (every node, name and
+position) and no body in a copy is shared (`module::kept_std_tests`); a second start in a process
+sends the same first frame and patch, byte for byte (`tests/embed.rs`). Only the compiled-in text
+is kept, only in an embedded process; the command line, and a `HELIX_PATH` copy of `std/`, parse
+every time as before. A parse that noted a use of a loop-local name (a note the checker reads) is
+not kept. Before: 9.3's commit.
+
+| | before | after | change |
+|---|---:|---:|---:|
+| stopwatch: **second** start in a process, to the first frame (Ir) | 215,820,880 | 151,984,598 | **−29.6%** |
+| clock: second start (Ir) | 210,615,783 | 146,438,523 | **−30.5%** |
+| gallery: second start (Ir) | 513,333,373 | 449,366,845 | −12.5% |
+| stopwatch / gallery: restart in-process, wall (ms) | 39.45 / 90.01 | 27.02 / 68.78 | −32% / −24% |
+| stopwatch / clock / gallery: **first** start (Ir; the copy kept) | 216.52 / 211.09 / 514.40 M | 220.05 / 214.49 / 517.88 M | **+1.6 / +1.6 / +0.7%** |
+| RSS after the first frame, system allocator (the kept AST) | 19.4–19.8 MB | 23.4–23.6 MB | **+3.8 MB** for the process's life |
+| peak RSS over two starts, system allocator | 25.0–25.5 MB | 23.4–23.6 MB | −1.8 MB (no second parse) |
+| events (Ir; `Arc` for closures' bodies) | | | −0.2 to +0.5% |
+
+The trade, plainly: a host that starts its app once per process pays 3.5 M Ir (1.6%) and about
+4 MB for nothing. One that stops its app in the background and restores it in the foreground, as
+docs/embedding.md tells a host to, gets back about 65 M Ir (30%) on every return after the first.
+Keeping the parse only from the second load on would make the first start free, but leave the
+first return paying the parse plus the copy; not done here.

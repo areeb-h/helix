@@ -336,9 +336,11 @@ pub enum Expr {
         /// SHARED, not owned. Every closure the walker creates from this site holds this
         /// node, so "same code" is a pointer comparison — the fact function equality is
         /// built on (`values_equal`) — and creating a closure copies a pointer, not a
-        /// tree. Passes that rewrite in place go through `Rc::make_mut`, which is free
-        /// while the count is one, as it is until a program runs.
-        body: std::rc::Rc<Expr>,
+        /// tree. Passes that rewrite in place go through `Arc::make_mut`, which is free
+        /// while the count is one, as it is until a program runs. An `Arc`, not an `Rc`, so
+        /// that a parsed module can be kept for the process and handed to the next app's
+        /// thread (`module::parsed_std`); a kept body is shared, and copied on its first write.
+        body: std::sync::Arc<Expr>,
         /// `Some(path)` when this lambda was SYNTHESIZED from a bare bound function —
         /// `xs.map(double)` reads as `(it) => double(it)` — and `path` is the `double` it
         /// came from. The array reading uses the lambda, so kernels, the checker and the

@@ -371,7 +371,7 @@ fn stmt_names(stmt: &Stmt) -> Vec<String> {
 }
 
 /// The body of every lambda under `e`, preorder.
-fn lambda_bodies(e: &Expr) -> Vec<Rc<Expr>> {
+fn lambda_bodies(e: &Expr) -> Vec<std::sync::Arc<Expr>> {
     let mut out = Vec::new();
     crate::visit::walk_expr(e, &mut |x| {
         if let Expr::Lambda { body, .. } = x {
@@ -617,7 +617,7 @@ fn fold_expr(
             // In place or not at all: a body another owner shares (the sandbox holds a
             // closure over it) would be re-allocated by `make_mut`, and the checker's type
             // map knows every node inside by its address.
-            if let Some(b) = Rc::get_mut(body) {
+            if let Some(b) = std::sync::Arc::get_mut(body) {
                 fold_expr(b, sb, sp, done, bound, false)?;
             }
             bound.truncate(mark);
@@ -970,6 +970,25 @@ fn known_closed_in(e: &Expr, sb: &Sandbox, bound: &[String], inner: &mut Vec<Str
 
 /// Give every lambda under `e` a body of its own — a copy of a function must not share the
 /// program's nodes (see [`Sandbox::hoist_fn`]).
+/// A copy of `stmts` that owns every one of its lambda bodies, as a fresh parse does: what the
+/// module loader hands a program from the standard library it keeps parsed for the process
+/// (`module::parsed_std`). A body shared with the kept copy could not be folded in place
+/// (`fold_expr` folds a body only where it is the one owner), so the program would be another.
+pub(crate) fn owned_copy(stmts: &[Stmt]) -> Vec<Stmt> {
+    let mut out = stmts.to_vec();
+    for s in &mut out {
+        match s {
+            Stmt::Assign { value, .. } | Stmt::Expr(value) => unshare_lambdas(value),
+            Stmt::Func { defaults, body, .. } => {
+                defaults.iter_mut().flatten().for_each(unshare_lambdas);
+                unshare_lambdas(body);
+            }
+            Stmt::Import { .. } => {}
+        }
+    }
+    out
+}
+
 pub(super) fn unshare_lambdas(e: &mut Expr) {
     match e {
         Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Missing
@@ -1017,7 +1036,7 @@ pub(super) fn unshare_lambdas(e: &mut Expr) {
             defaults.iter_mut().for_each(unshare_lambdas);
             let mut owned: Expr = (**body).clone();
             unshare_lambdas(&mut owned);
-            *body = Rc::new(owned);
+            *body = std::sync::Arc::new(owned);
         }
         Expr::Let { bindings, body, .. } => {
             bindings.iter_mut().for_each(|(_, v)| unshare_lambdas(v));
@@ -1295,7 +1314,7 @@ mod tests {
     /// receiver type on the VM, which then had no `join` to offer.)
     #[test]
     fn a_fold_leaves_every_other_node_where_the_checker_typed_it() {
-        fn lambda_body(stmt: &Stmt) -> &Rc<Expr> {
+        fn lambda_body(stmt: &Stmt) -> &std::sync::Arc<Expr> {
             if let Stmt::Func { body: Expr::CallValue { callee, .. }, .. } = stmt
                 && let Expr::Lambda { body, .. } = &**callee
             {
@@ -1304,11 +1323,11 @@ mod tests {
             panic!("not the shape this test builds: {stmt:?}");
         }
         let mut stmts = parsed("fn g(y) = y + 1\nfn on(l, k) = ((x) => g(1) + x + k)(l)\nprint(on(2, 3))");
-        let before = Rc::as_ptr(lambda_body(&stmts[1]));
+        let before = std::sync::Arc::as_ptr(lambda_body(&stmts[1]));
         let mut types = TypeMap::default();
         fold_program_with(&mut stmts, &mut types, false).unwrap_or_else(|e| panic!("{}", e.message));
         let body = lambda_body(&stmts[1]);
-        assert_eq!(before, Rc::as_ptr(body), "the lambda body moved");
+        assert_eq!(before, std::sync::Arc::as_ptr(body), "the lambda body moved");
         // …and the call inside it still folded: `g(1) + x + k` is `(2 + x) + k`.
         assert!(
             matches!(&**body, Expr::Binary { left, .. } if matches!(&**left, Expr::Binary { left: l2, .. } if matches!(**l2, Expr::Int(2)))),

@@ -19,7 +19,8 @@ embed-bench <app.helix> [options]   run an app through helix::embed and measure 
   --ticks SECS            after the events, take the frames the app's own timers send for SECS
   --idle SECS             then sit idle for SECS and report each thread's wake-ups
   --frames-out FILE       write every frame, one per line
-  --exit-at-first-frame   exit the process inside the first on_frame (for callgrind and DHAT)
+  --exit-at-first-frame   exit the process inside the first on_frame of the last start (for
+                          callgrind and DHAT; with --repeat 2, the second start in a process)
 ";
 
 pub fn run() {
@@ -41,6 +42,7 @@ pub fn run() {
     for rep in 0..repeat {
         let (tx, rx) = channel::<(String, Instant)>();
         let mut seen = 0u64;
+        let exit_at_first = exit_at_first && rep + 1 == repeat;
         let on_frame = move |frame: &str| {
             // On the runtime's thread, at the moment the frame is handed over.
             let at = Instant::now();

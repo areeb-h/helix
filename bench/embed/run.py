@@ -4,6 +4,7 @@
     bench/embed/run.py build              # the hosts and the `helix` executable, one profile
     bench/embed/run.py startup            # callgrind: App::start -> first on_frame, by phase
     bench/embed/run.py events             # callgrind: App::send -> on_frame -> wait, per event
+    bench/embed/run.py restart            # callgrind: a first start in a process, and a second
     bench/embed/run.py idle-ir            # callgrind: one idle round, one timer round
     bench/embed/run.py wall               # wall time, embedded and child, with spread
     bench/embed/run.py idle               # wake-ups over 30 s, embedded and child (+ strace)
@@ -353,6 +354,34 @@ def first_frame_cut(rows):
         if r["segment"].endswith("before FRAME#1"):
             break
     return out
+
+
+def start_totals(dumps):
+    """Each start's instructions, `App::start` to its first frame, when one process starts the
+    app more than once (`--repeat`): the first, then each restart."""
+    totals, acc, counting = [], 0, False
+    for d in dumps:
+        t = short_trigger(d["trigger"])
+        if counting:
+            acc += d["ir"]
+        if t == "before App>::start":
+            counting, acc = True, 0
+        elif t == "before FRAME" and counting:
+            totals.append(acc)
+            counting = False
+    return totals
+
+
+def cmd_restart(a):
+    """`App::start` to the first frame for the first start in a process and for a second one,
+    under callgrind (`embed-bench --repeat 2`)."""
+    res = load(a, "restart") or {}
+    for app in a.apps:
+        dumps, _ = run_callgrind([binary(a, "embed-bench"), APPS[app], "--repeat", "2"], [("before", START), ("before", FRAME)], os.path.join(a.out, "cg"), f"restart-{app}")
+        totals = start_totals(dumps)
+        res[app] = totals
+        print(f"  {app}: " + ", ".join(f"start {i + 1}: {t:,} Ir" for i, t in enumerate(totals)))
+    save(a, "restart", res)
 
 
 def cmd_startup(a):
@@ -1245,6 +1274,11 @@ def cmd_compare(a):
             w = ea.get(app, {}).get("summary", {}).get(m)
             if w:
                 rows.append((f"{app} `{m}`: send → on_frame → wait (Ir)", v["median_later"]["send"] + v["median_later"]["tail"], w["median_later"]["send"] + w["median_later"]["tail"]))
+    rb, ra = ld(b, "restart"), ld(f, "restart")
+    for app in rb:
+        if app in ra:
+            for i, (x, y) in enumerate(zip(rb[app], ra[app])):
+                rows.append((f"{app}: {'first start' if i == 0 else 'second start'} in a process, to the first frame (Ir)", x, y))
     ib, ia = ld(b, "idle_ir"), ld(f, "idle_ir")
     for k in ib:
         if k in ia and ib[k].get("median") and ia[k].get("median"):
@@ -1282,7 +1316,7 @@ def load(a, name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["build", "startup", "events", "idle-ir", "wall", "idle", "memory", "frames", "phases", "size", "report", "compare", "all"])
+    ap.add_argument("command", choices=["build", "startup", "events", "idle-ir", "wall", "idle", "memory", "frames", "phases", "restart", "size", "report", "compare", "all"])
     ap.add_argument("--target-dir", default=os.path.join(ROOT, "target", "embed-perf"))
     ap.add_argument("--out", default=None)
     ap.add_argument("--bin-dir", default=None, help="measure these binaries instead of the build's")
@@ -1306,9 +1340,9 @@ def main():
         "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER": "aarch64-linux-gnu-gcc",
     }
     cmds = {"build": cmd_build, "startup": cmd_startup, "events": cmd_events, "idle-ir": cmd_idle_ir, "wall": cmd_wall,
-            "idle": cmd_idle, "memory": cmd_memory, "frames": cmd_frames, "phases": cmd_phases, "size": cmd_size, "report": cmd_report, "compare": cmd_compare}
+            "idle": cmd_idle, "memory": cmd_memory, "frames": cmd_frames, "phases": cmd_phases, "size": cmd_size, "report": cmd_report, "compare": cmd_compare, "restart": cmd_restart}
     if a.command == "all":
-        for c in ["startup", "events", "phases", "idle-ir", "frames", "wall", "idle", "memory"]:
+        for c in ["startup", "restart", "events", "phases", "idle-ir", "frames", "wall", "idle", "memory"]:
             cmds[c](a)
     else:
         cmds[a.command](a)

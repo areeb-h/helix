@@ -1109,7 +1109,7 @@ impl<'t> Specializer<'t> {
                 for p in params.iter() {
                     env.shadow(p);
                 }
-                if let Some(b) = Rc::get_mut(body) {
+                if let Some(b) = std::sync::Arc::get_mut(body) {
                     self.substitute(b, env, depth, sb, done);
                 }
                 env.truncate(mark);
@@ -1523,7 +1523,7 @@ pub(super) fn replace_idents(e: &mut Expr, with: &dyn Fn(&str) -> Option<Expr>, 
             defaults.iter_mut().for_each(|d| replace_idents(d, with, shadow));
             let mark = shadow.len();
             shadow.extend(params.iter().cloned());
-            if let Some(b) = Rc::get_mut(body) {
+            if let Some(b) = std::sync::Arc::get_mut(body) {
                 replace_idents(b, with, shadow);
             }
             shadow.truncate(mark);

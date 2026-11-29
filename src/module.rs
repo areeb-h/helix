@@ -618,6 +618,36 @@ pub const EMBEDDED: &[(&str, &str)] = &[
     ("std/model.helix", include_str!("../std/model.helix")),
 ];
 
+/// A module's text, lexed and parsed.
+fn parse_text(src: &str, fname: &str) -> Result<Vec<Stmt>, Diag> {
+    let toks = crate::lexer::lex(src).map_err(|e| e.into_diag(src, fname))?;
+    crate::parser::parse(toks).map_err(|e| e.into_diag(src, fname))
+}
+
+/// [`EMBEDDED`]'s modules as parsed, kept for the process once an app has loaded them.
+///
+/// An embedded app runs on a thread of its own, started for it, and a host that stops its app
+/// in the background and restores it in the foreground (docs/embedding.md) starts one again and
+/// again in one process; each start read std.ui's 300 KB again, 72 M instructions, a third of a
+/// small app's first frame. Its text is compiled in, so its parse is the same every time.
+static PARSED_STD: [std::sync::OnceLock<Vec<Stmt>>; EMBEDDED.len()] = [const { std::sync::OnceLock::new() }; EMBEDDED.len()];
+
+/// The embedded module `i` (whose text is `src`), parsed: the kept parse when there is one,
+/// copied so that the program owns every node of it, exactly as a fresh parse leaves it
+/// (`fold::owned_copy`); else parsed now, and kept. A parse that noted a use of a loop-local name
+/// is not kept, since that note is the parse's (`parser::loop_locals_noted`).
+fn parsed_std(i: usize, src: &str, fname: &str) -> Result<Vec<Stmt>, Diag> {
+    if let Some(kept) = PARSED_STD[i].get() {
+        return Ok(crate::fold::owned_copy(kept));
+    }
+    let noted = crate::parser::loop_locals_noted();
+    let stmts = parse_text(src, fname)?;
+    if crate::parser::loop_locals_noted() == noted {
+        let _ = PARSED_STD[i].set(crate::fold::owned_copy(&stmts));
+    }
+    Ok(stmts)
+}
+
 /// The embedded source at `p`, when `p` is under [`EMBED_ROOT`].
 fn embedded(p: &Path) -> Option<&'static str> {
     let rel = normalize(p);
@@ -704,8 +734,15 @@ impl Loader {
             .read_to_string(&canon)
             .map_err(|e| format!("error: cannot read `{}`: {}\n", canon.shown(), e))?;
         let fname = canon.to_string_lossy().into_owned();
-        let toks = crate::lexer::lex(&src).map_err(|e| e.into_diag(&src, &fname))?;
-        let mut stmts = crate::parser::parse(toks).map_err(|e| e.into_diag(&src, &fname))?;
+        // The compiled-in standard library, in a process that runs apps for a host, is parsed
+        // once (`parsed_std`); anything else, every time it is loaded.
+        let kept = (crate::launch::is_embedded() && canon.starts_with(EMBED_ROOT))
+            .then(|| EMBEDDED.iter().position(|(_, text)| *text == src))
+            .flatten();
+        let mut stmts = match kept {
+            Some(i) => parsed_std(i, &src, &fname)?,
+            None => parse_text(&src, &fname)?,
+        };
 
         // Lower `import python.a.b [as alias]` into `alias = python.import("a.b")`
         // before resolving file imports — so it rides the normal pipeline (and the
@@ -1537,7 +1574,7 @@ fn rw(e: &mut Expr, ctx: &Ctx, bound: &HashSet<String>) -> Result<(), HelixError
             }
             let mut b = bound.clone();
             b.extend(params.iter().cloned());
-            rw(std::rc::Rc::make_mut(body), ctx, &b)?;
+            rw(std::sync::Arc::make_mut(body), ctx, &b)?;
         }
         Expr::Let { bindings, body, .. } => {
             let mut b = bound.clone();
@@ -1720,5 +1757,49 @@ fn module_of(recv: &Expr, ctx: &Ctx, bound: &HashSet<String>) -> Option<String> 
     match recv {
         Expr::Ident { name, .. } if !bound.contains(name) => ctx.imports.get(name).cloned(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod kept_std_tests {
+    use super::*;
+
+    /// The standard library kept for the process is what parsing it afresh gives — every node,
+    /// position and name (the AST's `Debug` text is compared whole) — and each program handed a
+    /// copy owns every lambda body in it, as after a parse: fold rewrites a body in place only
+    /// where it is the one owner, so a body shared with the kept copy would leave the program
+    /// folded less than one parsed afresh.
+    #[test]
+    fn the_kept_standard_library_is_a_fresh_parse_and_its_copies_own_their_bodies() {
+        for (i, (name, text)) in EMBEDDED.iter().enumerate() {
+            let fresh = parse_text(text, name).expect("std parses");
+            let first = parsed_std(i, text, name).expect("std parses");
+            assert!(PARSED_STD[i].get().is_some(), "{name} is kept after its first parse");
+            let again = parsed_std(i, text, name).expect("a kept copy");
+            let fresh_text = format!("{fresh:?}");
+            assert_eq!(fresh_text, format!("{first:?}"), "{name}: the first parse");
+            assert_eq!(fresh_text, format!("{again:?}"), "{name}: the kept copy");
+            assert_eq!(fresh_text, format!("{:?}", PARSED_STD[i].get().unwrap()), "{name}: what is kept");
+            let mut bodies = 0;
+            for s in &again {
+                let mut owned = |e: &Expr| {
+                    crate::visit::walk_expr(e, &mut |x| {
+                        if let Expr::Lambda { body, .. } = x {
+                            bodies += 1;
+                            assert_eq!(std::sync::Arc::strong_count(body), 1, "{name}: a lambda body shared with the kept copy");
+                        }
+                    })
+                };
+                match s {
+                    Stmt::Assign { value, .. } | Stmt::Expr(value) => owned(value),
+                    Stmt::Func { defaults, body, .. } => {
+                        defaults.iter().flatten().for_each(&mut owned);
+                        owned(body);
+                    }
+                    Stmt::Import { .. } => {}
+                }
+            }
+            assert!(i > 0 || bodies > 100, "std.ui has lambdas, and each was looked at ({bodies})");
+        }
     }
 }

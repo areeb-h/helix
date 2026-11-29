@@ -283,7 +283,7 @@ fn desugar_sort_by(recv: Expr, args: Vec<Expr>, l: usize, c: usize) -> Result<Ex
         anns: Vec::new(),
         defaults: Vec::new(),
         bound: None,
-        body: std::rc::Rc::new(Expr::Index {
+        body: std::sync::Arc::new(Expr::Index {
             recv: Box::new(s()),
             index: Box::new(Expr::Ident { name: "$si".to_string(), line: l, col: c }),
             line: l,
@@ -452,7 +452,7 @@ fn wrap_bound_fn_arg(name: &str, args: Vec<Expr>, l: usize, c: usize) -> Vec<Exp
         anns: Vec::new(),
         defaults: Vec::new(),
         bound: origin,
-        body: std::rc::Rc::new(body),
+        body: std::sync::Arc::new(body),
     }]
 }
 
@@ -486,7 +486,7 @@ fn wrap_bound_pair_fn(f: Expr, l: usize, c: usize) -> Expr {
         anns: Vec::new(),
         defaults: Vec::new(),
         bound: Some(Box::new(f)),
-        body: std::rc::Rc::new(body),
+        body: std::sync::Arc::new(body),
     }
 }
 
@@ -565,7 +565,7 @@ fn desugar_order_by(
         // `(k, n) => K`, or an implicit-`it` bare expression).
         let (params, key) = match args.len() {
             1 => match args.pop().unwrap() {
-                Expr::Lambda { params, body, .. } if !params.is_empty() => (params, std::rc::Rc::unwrap_or_clone(body)),
+                Expr::Lambda { params, body, .. } if !params.is_empty() => (params, std::sync::Arc::unwrap_or_clone(body)),
                 Expr::Lambda { .. } => {
                     return Err(HelixError::new(
                         format!("`{name}` needs a key function with at least one parameter"),
@@ -611,7 +611,7 @@ fn desugar_order_by(
         let keys = Expr::Method {
             recv: Box::new(ident("$obe")),
             name: "map".to_string(),
-            args: vec![Expr::Lambda { params, anns: Vec::new(), defaults: Vec::new(), bound: None, body: std::rc::Rc::new(key) }],
+            args: vec![Expr::Lambda { params, anns: Vec::new(), defaults: Vec::new(), bound: None, body: std::sync::Arc::new(key) }],
             named: vec![],
             ufcs: None,
             line,
@@ -709,7 +709,7 @@ fn desugar_order_by(
         anns: Vec::new(),
         defaults: Vec::new(),
         bound: None,
-        body: std::rc::Rc::new(Expr::If {
+        body: std::sync::Arc::new(Expr::If {
             cond: Box::new(Expr::Binary {
                 op,
                 left: Box::new(index(ident("$ob_b"), key_idx)),
@@ -877,7 +877,7 @@ fn desugar_order_by(
                             // the test the guard one level up already uses.
                             defaults: Vec::new(),
                             bound: None,
-                            body: std::rc::Rc::new(Expr::Binary {
+                            body: std::sync::Arc::new(Expr::Binary {
                                 op: BinOp::Ne,
                                 left: Box::new(ident("$nanq")),
                                 right: Box::new(ident("$nanq")),
@@ -2398,7 +2398,7 @@ impl Parser {
                     anns: Vec::new(),
                     defaults: Vec::new(),
                     bound: None,
-                    body: std::rc::Rc::new(body),
+                    body: std::sync::Arc::new(body),
                 }));
             }
             return Ok(None);
@@ -2482,7 +2482,7 @@ impl Parser {
                 anns,
                 defaults: defaults.into_iter().flatten().collect(),
                 bound: None,
-                body: std::rc::Rc::new(body),
+                body: std::sync::Arc::new(body),
             }));
         }
 
@@ -3814,7 +3814,7 @@ impl Parser {
                 if let Some(origin) = bound {
                     Self::relocate(origin, l, c);
                 }
-                Self::relocate(std::rc::Rc::make_mut(body), l, c);
+                Self::relocate(std::sync::Arc::make_mut(body), l, c);
             }
             Expr::Let { bindings, body, .. } => {
                 for (_, v) in bindings {
@@ -4774,6 +4774,17 @@ fn gone_hint(why: Gone) -> &'static str {
     }
 }
 
+/// How many uses of a loop-local name the parser has noted on this thread. A module whose parse
+/// noted one is not kept for the process (`module::parsed_std`): the note belongs to that parse.
+pub(crate) fn loop_locals_noted() -> usize {
+    GONE_USES.with(|t| {
+        let noted = t.take();
+        let n = noted.len();
+        t.set(noted);
+        n
+    })
+}
+
 /// Forget every use [`loop_local_hint`] knows: the check they were recorded for is over.
 pub(crate) fn forget_loop_locals() {
     GONE_USES.with(|t| t.set(Vec::new()));
@@ -5503,7 +5514,7 @@ impl Parser {
             anns: Vec::new(),
             defaults: Vec::new(),
             bound: None,
-            body: std::rc::Rc::new(body),
+            body: std::sync::Arc::new(body),
         };
         let reduce = |recv: Expr| Expr::Method {
             recv: Box::new(recv),
