@@ -938,11 +938,16 @@ fn advance(x, t) = if x.once then {...x, fired: true} else do {
   {...x, due: if next <= t then t + x.every / 1000.0 else next}
 }
 
-# How long the loop may sleep: until the next timer, at most a second (so a closed client is
-# still noticed), never negative.
-fn sleep_ms(timers0, t) = do {
+# How long the loop may sleep: until the next timer, never negative, and over a socket or a
+# window's link at most a second (so a closed client is still noticed). Over an embedding
+# host's link (ADR 0069 D3) nothing needs noticing — the link itself wakes the wait when the host
+# sends an event, asks a question or lets go — so the loop sleeps until the next timer is due,
+# and with none running until the host does something: an idle embedded app does not wake.
+HOST_IDLE_MS = 2147483647
+fn sleep_ms(timers0, t, transport = "") = do {
   timers = timers0.filter((x) => not x.fired)
-  if timers.count() == 0 then 1000 else clamp(round((timers.map((x) => x.due).min() - t) * 1000.0), 0, 1000)
+  cap = if transport == "host" then HOST_IDLE_MS else 1000
+  if timers.count() == 0 then cap else clamp(round((timers.map((x) => x.due).min() - t) * 1000.0), 0, cap)
 }
 
 # --- Motion. -----------------------------------------------------------------------------
@@ -4234,7 +4239,7 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
   # The streams are waited on too: one whose reader was slower than a frame keeps the rest of
   # it in a backlog, which `wait` writes as soon as the reader makes room — without it, an idle
   # app's last frame stayed half-delivered until it sent another.
-  ready = l.wait(conns.concat(streams), sleep_ms(timers, clock_monotonic()))
+  ready = l.wait(conns.concat(streams), sleep_ms(timers, clock_monotonic(), rt.get("transport") ?? ""))
   fresh = l.accept_poll()
   live = if fresh.is_missing() then conns else conns.concat([fresh])
   st = live.reduce({model: model, rt: rt, keep: [], streams: [], changed: false, acks: []}, (s, c) => handle(spec, s, c))

@@ -385,3 +385,30 @@ fixture tests, and `child-bench --frames-out` before and after). Before: 9.1's c
 Where it went (stopwatch): the design's 32.8 M at `ui.app` and 6.0 M of fold are gone; reading
 the literal costs 3.3 M of lexing and parsing, 0.3 M of module load and 1.2 M of compiling,
 which an app with its own design (the gallery) pays for nothing.
+
+### 9.3 No idle wake-up over the host's link (`std/ui.helix`, `src/localnet.rs`)
+
+The loop's wait was capped at a second "so a closed client is still noticed", which over a
+socket it must be. Over the host's link nothing needs noticing: the link itself wakes the wait
+when the host sends an event, asks for the model or lets go (stop, or a dropped `App`, closes the
+channel). So over that link only, `sleep_ms` sleeps until the next timer is due, and with none
+running until the host does something; `Link::wait` takes a host's wait up to `i32::MAX` ms
+(a window's stays at most a minute). Sockets and windows are unchanged.
+`tests/embed.rs` holds each wake: an idle app does not wake in 3.5 s (it woke 3 times before this
+change: the test fails on the previous commit), an event is drawn at once, the stopwatch's own
+50 ms timer keeps ticking, `App::model` is answered and `stop` returns within a second, a 1.3 s
+timer fires when due and not before, and dropping the `App` ends it at once. Before: 9.2's
+commit.
+
+| | before | after |
+|---|---:|---:|
+| idle stopwatch, embedded: the runtime thread's wake-ups in 30 s | 30 | **0** |
+| idle stopwatch, embedded: syscalls in the 30 s (strace -f -c) | futex 28 | **none** |
+| idle stopwatch, embedded: loop rounds in 8 s under callgrind (38.6 K Ir each) | 8 | **0** |
+| clock (`ui.every(1000)`), embedded: wake-ups in 30 s | 31 | 31 (its timer) |
+| idle stopwatch, child `helix run`: wake-ups in 30 s | 30 | 30 (unchanged: a socket) |
+| start-up and events (Ir) | | ±0.3% |
+| stopwatch events / gallery tab switch, wall, interleaved A/B on a quiet machine (ms) | 0.31–0.36 / 5.23–5.58 | 0.30–0.37 / 5.25–6.05 |
+
+(The sequential wall run after this change read events 20–30% slower; the same binaries
+interleaved on a quiet machine, above, do not differ: that run was the machine's load.)

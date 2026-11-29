@@ -500,11 +500,17 @@ def cmd_idle_ir(a):
             if t == "before Link>::wait":
                 merged.append(acc)
                 acc = 0
-        merged = merged[2:] or merged  # skip the first rounds after the first frame
-        rep = [f for p, t, ir, f in rounds if t == "before Link>::wait"][-1] if rounds else None
+        # The first round is the first frame's; the rest are the window's own. An app that does
+        # not wake while idle has none (an embedded app with no timer, since the loop's wait
+        # over the host's link has no one-second cap).
+        merged = merged[1:]
+        rep = [f for p, t, ir, f in rounds if t == "before Link>::wait"][-1] if len(rounds) > 2 else None
         res[app] = {"rounds": merged, "median": statistics.median(merged) if merged else None,
-                    "buckets": buckets(self_costs(rep)) if rep else {}}
-        print(f"  {app}: {len(merged)} rounds, median {res[app]['median']:,.0f} Ir per round")
+                    "buckets": buckets(self_costs(rep)) if rep and merged else {}}
+        if merged:
+            print(f"  {app}: {len(merged)} rounds in 8 s, median {res[app]['median']:,.0f} Ir per round")
+        else:
+            print(f"  {app}: no round in 8 s: the loop did not wake")
     save(a, "idle_ir", res)
 
 

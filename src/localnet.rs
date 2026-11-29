@@ -59,6 +59,9 @@ pub enum Incoming {
     Request { method: String, path: String, query: String, body: String, reply: Option<ReplyFn> },
 }
 
+/// The longest a host's link waits in one call: std.ui's `HOST_IDLE_MS`, about 24.8 days.
+pub const HOST_WAIT_MAX_MS: i64 = i32::MAX as i64;
+
 /// The listener's half: requests in, frames out.
 pub struct Link {
     rx: Receiver<Incoming>,
@@ -108,12 +111,16 @@ impl Link {
     }
 
     /// Block until a request is waiting or `ms` pass — the loop's `wait`, so an idle window
-    /// app sleeps instead of spinning.
+    /// app sleeps instead of spinning. A window's wait is at most a minute. A host's is as long
+    /// as asked, up to [`HOST_WAIT_MAX_MS`]: the host's link wakes it the moment the host sends
+    /// something or lets go (the sender dropped), so std.ui's loop asks for that long when no
+    /// timer runs, and an idle embedded app does not wake at all (ADR 0069 D3).
     pub fn wait(&self, ms: i64) {
         if !self.held.borrow().is_empty() || !self.open.get() {
             return;
         }
-        match self.rx.recv_timeout(Duration::from_millis(ms.clamp(0, 60_000) as u64)) {
+        let longest = if self.transport == "host" { HOST_WAIT_MAX_MS } else { 60_000 };
+        match self.rx.recv_timeout(Duration::from_millis(ms.clamp(0, longest) as u64)) {
             Ok(i) => self.held.borrow_mut().push_back(i),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => self.open.set(false),
