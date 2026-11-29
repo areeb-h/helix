@@ -230,7 +230,7 @@ pub fn functions(prog: &Program, jit: Option<&Jit>) -> Vec<CompiledFn> {
         .filter_map(|n| {
             let captures = j.capture_loop(n).is_some();
             (j.lookup(n).is_some() || captures)
-                .then(|| CompiledFn { name: crate::cli::strip_mangling(n), captures })
+                .then(|| CompiledFn { name: crate::run::strip_mangling(n), captures })
         })
         .collect()
 }

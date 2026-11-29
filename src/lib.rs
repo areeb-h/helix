@@ -176,3 +176,4 @@ mod vcf {
 }
 mod vm;
 mod writers;
+mod run;

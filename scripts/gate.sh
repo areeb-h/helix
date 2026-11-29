@@ -86,7 +86,7 @@ if [ "$QUICK" = "1" ]; then
     case "$1" in
       src/markup.rs|src/parser.rs|src/lexer.rs) echo "markup parse syntax" ;;
       src/module.rs|src/pkg.rs|src/registry.rs) echo "import module depend package lock manifest workspace" ;;
-      src/main.rs|src/cli.rs|src/climain.rs) echo "check lint cli help version args" ;;
+      src/main.rs|src/cli.rs|src/run.rs|src/climain.rs) echo "check lint cli help version args" ;;
       src/types.rs|src/types/*) echo "check type" ;;
       src/fold/*) echo "fold" ;;
       src/view.rs|std/ui.helix|src/style.rs|src/style_palette.rs|src/uidocs.rs) echo "ui_ view app markup style" ;;
