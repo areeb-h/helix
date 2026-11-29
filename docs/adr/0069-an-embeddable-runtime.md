@@ -515,6 +515,7 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/value.rs:1195` | `TYPE_NAMES` | immutable | per thread (`Rc`) | the type names, fixed |
 | `src/symbol.rs:50,134` | `INTERNER`, `RC_NAMES` | immutable | shared | append-only: a name, once interned, keeps its id and is never removed, so every run and thread agrees; behind an `RwLock`. Its cost is memory for every distinct name ever interned, which one app per process bounds by that app's names. `RC_NAMES` is a per-thread cache of it |
 | `src/regexes.rs:42` | `CACHE` | immutable | per thread | a cache of a pure function (pattern → compiled regex) |
+| `src/view.rs:612` | `READ` | immutable | per thread | a cache of a pure function (a view tree → its nodes), keyed by the tree's identity and holding it only weakly, so it answers for a live tree only and never keeps one alive; the last two trees read |
 | `src/jit.rs:139` | `BACKEND_FAULT` | immutable | shared | a fact about the process, latched once (the OS refused executable memory, or Cranelift could not set up) and never cleared; its only effect is that the VM runs what the JIT would have, with the same answers |
 | `src/jit.rs:196,212` | `USABLE`, `use rustix::thread` | immutable | shared | the kernel's answer to a read-only `membarrier` query (AArch64 Linux), which does not change while the process runs |
 | `src/pathshow.rs:136` | `current_dir@shown_under_cwd` | environment | the working directory, to show a path relative to it | display only, for `helix check --lint` and `helix jit-explain`, commands |

@@ -25,6 +25,7 @@ use crate::symbol::Symbol;
 use crate::value::{Value, write_value};
 
 /// One node of a view, read out of its record.
+#[derive(Debug, PartialEq)]
 enum Node {
     Text(String),
     El { tag: String, key: Option<String>, attrs: Vec<(String, String)>, kids: Vec<Node> },
@@ -567,6 +568,74 @@ fn write_html(n: &Node, out: &mut String) {
     }
 }
 
+// --- Reading a tree once. --------------------------------------------------------------------
+//
+// The app loop hands the same tree to the builtins more than once: a round's new tree goes to
+// `view_diff` and then `view_classes`, and the next round diffs against it again as the old one.
+// Reading a tree into `Node`s is most of what each of them costs (60% of a gallery tab switch,
+// three reads of the same 3,000-node tree), so the last trees read are kept, by identity: a
+// `Value` is immutable, so the same allocation is the same tree, and `parse` is a pure function
+// of it. The cache holds a weak reference, never the tree: a tree the program dropped is gone,
+// and its allocation cannot be reused while the weak reference holds it. Only a successful read
+// is kept, so an error is raised exactly where and as it was before.
+
+/// How many trees are kept: the one on screen and the one replacing it.
+const KEPT_TREES: usize = 2;
+
+/// A tree's root allocation, held weakly.
+enum Root {
+    Record(std::rc::Weak<crate::value::Fields>),
+    Dict(std::rc::Weak<crate::value::Dict>),
+}
+
+impl Root {
+    fn of(v: &Value) -> Option<Root> {
+        match v {
+            Value::Record(r) => Some(Root::Record(Rc::downgrade(r))),
+            Value::Dict(d) => Some(Root::Dict(Rc::downgrade(d))),
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is this very tree (and it is still alive).
+    fn is(&self, v: &Value) -> bool {
+        match (self, v) {
+            (Root::Record(w), Value::Record(r)) => std::ptr::eq(w.as_ptr(), Rc::as_ptr(r)) && w.strong_count() > 0,
+            (Root::Dict(w), Value::Dict(d)) => std::ptr::eq(w.as_ptr(), Rc::as_ptr(d)) && w.strong_count() > 0,
+            _ => false,
+        }
+    }
+}
+
+thread_local! {
+    /// The trees [`parsed`] read last, most recent first.
+    static READ: std::cell::RefCell<Vec<(Root, Rc<Node>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`parse`], reading each tree once: the same tree again is answered from [`READ`].
+fn parsed(v: &Value, line: usize, col: usize) -> Result<Rc<Node>, HelixError> {
+    let hit = READ.with(|r| {
+        let mut r = r.borrow_mut();
+        let at = r.iter().position(|(root, _)| root.is(v))?;
+        let entry = r.remove(at);
+        let node = entry.1.clone();
+        r.insert(0, entry);
+        Some(node)
+    });
+    if let Some(node) = hit {
+        return Ok(node);
+    }
+    let node = Rc::new(parse(v, line, col)?);
+    if let Some(root) = Root::of(v) {
+        READ.with(|r| {
+            let mut r = r.borrow_mut();
+            r.insert(0, (root, node.clone()));
+            r.truncate(KEPT_TREES);
+        });
+    }
+    Ok(node)
+}
+
 /// `view_classes(tree)` — every class name the tree uses, once each, sorted (ADR 0060).
 pub fn view_classes(tree: &Value, line: usize, col: usize) -> Result<Value, HelixError> {
     fn walk(n: &Node, out: &mut std::collections::BTreeSet<String>) {
@@ -581,7 +650,7 @@ pub fn view_classes(tree: &Value, line: usize, col: usize) -> Result<Value, Heli
             }
         }
     }
-    let node = parse(tree, line, col)?;
+    let node = parsed(tree, line, col)?;
     let mut set = std::collections::BTreeSet::new();
     walk(&node, &mut set);
     Ok(Value::array(set.into_iter().map(|c| s(&c)).collect()))
@@ -603,7 +672,7 @@ pub fn utility_css(classes: &Value, line: usize, col: usize) -> Result<Value, He
 
 /// `view_html(tree)` — the tree as HTML.
 pub fn view_html(tree: &Value, line: usize, col: usize) -> Result<Value, HelixError> {
-    let node = parse(tree, line, col)?;
+    let node = parsed(tree, line, col)?;
     let mut out = String::new();
     write_html(&node, &mut out);
     Ok(Value::Str(Rc::new(out)))
@@ -745,12 +814,12 @@ fn diff_kids(old: &[Node], new: &[Node], path: &mut Vec<usize>, ops: &mut Vec<Va
 /// `view_diff(old, new)` — the patch operations that turn the rendered `old` into `new`. With
 /// `missing` for `old` it is one `replace` of the root: the first frame a client receives.
 pub fn view_diff(old: &Value, new: &Value, line: usize, col: usize) -> Result<Value, HelixError> {
-    let n = parse(new, line, col)?;
+    let n = parsed(new, line, col)?;
     let mut ops = Vec::new();
     match old {
         Value::Missing => ops.push(op(vec![("op", s("replace")), ("path", Value::int_array(vec![])), ("node", wire(&n))])),
         _ => {
-            let o = parse(old, line, col)?;
+            let o = parsed(old, line, col)?;
             diff_node(&o, &n, &mut Vec::new(), &mut ops);
         }
     }
@@ -1003,5 +1072,45 @@ mod tests {
         assert_eq!(ops_of(&Value::Missing, &a), vec!["{node: [\"p\", [], [\"x\"]], op: \"replace\", path: []}".to_string()]);
         let b = el("div", vec![], vec![text("x")]);
         assert_eq!(ops_of(&a, &b), vec!["{node: [\"div\", [], [\"x\"]], op: \"replace\", path: []}".to_string()]);
+    }
+
+    /// A tree handed to the builtins again (the loop's new tree to `view_diff`, then to
+    /// `view_classes`, then as the next round's old tree) is read once, and what is kept is
+    /// exactly what reading it afresh gives.
+    #[test]
+    fn a_tree_read_again_is_the_tree_read_once() {
+        let t = el("ul", vec![("class", s("list"))], vec![el("li", vec![("key", s("a"))], vec![text("a")])]);
+        let first = parsed(&t, 0, 0).expect("read");
+        let again = parsed(&t, 0, 0).expect("read");
+        assert!(Rc::ptr_eq(&first, &again), "the same tree is read once");
+        assert_eq!(*first, parse(&t, 0, 0).expect("read"), "what is kept is what a fresh read gives");
+        // An equal tree that is another value is read for itself, to the same nodes.
+        let twin = el("ul", vec![("class", s("list"))], vec![el("li", vec![("key", s("a"))], vec![text("a")])]);
+        let other = parsed(&twin, 0, 0).expect("read");
+        assert!(!Rc::ptr_eq(&first, &other));
+        assert_eq!(*first, *other);
+    }
+
+    /// Only the last two trees are kept, a tree the program let go of is never answered for,
+    /// and a tree that cannot be read is refused every time, with the same error.
+    #[test]
+    fn the_kept_trees_are_the_last_two_alive_and_errors_are_not_kept() {
+        let a = el("p", vec![], vec![text("a")]);
+        let b = el("p", vec![], vec![text("b")]);
+        let c = el("p", vec![], vec![text("c")]);
+        let ra = parsed(&a, 0, 0).expect("read");
+        let _ = parsed(&b, 0, 0).expect("read");
+        let _ = parsed(&c, 0, 0).expect("read");
+        assert!(!Rc::ptr_eq(&ra, &parsed(&a, 0, 0).expect("read")), "a was the third most recent: read again");
+        drop(c);
+        // `c`'s allocation is held by the weak reference, so no new tree can be taken for it.
+        let d = el("p", vec![], vec![text("d")]);
+        let Value::Str(h) = view_html(&d, 0, 0).expect("render") else { panic!() };
+        assert_eq!(h.as_str(), "<p>d</p>");
+        let bad = rec(vec![("tag", Value::Int(1)), ("props", rec(vec![])), ("children", Value::array(vec![]))]);
+        let e1 = view_diff(&Value::Missing, &bad, 4, 2).expect_err("not a tree");
+        let e2 = view_diff(&Value::Missing, &bad, 7, 9).expect_err("not a tree");
+        assert_eq!((e1.message.clone(), e1.line, e1.col), (e2.message.clone(), 4, 2));
+        assert_eq!((e2.line, e2.col), (7, 9));
     }
 }

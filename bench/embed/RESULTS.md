@@ -328,3 +328,36 @@ total for that app, and ms are those percentages applied to this machine's media
 Not worth doing: the JSON encoding of a patch (40–50 K Ir, 0.07% of a tab switch), `update`
 (0.01%), the HTML render (not on the embedded path at all), the runtime's thread and channels
 (`App::start`'s own work is 42 K Ir), and rayon (never started).
+
+## 9. Changes, measured
+
+Each change below is one commit, measured with this harness against the commit before it, on
+the same machine (`run.py compare`): callgrind Ir (exact; ±0.1% run to run) and wall medians
+(20 fresh processes, 30 event cycles; on a machine shared with other builds, so a wall change
+under ~10% is within its noise, and the start-up rows in particular move ±10% with load).
+
+### 9.1 A view tree is read once, not three times (`src/view.rs`)
+
+`view_diff` and `view_classes` read a tree into nodes through `parsed`, which keeps the last two
+trees it read, keyed by the identity of the tree's root and holding it only weakly: the round's
+new tree is read by `view_diff`, then answered from the cache for `view_classes` and, next round,
+as the old tree. A `Value` is immutable and `parse` a pure function of it, so the answer is the
+same; an error is never cached, so it is raised where it was. Base: main at `df936b0` with the
+harness.
+
+| | before | after | change |
+|---|---:|---:|---:|
+| gallery tab switch: send → on_frame → wait (Ir) | 59,370,786 | 35,344,121 | **−40.5%** |
+| stopwatch `start` (Ir) | 625,454 | 487,000 | −22.1% |
+| stopwatch `lap` (Ir) | 677,785 | 522,285 | −22.9% |
+| stopwatch `stop` (Ir) | 698,497 | 532,469 | −23.8% |
+| stopwatch `reset` (Ir) | 608,962 | 458,772 | −24.7% |
+| clock: one timer round (Ir) | 393,375 | 348,033 | −11.5% |
+| stopwatch / gallery / clock start-up (Ir) | 250.18 / 511.16 / 244.70 M | 250.39 / 510.54 / 244.92 M | +0.1 / −0.1 / +0.1% |
+| gallery tab switch, wall (ms) | 9.61 | 6.54 | **−32%** |
+| stopwatch events, wall (ms) | 0.36–0.38 | 0.33–0.38 | −5 to −10% |
+
+After it, reading the tree is 11.4 M of the tab switch's 35.3 M (32%), and `Props::get`, the
+renderer looking each of its props up by name in every node's props record (the old item 8),
+is 2.7 M of that: about 6% left on the table, for a name-to-index table that would have to be
+kept in step with `RENDERED_PROPS` by hand. Not taken here.

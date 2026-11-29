@@ -12,6 +12,7 @@
     bench/embed/run.py phases             # callgrind, by difference: update, view, diff, encode
     bench/embed/run.py size               # stripped sizes: profiles, features, crates (slow)
     bench/embed/run.py report             # the JSON as RESULTS.md's tables (report.md)
+    bench/embed/run.py compare --before D1 --after D2   # before/after of the headline numbers
     bench/embed/run.py all                # everything but `size`
 
 Results go to `--out` (default target/embed-perf/results) as JSON, and a summary is printed.
@@ -580,10 +581,10 @@ def cmd_wall(a):
         firsts = [x["first_frame_ms"] for x in rep if x["kind"] == "start"][1:]
         r["embed_inprocess"] = {"first_frame_ms": spread(firsts), "stop_ms": spread([x["stop_ms"] for x in rep if x["kind"] == "stop"])}
         ch = []
-        for i in range(a.runs):
+        for i in range(0 if a.no_child else a.runs):
             port = free_port(port)
             ch.append(run_json([binary(a, "child-bench"), APPS[app], "--helix", helix, "--port", str(port)]))
-        r["child_fresh"] = {
+        r["child_fresh"] = {} if a.no_child else {
             "link_ms": spread([x["link_ms"] for o in ch for x in o if x["kind"] == "start"]),
             "first_frame_ms": spread([x["first_frame_ms"] for o in ch for x in o if x["kind"] == "start"]),
             "memory": [x for x in ch[0] if x["kind"] in ("memory", "threads")],
@@ -592,7 +593,7 @@ def cmd_wall(a):
         if app in EVENTS:
             ev = run_json([binary(a, "embed-bench"), event_app(a, app), "--events", EVENTS[app], "--cycles", str(a.wall_cycles), "--settle-ms", "20"])
             port = free_port(port)
-            cv = run_json([binary(a, "child-bench"), event_app(a, app), "--helix", helix, "--port", str(port), "--events", EVENTS[app], "--cycles", str(a.wall_cycles), "--settle-ms", "20"])
+            cv = [] if a.no_child else run_json([binary(a, "child-bench"), event_app(a, app), "--helix", helix, "--port", str(port), "--events", EVENTS[app], "--cycles", str(a.wall_cycles), "--settle-ms", "20"])
             for name, out in [("embed_events", ev), ("child_events", cv)]:
                 per = {}
                 for x in out:
@@ -600,7 +601,7 @@ def cmd_wall(a):
                         per.setdefault(x["msg"], []).append(x)
                 r[name] = {m: {"latency_ms": spread([x["latency_ms"] for x in xs]), "bytes": spread([x["bytes"] for x in xs])} for m, xs in per.items()}
                 r[name + "_memory"] = [x for x in out if x["kind"] == "memory"]
-        if app == "stopwatch":
+        if app == "stopwatch" and not a.no_child:
             # The real stopwatch's timer: every 50 ms, a frame.
             tk = run_json([binary(a, "embed-bench"), APPS[app], "--events", os.path.join(HERE, "events/start.jsonl"), "--ticks", "10"])
             port = free_port(port)
@@ -612,7 +613,8 @@ def cmd_wall(a):
         print(f"wall: {app}")
         print(f"  embedded, fresh process: first frame {fmt_spread(r['embed_fresh']['first_frame_ms'])}")
         print(f"  embedded, in-process:    first frame {fmt_spread(r['embed_inprocess']['first_frame_ms'])}")
-        print(f"  child:                   first frame {fmt_spread(r['child_fresh']['first_frame_ms'])}")
+        if not a.no_child:
+            print(f"  child:                   first frame {fmt_spread(r['child_fresh']['first_frame_ms'])}")
         for name in ("embed_events", "child_events"):
             for m, v in r.get(name, {}).items():
                 print(f"  {name:>12} {m:>8}: {fmt_spread(v['latency_ms'])}; {v['bytes']['median']:.0f} B")
@@ -1215,6 +1217,49 @@ def cmd_report(a):
         fh.write(text)
 
 
+# --- Before and after. ----------------------------------------------------------------------
+
+
+def cmd_compare(a):
+    """A before/after table of the headline numbers of two result directories (`--before`,
+    `--after`), as markdown: start-up and per-event instructions, idle rounds, wall medians."""
+    def ld(d, name):
+        p = os.path.join(d, f"{name}.json")
+        return json.load(open(p)) if os.path.exists(p) else {}
+
+    rows = []
+    b, f = a.before, a.after
+    for app in ["stopwatch", "gallery", "clock"]:
+        x, y = ld(b, "startup").get(app), ld(f, "startup").get(app)
+        if x and y:
+            rows.append((f"{app}: start-up to first frame (Ir)", x["total_app_start_to_first_frame"], y["total_app_start_to_first_frame"]))
+    eb, ea = ld(b, "events"), ld(f, "events")
+    for app in eb:
+        for m, v in eb[app]["summary"].items():
+            w = ea.get(app, {}).get("summary", {}).get(m)
+            if w:
+                rows.append((f"{app} `{m}`: send → on_frame → wait (Ir)", v["median_later"]["send"] + v["median_later"]["tail"], w["median_later"]["send"] + w["median_later"]["tail"]))
+    ib, ia = ld(b, "idle_ir"), ld(f, "idle_ir")
+    for k in ib:
+        if k in ia and ib[k].get("median") and ia[k].get("median"):
+            rows.append((f"{k}: one loop round (Ir)", ib[k]["median"], ia[k]["median"]))
+    wb, wa = ld(b, "wall"), ld(f, "wall")
+    for app in wb:
+        if app not in wa:
+            continue
+        for key, label in [("embed_fresh", "first frame, fresh process (ms)"), ("embed_inprocess", "first frame, in-process (ms)")]:
+            rows.append((f"{app}: {label}", wb[app][key]["first_frame_ms"]["median"], wa[app][key]["first_frame_ms"]["median"]))
+        for m, v in wb[app].get("embed_events", {}).items():
+            w = wa[app].get("embed_events", {}).get(m)
+            if w:
+                rows.append((f"{app} `{m}`: send → on_frame (ms)", v["latency_ms"]["median"], w["latency_ms"]["median"]))
+    print("| | before | after | change |")
+    print("|---|---:|---:|---:|")
+    for label, x, y in rows:
+        fmt = (lambda v: f"{v:,.0f}") if "(Ir)" in label else (lambda v: f"{v:.2f}")
+        print(f"| {label} | {fmt(x)} | {fmt(y)} | {100.0 * (y - x) / x:+.1f}% |")
+
+
 # --- Plumbing. -------------------------------------------------------------------------------
 
 
@@ -1231,7 +1276,7 @@ def load(a, name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["build", "startup", "events", "idle-ir", "wall", "idle", "memory", "frames", "phases", "size", "report", "all"])
+    ap.add_argument("command", choices=["build", "startup", "events", "idle-ir", "wall", "idle", "memory", "frames", "phases", "size", "report", "compare", "all"])
     ap.add_argument("--target-dir", default=os.path.join(ROOT, "target", "embed-perf"))
     ap.add_argument("--out", default=None)
     ap.add_argument("--bin-dir", default=None, help="measure these binaries instead of the build's")
@@ -1241,6 +1286,10 @@ def main():
     ap.add_argument("--wall-cycles", type=int, default=30, help="event cycles for wall time")
     ap.add_argument("--idle-secs", type=int, default=30)
     ap.add_argument("--phase-n", type=int, default=30, help="calls per phase in `phases`")
+    ap.add_argument("--before", default=None, help="compare: the earlier results directory")
+    ap.add_argument("--after", default=None, help="compare: the later results directory")
+    ap.add_argument("--no-child", action="store_true", help="wall: measure the embedded path only")
+    ap.add_argument("--keep-dumps", action="store_true", help="keep callgrind's dumps (deleted by default)")
     ap.add_argument("--only", default="", help="size: a comma list of profiles, `features`, `aarch64`")
     a = ap.parse_args()
     a.out = a.out or os.path.join(a.target_dir, "results")
@@ -1251,12 +1300,14 @@ def main():
         "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER": "aarch64-linux-gnu-gcc",
     }
     cmds = {"build": cmd_build, "startup": cmd_startup, "events": cmd_events, "idle-ir": cmd_idle_ir, "wall": cmd_wall,
-            "idle": cmd_idle, "memory": cmd_memory, "frames": cmd_frames, "phases": cmd_phases, "size": cmd_size, "report": cmd_report}
+            "idle": cmd_idle, "memory": cmd_memory, "frames": cmd_frames, "phases": cmd_phases, "size": cmd_size, "report": cmd_report, "compare": cmd_compare}
     if a.command == "all":
         for c in ["startup", "events", "phases", "idle-ir", "frames", "wall", "idle", "memory"]:
             cmds[c](a)
     else:
         cmds[a.command](a)
+    if not a.keep_dumps:
+        shutil.rmtree(os.path.join(a.out, "cg"), ignore_errors=True)
 
 
 if __name__ == "__main__":
