@@ -65,6 +65,14 @@ there is no port, no token and no cookie: nothing else can reach the link. Only 
 `/event` are accepted from the page; any other message is dropped before the loop sees it. A
 request record from the link carries `transport: "window"`, which no socket can set.
 
+**In an embedded runtime** (`helix::embed`, [docs/embedding.md](embedding.md)) the host is the
+link's only producer: its subscription is opened when the app starts, so the first frame the
+host's `on_frame` receives is the whole screen and every later one a patch, exactly as on a
+subscription over TCP; `App::send` posts an event's body as `/event` does. Its requests carry
+`transport: "host"`, and it alone may ask `GET /__host/model` (the app's model as JSON, for
+the host to keep). The frames are the same bytes as over SSE: `tests/embed.rs` holds the
+embedded stopwatch to the published fixture below.
+
 `/__dev/model` and `/__dev/adopt` exist only under `helix run --watch` (hot reload's handover
 between two runs of the app). They are not part of the protocol.
 

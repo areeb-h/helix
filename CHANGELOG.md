@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Added
+
+- **`helix::embed`: a Helix app inside a native shell, with no child process and no port**
+  (ADR 0069 step 4). A host links the library and runs one app in its own process:
+  `App::start(Config { program, args, authority, record, restore, on_frame, on_output,
+  stack_size })`, `send(Event)`, `model()`, `stop()` (and `Drop`). The program runs on a thread
+  of its own with the command line's stack; only strings cross — frames out, the same bytes a
+  browser gets over SSE for the same events, and events in. `ui.app` takes the host's link by
+  itself (the new `host_link()` builtin), so it opens no port. Authority is exactly the host's
+  `Grants`, `none()` by default, installed before the program runs and never read from the
+  environment; a refusal is the command line's, with a hint naming the grant. An embedded app
+  has no listener (`listen` is refused), no standard input (`read_int` is an error), fetches no
+  `url` dependency, and runs under one ceiling per process. Its output goes to the host
+  (`on_output`), never to the host's streams. `Config::record` records a session that
+  `helix replay` replays on every engine. A program that does not load is `start`'s error; one
+  that fails, or a panic in the runtime's thread (the host's callbacks included), ends with an
+  `Exit` the host reads, provided the host builds with `panic = "unwind"`. `App::model` and
+  `Config::restore` keep an app across the OS ending its process. It builds and is tested in
+  the phone build (`--no-default-features --features mobile`, CI's `mobile` job).
+  `helix::cli` is now hidden from the documentation, and a host must never call it.
+  `docs/embedding.md` is the guide.
+
 ### Changed
 
 - **Helix is a library, and the `helix` executable a client of it** (ADR 0069 step 2). The
