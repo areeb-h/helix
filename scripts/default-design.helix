@@ -1,0 +1,33 @@
+# Writes std.ui's default design as a literal: the body of `default_design` in std/ui.helix.
+#
+#   helix run scripts/default-design.helix > /tmp/design.txt
+#
+# std.ui used to compute `design({seed: "#4f46e5", material: "hybrid"})` on every start of every
+# app that brings no design of its own: 33 M instructions, 13% of a small app's first frame
+# (bench/embed/RESULTS.md). The value is a pure function of two literals, so it is written down
+# instead, by this program, and `tests/cli.rs` (`the_default_design_is_its_seed_computed`) holds
+# the literal to `design(…)` computed afresh, on all three engines: same types, same field
+# order, the same text for every number. Change the default seed, or anything `design` computes,
+# and that test fails until this program has been run again and its output pasted in.
+
+import std.ui
+
+# A Helix literal for `v` that reads back as exactly `v`: a record with its fields in their
+# order, a dict with quoted keys, a float as the shortest text that reads back as the same
+# float (and always with a point or an exponent, so it stays a float).
+fn lit(v, depth) = match type_of(v) {
+  "Record" => "{{{v.keys().map((k) => "{k}: {lit(v.get(k), depth + 1)}").join(sep(depth))}}}",
+  "Dict" => "{{{v.keys().map((k) => "{k.to_json()}: {lit(v.get(k), depth + 1)}").join(sep(depth))}}}",
+  "Array" => "[{v.map((x) => lit(x, depth + 1)).join(", ")}]",
+  "String" => if v.contains("{") or v.contains("}") or v.contains("\\") or v.contains("\"") then raise("a string the literal cannot hold as written: {v.to_json()}") else "\"{v}\"",
+  "Float" => if "{v}".contains(".") or "{v}".contains("e") then "{v}" else raise("a float with no point: {v}"),
+  "Int" => "{v}",
+  "Bool" => "{v}",
+  t => raise("a {t} in a design"),
+}
+
+# The top level and its two token sets one entry to a line; everything deeper on one line.
+fn sep(depth) = if depth <= 1 then ",\n{"  ".repeat(depth + 1)}" else ", "
+
+d = ui.design({seed: "#4f46e5", material: "hybrid"})
+print("fn default_design() = {lit(d, 0)}")

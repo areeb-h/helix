@@ -702,3 +702,118 @@ fn a_kept_model_restores_the_app_in_a_new_start() {
     assert_eq!(bad.stop(), Exit::Stopped);
     assert!(stream_of(&said, Stream::Err).contains("restore: the host's kept model is not JSON"), "{:?}", said.lock().unwrap());
 }
+
+// --- Idle: the loop sleeps until something is due. --------------------------------------------
+
+/// The runtime thread's voluntary context switches so far (Linux; `None` elsewhere): each is a
+/// time it went to sleep, so their difference over a window counts its wake-ups.
+fn runtime_wakeups() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let tasks = std::fs::read_dir("/proc/self/task").ok()?;
+    tasks.flatten().find_map(|t| {
+        let comm = std::fs::read_to_string(t.path().join("comm")).ok()?;
+        if comm.trim() != "helix-app" {
+            return None;
+        }
+        let status = std::fs::read_to_string(t.path().join("status")).ok()?;
+        status.lines().find_map(|l| l.strip_prefix("voluntary_ctxt_switches:")).and_then(|v| v.trim().parse().ok())
+    })
+}
+
+/// An app with no timer running sleeps until its host does something: no wake-up a second, as
+/// the loop's wait over a socket has (to notice a closed client), because the host's link wakes
+/// the wait itself (ADR 0069 D3). And it still wakes, at once, for each thing that is its
+/// business: an event, the host's question, its own timer, and `stop`.
+#[test]
+fn an_idle_app_sleeps_until_an_event_a_question_a_timer_or_stop_wakes_it() {
+    let _one = one_at_a_time();
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config::new(stopwatch(), on_frame)).expect("the stopwatch starts");
+    next_frame(&rx, "the first screen");
+    // Idle: a stopped stopwatch asks for no timer.
+    std::thread::sleep(Duration::from_millis(300));
+    if let Some(before) = runtime_wakeups() {
+        std::thread::sleep(Duration::from_millis(3500));
+        let after = runtime_wakeups().expect("the runtime thread");
+        assert!(after - before <= 1, "an idle app woke {} times in 3.5 s", after - before);
+    }
+    // An event wakes it: `start` is drawn, and starts the stopwatch's own timer (every 50 ms),
+    // which wakes it again and again.
+    let t = std::time::Instant::now();
+    app.send(Event::from_json(r#"{"mods":"","msg":"start","value":null}"#).unwrap()).unwrap();
+    assert!(next_frame(&rx, "start").contains("Stop"));
+    assert!(t.elapsed() < Duration::from_secs(5), "an event took {:?}", t.elapsed());
+    for i in 0..3 {
+        next_frame(&rx, &format!("tick {i}"));
+    }
+    app.send(Event::from_json(r#"{"mods":"","msg":"stop","value":null}"#).unwrap()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = rx.try_iter().count();
+    // The host's question wakes it while it sleeps.
+    std::thread::sleep(Duration::from_millis(1500));
+    let t = std::time::Instant::now();
+    let model = app.model(Duration::from_secs(10)).expect("the model");
+    assert!(model.contains("\"running\":false"), "{model}");
+    assert!(t.elapsed() < Duration::from_secs(1), "a question took {:?}", t.elapsed());
+    // And `stop` wakes it.
+    std::thread::sleep(Duration::from_millis(1500));
+    let t = std::time::Instant::now();
+    assert_eq!(app.stop(), Exit::Stopped);
+    assert!(t.elapsed() < Duration::from_secs(1), "stop took {:?}", t.elapsed());
+}
+
+/// A timer longer than a second fires when it is due, not before, now that nothing else wakes
+/// the loop in between; and a host that lets go of its app without `stop` (dropping it, which
+/// closes the link) is not left waiting on a sleeping loop.
+#[test]
+fn a_long_timer_fires_when_due_and_a_dropped_app_ends_at_once() {
+    let _one = one_at_a_time();
+    let src = r#"
+import std.ui
+spec = {
+  title: "Slow clock",
+  init: {ticks: 0},
+  update: (m, e) => if e.msg == "tick" then {...m, ticks: m.ticks + 1} else m,
+  view: (m) => ui.el("p", {}, [ui.text("{m.ticks}")]),
+  subscriptions: (m) => [ui.every(1300, "tick")],
+}
+fn main() = ui.app(spec)
+"#;
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config::new(Program::source("slow.helix", src), on_frame)).expect("the app starts");
+    next_frame(&rx, "the first screen");
+    let t = std::time::Instant::now();
+    assert!(next_frame(&rx, "tick 1").contains("\"1\""));
+    let first = t.elapsed();
+    assert!(next_frame(&rx, "tick 2").contains("\"2\""));
+    let second = t.elapsed() - first;
+    // Due 1.3 s apart (a tick that fell behind fires once and is rescheduled from then).
+    assert!(first <= Duration::from_millis(2000), "the first tick came after {first:?}");
+    assert!(second >= Duration::from_millis(1200) && second <= Duration::from_millis(2600), "the second tick came {second:?} after the first");
+    // Dropping the app is `stop`: the thread is joined, and the frames' sender with it.
+    let t = std::time::Instant::now();
+    drop(app);
+    assert!(t.elapsed() < Duration::from_secs(1), "dropping the app took {:?}", t.elapsed());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected));
+}
+
+/// A second start in one process — a host that stops its app in the background and restores it
+/// in the foreground — reads the standard library the first start parsed and kept, and its
+/// screens are the same bytes: the first frame, and the patch an event sends.
+#[test]
+fn a_second_start_in_a_process_sends_the_same_frames() {
+    let _one = one_at_a_time();
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let (on_frame, rx) = frames_into();
+        let app = App::start(Config::new(stopwatch(), on_frame)).expect("the stopwatch starts");
+        let first = next_frame(&rx, "the first screen");
+        app.send(Event::from_json(r#"{"mods":"","msg":"lap","value":null}"#).unwrap()).unwrap();
+        let lap = next_frame(&rx, "a lap");
+        assert_eq!(app.stop(), Exit::Stopped);
+        runs.push((first, lap));
+    }
+    assert_eq!(runs[0], runs[1], "a second start drew something else");
+}

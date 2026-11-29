@@ -1,0 +1,49 @@
+# The embedding benchmark's hosts (bench/embed/README.md). Not part of the helix package: its
+# own workspace, its own lockfile (started from the root's, so the dependency versions are the
+# ones Helix ships with), built into its own target directory by `bench/embed/run.py build`.
+[package]
+name = "helix-embed-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+# `default-features = false`, as a phone host links it; the features below choose the rest.
+helix = { path = "../../..", default-features = false }
+mimalloc = { version = "0.1", default-features = false, optional = true }
+
+[features]
+# The phone build (Cargo.toml's `mobile`: http + mimalloc + native-df + regex), and mimalloc as
+# this host's own global allocator, as the `helix` executable uses it.
+default = ["mobile", "host-mimalloc"]
+mobile = ["helix/mobile"]
+# One member at a time, for the size experiments (`run.py size`).
+http = ["helix/http"]
+native-df = ["helix/native-df"]
+regex = ["helix/regex"]
+helix-mimalloc = ["helix/mimalloc"]
+# The host's allocator. Off for DHAT, which sees only the system allocator.
+host-mimalloc = ["dep:mimalloc"]
+
+# The measuring host: start, events, idle, threads, memory (`embed-bench --help`).
+[[bin]]
+name = "embed-bench"
+path = "src/main.rs"
+
+# The same measurements over the old path: a `helix run` child serving SSE on a port.
+[[bin]]
+name = "child-bench"
+path = "src/child.rs"
+
+# docs/embedding.md's minimal host, for the size experiments: what a phone shell links.
+[[bin]]
+name = "minimal-host"
+path = "src/minimal.rs"
+
+# `embed-bench` on the system allocator, for DHAT.
+[[bin]]
+name = "embed-bench-sysalloc"
+path = "src/sysalloc.rs"

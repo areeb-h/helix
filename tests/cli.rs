@@ -21872,3 +21872,38 @@ fn lint_names_a_props_key_the_renderer_ignores() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// std.ui's default design is a literal (`default_design` in std/ui.helix, written by
+/// `scripts/default-design.helix`), because computing `design({seed: "#4f46e5", material:
+/// "hybrid"})` on every start was 13% of a small app's first frame. The literal must BE that
+/// value: the same types (a dict is not a record, an Int is not a Float), the same field order
+/// (the stylesheet is written in it) and the same text for every number. The probe runs as part
+/// of std.ui's own text, where the private function is in scope, on all three engines. The
+/// stopwatch's frames fixture holds the first frame's bytes, stylesheet included, on top.
+#[test]
+fn the_default_design_is_its_seed_computed() {
+    let ui = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/std/ui.helix")).unwrap();
+    let probe = r##"
+fn strict_of(v) = match type_of(v) {
+  "Record" => "R({v.keys().map((k) => "{k}={strict_of(v.get(k))}").join(",")})",
+  "Dict" => "D({v.keys().map((k) => "{k.to_json()}={strict_of(v.get(k))}").join(",")})",
+  "Array" => "A({v.map((x) => strict_of(x)).join(",")})",
+  "String" => "S{v.to_json()}",
+  t => "{t}:{v}",
+}
+kept = strict_of(default_design())
+fresh = strict_of(design({seed: "#4f46e5", material: "hybrid"}))
+print(kept == fresh)
+print(if kept == fresh then "" else "kept:  {kept}\nfresh: {fresh}")
+"##;
+    let src = format!("{ui}\n{probe}");
+    let engines: [&[(&str, &str)]; 3] = [&[], &[("HELIX_NOJIT", "1")], &[("HELIX_NOVM", "1")]];
+    for (e, env) in engines.iter().enumerate() {
+        let (out, err, code) = run_source(&src, env, &format!("default_design_{e}"));
+        assert_eq!(code, Some(0), "engine {e}: stderr:\n{err}");
+        assert!(
+            out.starts_with("true\n"),
+            "engine {e}: std.ui's default design is not `design(…)` of its seed: run `helix run scripts/default-design.helix` and paste its output over `default_design` in std/ui.helix\n{out}"
+        );
+    }
+}

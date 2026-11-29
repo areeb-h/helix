@@ -1,0 +1,7 @@
+# Stopwatch events (bench/embed/README.md), sent to `stopwatch-notimer.helix`: the stopwatch with
+# its `ui.every(50, "tick")` taken out (`run.py` writes it), so no tick lands between an event and
+# its frame. Each event changes the screen, and a cycle ends where it began.
+{"msg":"start","value":null,"mods":""}
+{"msg":"lap","value":null,"mods":""}
+{"msg":"stop","value":null,"mods":""}
+{"msg":"reset","value":null,"mods":""}

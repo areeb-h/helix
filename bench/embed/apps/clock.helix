@@ -1,0 +1,24 @@
+# A clock: the smallest app with a standing timer, `ui.every(1000, "tick")`, for the idle
+# measurement (bench/embed/README.md). Each tick changes the screen, so each sends one frame.
+
+import std.ui
+
+fn update(m, e) = match e.msg {
+  "tick" => {...m, now: e.value ?? m.now, ticks: m.ticks + 1},
+  _ => m,
+}
+
+fn view(m) = ui.column([
+  ui.heading("Clock"),
+  ui.card("Now", [ui.el("div", {class: "text-2xl tabular-nums"}, [ui.text("{m.ticks} s")])]),
+])
+
+spec = {
+  title: "Clock",
+  init: {now: 0.0, ticks: 0},
+  update: update,
+  view: view,
+  subscriptions: (m) => [ui.every(1000, "tick")],
+}
+
+fn main(port: Int = 8080) = ui.app({...spec, port: port})
