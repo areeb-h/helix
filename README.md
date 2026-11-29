@@ -126,7 +126,7 @@ $ curl -LsSf https://raw.githubusercontent.com/areeb-h/helix/main/install.sh | s
 helix-install: downloading https://github.com/areeb-h/helix/releases/latest/download/helix-x86_64-unknown-linux-gnu.tar.gz
 helix-install: checksum ok (helix-x86_64-unknown-linux-gnu.tar.gz)
 helix-install: installed helix -> /home/areeb/.local/bin/helix
-helix 0.14.0
+helix 0.15.0
 helix-install: done. try:  helix eval "print(1 + 2)"   or   helix repl
 ```
 
@@ -162,7 +162,7 @@ warning — the installer will not install what it cannot verify.
 > pipeline uploaded four of six platforms and no `SHA256SUMS`, so the installers correctly
 > refuse even the platforms that did upload. All three causes are fixed rather than worked
 > around — see [CHANGELOG.md](CHANGELOG.md). `releases/latest` resolves to the current release
-> (`v0.14.0` at the time of writing; CHANGELOG.md has the latest), so the commands above pick it
+> (`v0.15.0` at the time of writing; CHANGELOG.md has the latest), so the commands above pick it
 > up without you doing anything.
 
 ## A tour

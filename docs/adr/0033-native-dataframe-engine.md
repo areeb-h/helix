@@ -211,7 +211,7 @@ specifically; it is not taken here because it needs either the arrow stack this
 ADR's Stage 2 deliberately avoided, or a hand-written C Data Interface, in exchange
 for removing a dependency from a feature nobody gets unless they ask for it.
 
-> **Correction (after v0.14.0).** The flip broke the bridge in the one build it exists in, and
+> **Correction (after v0.15.0).** The flip broke the bridge in the one build it exists in, and
 > nothing noticed: `--features python` is a build with both engines, so its frames are native
 > ones, and `src/python.rs` handed Python only a polars frame — refusing every other with "the
 > Python bridge requires the Polars DataFrame backend". `examples/python/dataframe.helix`
