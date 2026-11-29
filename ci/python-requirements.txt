@@ -1,0 +1,48 @@
+# Python packages for CI's "python interop" step (.github/workflows/ci.yml, job `features`).
+#
+# Installed with
+#   pip install --disable-pip-version-check --require-hashes --only-binary :all: --no-deps \
+#       -r ci/python-requirements.txt
+# so every file pip installs must be a wheel whose sha256 is listed here, and nothing is
+# resolved: `--no-deps` means a dependency missing from this file is an ImportError in the
+# tests, never a silent fetch. This file is the whole closure (polars 1.44.1 requires only
+# polars-runtime-32==1.44.1 outside its extras; numpy 2.4.6 requires nothing).
+#
+# Which wheels: the runner is ubuntu-latest, x86_64, and the venv is the SYSTEM python3
+# (pyo3 links that interpreter). In November 2026 actions/runner-images lists ubuntu-latest
+# as Ubuntu 26.04 (Python 3.14.4); Ubuntu 24.04 (Python 3.12.3) may still serve the label
+# during the migration, and 3.13 is listed for an interim image. So numpy, the only
+# version-specific wheel, carries the cp312, cp313 and cp314 manylinux x86_64 wheels; pip
+# installs the one whose tags match and accepts any listed hash. polars is py3-none-any and
+# polars-runtime-32 is cp310-abi3, one wheel each for every version.
+#
+# How it was made (and how to update it, e.g. for a new polars):
+#   1. Versions: pick them, then read each one's `info.requires_dist` (entries without
+#      `extra ==`) from https://pypi.org/pypi/<package>/<version>/json and add every
+#      dependency, recursively, at an exact version.
+#   2. Hashes, from PyPI's JSON API: for each package, the `digests.sha256` of each wheel in
+#      `urls` that the runner can use (`py3-none-any`, `abi3`, or `cp3XX-cp3XX` for 3.12 to
+#      3.14, `manylinux*_x86_64`; never `t` free-threaded, musllinux or pypy wheels).
+#   3. Cross-check, from the files themselves: for v in 3.12 3.13 3.14,
+#        pip download --no-deps --only-binary :all: --implementation cp \
+#          --python-version $v --abi cp${v/./} --abi abi3 --abi none \
+#          --platform manylinux_2_28_x86_64 --platform manylinux_2_27_x86_64 \
+#          --platform manylinux2014_x86_64 --platform manylinux_2_17_x86_64 --platform any \
+#          -d dl/$v <each package==version>
+#      then `sha256sum dl/*/*.whl`. Every digest must equal the JSON's, file for file.
+#   4. Prove it: in a fresh venv, the install command above succeeds and
+#      `python -c "import polars, numpy"` works; with one hex digit of one hash flipped,
+#      pip refuses ("THESE PACKAGES DO NOT MATCH THE HASHES").
+# Last done 2026-11-29: steps 2 and 3 agreed on all five files below.
+
+polars==1.44.1 \
+    --hash=sha256:1fa62fc1c88fba77a68b28291b5aabdd69e5f38b34e59721a064ae3169b59bb5
+    # polars-1.44.1-py3-none-any.whl
+polars-runtime-32==1.44.1 \
+    --hash=sha256:eea4283be8e60822d890dbda20588fe59b4172b508bd5ebf3471e531ca9f50d7
+    # polars_runtime_32-1.44.1-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+numpy==2.4.6 \
+    --hash=sha256:90f9849678c75fe7afa2d348ac842c168b0a4d3d61919687216dfc547976d853 \
+    --hash=sha256:a7830bab239b79cda9c08c2da014761cafb48da6150e1da17ac06283f43b6089 \
+    --hash=sha256:a2c306dea656c12c68f51f4cea133cbe78ca7435eb28c735eac1d3ebe73be6e8
+    # cp312, cp313, cp314: numpy-2.4.6-cp3XX-cp3XX-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl

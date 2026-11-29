@@ -14,8 +14,10 @@
   A Python column no Helix frame can hold exactly (`Date`, `UInt64`, …) is an error naming the
   column and the cast that fixes it; narrower integers and `Float32` widen, losing nothing.
   The python build no longer changes engine to make this work (ADR 0033, Stage 4 correction).
-  CI's python job builds and runs now, where it only type-checked: the python tests with pinned
-  `polars` and `numpy` (a missing package fails rather than skips) and the example itself.
+  CI's python job builds and runs now, where it only type-checked: the python tests with
+  `polars`, its runtime and `numpy` installed from `ci/python-requirements.txt`, every wheel at
+  an exact version and sha256 with no dependency resolution (a missing package fails rather than
+  skips), and the example itself.
 - **A numeric helper called with an Int fell off the JIT.** `fn f(x) = x * x * 0.5 + x` read
   its parameter as a Float (the `0.5` says so) and got only that specialization, so
   `range(n).reduce(0.0, (acc, i) => acc + f(i))` — an Int counter — was never offered to the
