@@ -36,6 +36,67 @@ pub(crate) fn capture_take() -> String {
     }
 }
 
+/// Which of a program's two streams a piece of its output is on: `print`, `emit` and `write`
+/// write to `Out`, `elog` to `Err`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum To {
+    Out,
+    Err,
+}
+
+/// Where a thread's program output goes instead of the process's streams.
+pub(crate) type Sink = Box<dyn FnMut(To, &str)>;
+
+thread_local! {
+    /// Where an embedded runtime's program output goes: its host (`helix::embed::Config::
+    /// on_output`, ADR 0069 D3), never the host process's own stdout or stderr, which on a phone
+    /// lead nowhere. Per thread: set only on the runtime's own thread, before its program runs.
+    static SINK: std::cell::RefCell<Option<Sink>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Send this thread's program output to `sink` (an embedded runtime), or, with `None`, to the
+/// process's streams again.
+pub(crate) fn set_sink(sink: Option<Sink>) {
+    SINK.with(|k| {
+        if let Ok(mut c) = k.try_borrow_mut() {
+            *c = sink;
+        }
+    });
+}
+
+/// True and handed to this thread's host, or false and the caller writes to the real stream.
+///
+/// The cell is borrowed only while the host's callback runs, and that callback cannot reach
+/// back into Helix, so it is never busy here; if it were, the output is still the host's, and is
+/// dropped rather than written to the host process's own stream.
+fn sunk(to: To, s: &str) -> bool {
+    SINK.with(|k| match k.try_borrow_mut() {
+        Ok(mut f) => match f.as_mut() {
+            Some(f) => {
+                f(to, s);
+                true
+            }
+            None => false,
+        },
+        Err(_) => true,
+    })
+}
+
+/// [`sunk`] for one line: `s`, then a newline, in one piece.
+fn sunk_line(to: To, s: &str) -> bool {
+    let sinking = SINK.with(|k| match k.try_borrow() {
+        Ok(f) => f.is_some(),
+        Err(_) => true,
+    });
+    sinking && sunk(to, &format!("{s}\n"))
+}
+
+/// Text for standard output that is not a builtin's (a script's `--help`): `true` once handed to
+/// the host that takes this thread's output; `false` when there is none, and the caller prints.
+pub(crate) fn out_text(s: &str) -> bool {
+    sunk(To::Out, s)
+}
+
 /// True and captured, or false and the caller writes to the real stream.
 fn captured(s: &str) -> bool {
     if !CAPTURING.load(std::sync::atomic::Ordering::Relaxed) {
@@ -107,7 +168,7 @@ pub(super) fn a_print(args: Vec<Value>, line: usize, col: usize) -> Result<Value
         // a failed query is a real error (non-zero exit), never a swallowed
         // placeholder printed as if the program succeeded.
         let s = crate::render::render_print(&args, line, col)?;
-        if !captured_line(&s) {
+        if !captured_line(&s) && !sunk_line(To::Out, &s) {
             use std::io::Write;
             // Not `println!` -- see `wrote`. Taking the lock once for both writes also
             // skips the `format_args!` machinery a `println!` would run per call.
@@ -133,7 +194,7 @@ pub(super) fn a_emit(name: &str, args: Vec<Value>, line: usize, col: usize) -> R
         arity(name, &args, 1, line, col)?;
         use std::io::Write;
         let s = crate::value::display_value(&args[0], line, col)?;
-        if captured_line(&s) {
+        if captured_line(&s) || sunk_line(To::Out, &s) {
             return Ok(Value::Unit);
         }
         let mut out = std::io::stdout().lock();
@@ -152,7 +213,7 @@ pub(super) fn a_write(name: &str, args: Vec<Value>, line: usize, col: usize) -> 
         arity(name, &args, 1, line, col)?;
         use std::io::Write;
         let s = crate::value::display_value(&args[0], line, col)?;
-        if captured(&s) {
+        if captured(&s) || sunk(To::Out, &s) {
             return Ok(Value::Unit);
         }
         let mut out = std::io::stdout().lock();
@@ -170,6 +231,9 @@ pub(super) fn a_elog(name: &str, args: Vec<Value>, line: usize, col: usize) -> R
         arity(name, &args, 1, line, col)?;
         use std::io::Write;
         let s = crate::value::display_value(&args[0], line, col)?;
+        if sunk_line(To::Err, &s) {
+            return Ok(Value::Unit);
+        }
         let mut err = std::io::stderr().lock();
         wrote(writeln!(err, "{s}").and_then(|()| err.flush()), "stderr", line, col)?;
         Ok(Value::Unit)
@@ -181,10 +245,18 @@ pub(super) fn a_elog(name: &str, args: Vec<Value>, line: usize, col: usize) -> R
 // `missing` on end-of-input or a non-numeric line, so a program can detect
 // "no more input" without crashing (ADR 0001). Non-deterministic, so it is
 // outside the differential oracle.
+//
+// An embedded app has no standard input (ADR 0069 D3): the process's is its host's, which the
+// app must never read, and its input is the events its host sends. So there it is an error,
+// not a read and not a quiet `missing` that would look like an empty input.
 
 #[inline]
 pub(super) fn a_read_int(name: &str, args: Vec<Value>, line: usize, col: usize) -> Result<Value, HelixError> {
         arity(name, &args, 0, line, col)?;
+        if crate::launch::is_embedded() {
+            return Err(HelixError::new("an embedded app has no standard input, so `read_int` cannot read one", line, col)
+                .hint("an app a host embeds gets its input as events (`update`), from its host."));
+        }
         use std::io::BufRead;
         let mut buf = String::new();
         match std::io::stdin().lock().read_line(&mut buf) {

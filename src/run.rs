@@ -62,6 +62,8 @@ pub(crate) enum Entry<'a> {
     File(&'a std::path::Path),
     /// `(modules, entry index)`, as read from this executable's own overlay.
     Archive(Vec<(String, String)>, usize),
+    /// `(name, source)`: a program an embedding host handed over as text (`module::load_alone`).
+    Source(String, String),
 }
 
 /// Run a program built into this executable.
@@ -83,6 +85,19 @@ pub(crate) fn run_file_capture_args(
     argv: &[String],
     tool: &str,
 ) -> Result<(), String> {
+    run_entry(entry, argv, tool, &mut || {})
+}
+
+/// [`run_file_capture_args`], calling `ready` once the program is loaded, bound to its
+/// arguments, checked and compiled, just before any of it runs: an embedded runtime's `start`
+/// returns there (ADR 0069 D3: a program that fails to load is `start`'s error, one that fails
+/// running is its `Exit`). Not called when nothing runs (`--help`, or a failure before).
+pub(crate) fn run_entry(
+    entry: Entry<'_>,
+    argv: &[String],
+    tool: &str,
+    ready: &mut dyn FnMut(),
+) -> Result<(), String> {
     // The module loader reads, lexes, parses, and namespaces the entry file plus
     // everything it imports into one statement list. (A single file passes through
     // unchanged.) Lex/parse/resolve errors come back already rendered.
@@ -92,7 +107,7 @@ pub(crate) fn run_file_capture_args(
     // would be free to drift from the one every test exercises.
     let file_path = match &entry {
         Entry::File(p) => Some(p.to_path_buf()),
-        Entry::Archive(..) => None,
+        Entry::Archive(..) | Entry::Source(..) => None,
     };
     let (loaded, archive_src) = match entry {
         Entry::File(p) => (module::load(p)?, None),
@@ -100,7 +115,14 @@ pub(crate) fn run_file_capture_args(
             let src = modules[i].1.clone();
             (module::load_archive(modules, i).map_err(|d| d.rendered)?, Some(src))
         }
+        Entry::Source(name, src) => (module::load_alone(&src, &name).map_err(|d| d.rendered)?, Some(src)),
     };
+    // An embedded app runs under the ceiling its program declares, or none, exactly: a second
+    // app in one process is refused one that differs from the first's (ADR 0069 D4). Before any
+    // of it runs. (The command line installed it while loading, `module::project_context`.)
+    if crate::launch::is_embedded() {
+        crate::capability::install_ceiling_exactly(loaded.ceiling.clone())?;
+    }
     let entry_prefix = loaded.entry_prefix.clone();
     let mut stmts = loaded.stmts;
     // The borrow of `stmts` ends with this match, so the call it produces can be pushed
@@ -120,7 +142,10 @@ pub(crate) fn run_file_capture_args(
                     (None, Some(p)) => std::fs::read_to_string(p).unwrap_or_default(),
                     (None, None) => String::new(),
                 };
-                print!("{}", climain::help(&sig, &src, tool));
+                let help = climain::help(&sig, &src, tool);
+                if !crate::interp::out_text(&help) {
+                    print!("{help}");
+                }
                 return Ok(());
             }
 
@@ -150,7 +175,7 @@ pub(crate) fn run_file_capture_args(
     tape::begin_program(&loaded.spans, argv);
     // Errors render against the spans the loader produced, so a cross-module error
     // points at the dependency's own source and line (not the entry file).
-    let ran = run_program(&mut stmts, &loaded.spans, loaded.multi_module);
+    let ran = run_program_then(&mut stmts, &loaded.spans, loaded.multi_module, ready);
     if ran.is_ok() && tape::replay_never_started() {
         // Nothing was compared, so nothing may be reported as matching (a corpus would count
         // the session as passing).
@@ -197,6 +222,17 @@ pub(crate) fn strip_mangling(s: &str) -> String {
 /// Type-check and run an already-loaded program. On failure returns the rendered,
 /// caret-annotated error (with namespacing prefixes stripped for multi-file runs).
 pub(crate) fn run_program(program: &mut Vec<ast::Stmt>, spans: &[module::Span], multi: bool) -> Result<(), String> {
+    run_program_then(program, spans, multi, &mut || {})
+}
+
+/// [`run_program`], calling `ready` after the checks and the compile, just before the engine
+/// runs the program (see [`run_entry`]).
+pub(crate) fn run_program_then(
+    program: &mut Vec<ast::Stmt>,
+    spans: &[module::Span],
+    multi: bool,
+    ready: &mut dyn FnMut(),
+) -> Result<(), String> {
     // Publish "which file is this line in?" for `source_path`, which a builtin cannot work
     // out for itself: it is dispatched by name and receives only its call position.
     module::set_file_lines(
@@ -226,6 +262,7 @@ pub(crate) fn run_program(program: &mut Vec<ast::Stmt>, spans: &[module::Span], 
         // `run_on_big_stack`), so the tree-walker's native-stack recursion has
         // headroom; run it directly rather than nesting another big-stack thread.
         let mut interp = Interp::new();
+        ready();
         return interp.run(program).map_err(|e| render_err(e, spans, multi));
     }
 
@@ -248,6 +285,7 @@ pub(crate) fn run_program(program: &mut Vec<ast::Stmt>, spans: &[module::Span], 
                     &prog.scan_loops,
                 )
             };
+            ready();
             vm::run(&prog, jit.as_ref()).map_err(|e| render_err(e, spans, multi))?
         }
         // Unreachable for a type-checked program (the compiler is total). Surface it

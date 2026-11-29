@@ -3540,10 +3540,13 @@ fn handle(spec, st, c) = do {
 # the request must carry the cookie — or, on the one link the app printed, the token itself.
 fn guard(spec, st, c, req) = do {
   rt = st.rt
-  # A request from the app's own window (ADR 0063) came through no socket: `transport` is set
-  # only by the window's link, never parsed from anything a peer sent, and a windowed app has
-  # no port open at all. The session below defends a port; there is none to defend.
-  if (req.get("transport") ?? "") == "window" then route(spec, st, c, req) else if not local_host(rt, req) then refuse(st, c, 421, "this app answers only on 127.0.0.1") else if req.method != "GET" and not same_origin(req) then refuse(st, c, 403, "this app takes changes only from its own page") else if same_token(rt, cookie_token(rt, req)) then (if rt.dev and req.path.starts_with("/__dev/") then dev_route(spec, st, c, req) else route(spec, st, c, req)) else if req.method == "GET" and same_token(rt, query_token(req.query)) then do {
+  # A request from the app's own window (ADR 0063), or from the host that embeds the runtime
+  # (ADR 0069 D3), came through no socket: `transport` is set only by their link, never parsed
+  # from anything a peer sent, and such an app has no port open at all. The session below
+  # defends a port; there is none to defend. The host's own questions (`/__host/…`) are
+  # answered only on the host's link.
+  transport = req.get("transport") ?? ""
+  if transport == "host" and req.path.starts_with("/__host/") then host_route(spec, st, c, req) else if transport == "window" or transport == "host" then route(spec, st, c, req) else if not local_host(rt, req) then refuse(st, c, 421, "this app answers only on 127.0.0.1") else if req.method != "GET" and not same_origin(req) then refuse(st, c, 403, "this app takes changes only from its own page") else if same_token(rt, cookie_token(rt, req)) then (if rt.dev and req.path.starts_with("/__dev/") then dev_route(spec, st, c, req) else route(spec, st, c, req)) else if req.method == "GET" and same_token(rt, query_token(req.query)) then do {
     sent = c.respond({status: 303, headers: {"Set-Cookie": set_cookie(rt), "Location": "/", "Cache-Control": "no-store"}})
     {...st, keep: st.keep.concat([c])}
   } else refuse(st, c, 403, "open the link this app printed when it started; it carries the session")
@@ -4058,13 +4061,38 @@ fn dev_route(spec, st, c, req) = match "{req.method} {req.path}" {
   _ => refuse(st, c, 404, "not found"),
 }
 
-fn adopt(spec, kept) = if kept.is_missing() then spec.init else do {
+fn adopt(spec, kept, said = "hot reload") = if kept.is_missing() then spec.init else do {
   merged = if type_of(spec.init) == "Record" and type_of(kept) == "Record" then {...spec.init, ...kept} else kept
   fits = try (spec.view)(merged)
   if fits.ok then merged else do {
-    logged = elog("hot reload: the kept model does not fit the new view ({fits.error}); starting from init")
+    logged = elog("{said}: the kept model does not fit the new view ({fits.error}); starting from init")
     spec.init
   }
+}
+
+# --- The embedding host's link (ADR 0069 D3). ----------------------------------------------
+#
+# A native shell that links Helix as a library (`helix::embed`) runs `ui.app` with its own
+# link: `host_link()` hands it over once, with no port, and with the model the host asked to
+# restore after the OS ended the process (`Config::restore`, JSON text from `App::model`). The
+# kept model is adopted over `init` as a hot reload adopts one: its fields over init's, and init
+# if the view cannot draw it. The host asks for the model with `GET /__host/model`, on its own
+# link only, and is answered as hot reload's `/__dev/model` answers.
+fn restored(spec, text) = if text.is_missing() then spec.init else do {
+  p = try text.parse_json()
+  if p.ok then adopt(spec, p.value, "restore") else do {
+    logged = elog("restore: the host's kept model is not JSON ({p.error}); starting from init")
+    spec.init
+  }
+}
+
+fn host_route(spec, st, c, req) = match "{req.method} {req.path}" {
+  "GET /__host/model" => do {
+    json = try st.model.to_json()
+    sent = if json.ok then c.respond({status: 200, text: json.value}) else c.respond({status: 409, text: "this model is not JSON, so it cannot be kept: {json.error}"})
+    {...st, keep: st.keep.concat([c])}
+  },
+  _ => refuse(st, c, 404, "not found"),
 }
 
 # Run an app: `spec` is a record — `title`, `init` (the first model), `update: (model, event) =>
@@ -4078,7 +4106,11 @@ fn adopt(spec, kept) = if kept.is_missing() then spec.init else do {
 # serves until stopped. Test it with `ui.replay(spec, events)`. An unknown `stylesheet:` is
 # refused here, before a port opens or a session replays.
 export fn app(spec) = if stylesheet_of(spec) != "" and TAPE == "replay" then replay_session(spec) else do {
-  recording = if TAPE == "record" then session_tape("start", {app: "{spec.title}", init: spec.init}) else false
+  # Embedded in a native shell (ADR 0069 D3), the app runs on its host's link, from the model
+  # the host kept if it gave one; a recording starts from that model, so it replays.
+  host = host_link()
+  init = if host.is_missing() then spec.init else restored(spec, host.model)
+  recording = if TAPE == "record" then session_tape("start", {app: "{spec.title}", init: init}) else false
   generation = dev_generation()
   win = spec.get("window")
   # An app made by `helix build --app` always has its own window (ADR 0063 D4).
@@ -4088,14 +4120,15 @@ export fn app(spec) = if stylesheet_of(spec) != "" and TAPE == "replay" then rep
   # thing that can reach it, so nothing else on the machine can. Under `--watch` a reload is a
   # new process, and its window would close and reopen on every save, so a watched app is
   # served to the browser instead.
-  local = if windowed and generation.is_missing() then app_window("{spec.title}", size.get("width") ?? 1100, size.get("height") ?? 760) else missing
+  local = if not host.is_missing() then host.link else if windowed and generation.is_missing() then app_window("{spec.title}", size.get("width") ?? 1100, size.get("height") ?? 760) else missing
   # A built app was granted what its window needs and nothing more: it has no network
   # permission to serve a browser with, so with no display it says so and stops.
   if local.is_missing() and built_app() then raise("{spec.title} needs a display to open its window", "a built app runs in its own window; run it in a desktop session.") else if local.is_missing() then serve_tcp(spec, windowed, generation) else do {
-    logged = elog("{spec.title} is open in its own window (no port)")
-    rt = runtime(spec, 0, generation)
+    logged = elog(if host.is_missing() then "{spec.title} is open in its own window (no port)" else "{spec.title} is running in its host (no port)")
+    began = if host.is_missing() then spec else {...spec, init: init}
+    rt = runtime(began, 0, generation)
     noted = unset_said(rt)
-    serve(local, spec, {...rt, transport: "window"}, spec.init, (spec.view)(spec.init), [], [], schedule([], subs_of(spec, spec.init), clock_monotonic()))
+    serve(local, spec, {...rt, transport: if host.is_missing() then "window" else "host"}, init, (spec.view)(init), [], [], schedule([], subs_of(spec, init), clock_monotonic()))
   }
 }
 

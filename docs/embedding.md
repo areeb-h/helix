@@ -1,0 +1,190 @@
+# Embedding Helix in a native app
+
+`helix::embed` runs one Helix app inside another program's process — a native shell on Android
+or iOS, or any Rust program — with no child process, no port and no executable memory. The app
+decides what the screen is; the host draws it. What crosses between them is the frame protocol
+([docs/frames.md](frames.md)): **frames down, events up**, as strings. The decision and its
+reasons are [ADR 0069](adr/0069-an-embeddable-runtime.md) (D3, D4, D6, D7); this page is the
+guide.
+
+## A minimal host
+
+```toml
+# Cargo.toml of the host
+[dependencies]
+helix = { path = "../helix", default-features = false, features = ["mobile"] }
+# The host's own profiles decide how a panic behaves, for Helix too: keep the default unwind.
+[profile.release]
+panic = "unwind"
+```
+
+```rust
+use std::sync::mpsc;
+use std::time::Duration;
+use helix::embed::{App, Config, Event, Exit, Grants, Program, Stream};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let text = std::fs::read_to_string("stopwatch.helix")?;
+    let (frames, screen) = mpsc::channel::<String>();
+    let app = App::start(Config {
+        authority: Grants::none(),                     // nothing is allowed unless granted
+        record: Some("session.jsonl".into()),          // the black box (optional)
+        on_output: Box::new(|to, text| match to {      // print / elog; discarded by default
+            Stream::Out => print!("{text}"),
+            Stream::Err => eprint!("{text}"),
+        }),
+        ..Config::new(Program::source("stopwatch.helix", text), move |frame: &str| {
+            let _ = frames.send(frame.to_string());    // runtime thread → the renderer's thread
+        })
+    })?;
+    let first = screen.recv_timeout(Duration::from_secs(10))?; // the whole screen
+    println!("{first}");
+    app.send(Event::from_json(r#"{"msg":"start","value":null,"mods":""}"#)?)?;
+    let patch = screen.recv_timeout(Duration::from_secs(10))?;  // what changed
+    println!("{patch}");
+    assert_eq!(app.stop(), Exit::Stopped);
+    Ok(())
+}
+```
+
+The program is an ordinary `ui.app` program: the same file runs with `helix run` in a browser,
+with `window: true` in a desktop window, and here. `ui.app` takes the host's link by itself
+(the `host_link()` builtin) and opens no port.
+
+## The API
+
+| Item | What it is |
+|---|---|
+| `App::start(Config) -> Result<App, StartError>` | Installs the authority, starts the runtime's thread, loads the program, and returns once it is about to run. |
+| `App::send(&self, Event) -> Result<(), Stopped>` | One event, handled in order. From any thread. |
+| `App::model(&self, Duration) -> Result<String, ModelError>` | The app's model now, as JSON, for `Config::restore` in a later process. |
+| `App::is_running(&self) -> bool` | Whether the program is still running (it can end by itself). |
+| `App::stop(self) -> Exit` | Ends the loop at its next wait, joins the thread, says how it ended. `Drop` does the same. |
+| `Config` | `program`, `args`, `authority`, `record`, `restore`, `on_frame`, `on_output`, `stack_size`. `Config::new(program, on_frame)` fills in the rest. |
+| `Program` | `Source { name, text }` (one file; imports only the standard library) or `File(path)` (loaded as `helix run` loads it, with its project's `helix.toml` and `helix.lock`). |
+| `Grants` | `none()`, then `read_files()`, `write_files()`, `network()`, `processes()`, `write_databases()`. |
+| `Event` | `Event::from_json(text)`: a JSON object, as a renderer posts it (an event, or an environment report). |
+| `Stream` | `Out` (`print`, `emit`, `write`) or `Err` (`elog`, and what the app's loop logs). |
+| `Exit` | `Stopped`, `Finished`, `Failed(text)`, `Panicked(message)`. |
+| `StartError`, `EventError`, `Stopped`, `ModelError` | Why something did not happen; each displays as the text to show. |
+
+No signature names an internal type. `helix::cli` is the `helix` executable's and is hidden;
+**a host must never call it** — `helix::cli::enter` would make the process the command line,
+whose environment is read as authority and code, and no embedded app can start in it after.
+
+## Threads
+
+The program runs on a thread the runtime starts (named `helix-app`), with the stack the command
+line gives a program (`Config::stack_size`: 128 MiB reserved in an optimised build, 1 GiB in a
+debug one). Helix values never leave it.
+
+- `on_frame` and `on_output` are called **on the runtime's thread**, in order. Hand each frame
+  to the renderer's thread (rust-mobile already does this for the SSE frames it reads). A
+  callback must not wait for the thread that calls `stop`: `stop` waits for the runtime.
+- `send` and `model` may be called from any thread; `App` is `Send` and `Sync`.
+- The runtime starts no other thread: `stop` joins the one it started, and after it returns no
+  frame and no output arrive. (Data-parallel builtins use rayon's global pool, which is the
+  host's: Helix never sizes it.)
+
+## Frames and events
+
+The first frame is the whole screen (with the stylesheet, title and client); each one after it
+patches the screen after an event or a timer. They are the bytes the command line sends a
+browser over SSE for the same events — `tests/embed.rs` holds the embedded stopwatch to the
+published fixture `tests/frames/stopwatch.frames.jsonl` — so a renderer that reads one reads
+the other. Events are `{"msg", "value", "mods", "seq", …}` exactly as the page script posts
+them; an environment report (`{"environment": {…}}`: safe area, theme, reduced motion, size…)
+is an event too. See [docs/frames.md](frames.md).
+
+## Authority
+
+An embedded app has exactly what `Config::authority` grants, installed before any of its program
+runs. The default is `Grants::none()`; nothing is ever unconfined.
+
+- **The environment is never read**: `HELIX_CAP`, `HELIX_ALLOW_*`, `HELIX_PATH`, `HELIX_RECORD`
+  mean nothing in a host's process, and neither its executable nor a `std/` directory beside it
+  is read as code.
+- A refusal is the command line's (`capability denied: `read_text` needs `fs-read` authority,
+  which is not granted`), with a hint naming the grant (`Grants::none().read_files()`).
+- The authority is installed **once per process**: a later app asking for another is refused
+  (`StartError::Refused`), and so is a program whose `[capabilities]` ceiling differs from the
+  one an earlier app ran under. Restart the process to change either.
+- Whatever is granted, an embedded app has **no listener** (`listen` is refused), **no standard
+  input** (`read_int` is an error), and **fetches no dependency** (a `url` dependency is refused
+  while loading: depend on a vendored copy by `path`).
+- `helix effects app.helix` lists what an app reaches; map it to the platform's declarations
+  (AndroidManifest, Info.plist) and grant the same here.
+
+## Recording and replay
+
+`Config::record: Some(path)` writes the session to `path` from the program's first line, in the
+black box's format (ADR 0063 D2), naming the program as the command line does (its sources'
+hash, its module count, `Config::args`, the Helix version). Replay it anywhere:
+
+```
+helix replay stopwatch.helix session.jsonl --engines
+```
+
+A replay reads, writes and sends nothing, and needs no permission. `tests/embed.rs` records the
+stopwatch through `embed` and replays it with the `helix` binary on all three engines.
+
+## Lifecycle
+
+- `stop` (or dropping the `App`) ends the app's loop **at its next wait**: after the event in
+  hand, never inside `update`. A program that never waits again — a script, an `update` that
+  loops forever — is joined when it ends.
+- **The OS ending the process.** Android's low-memory killer and iOS's termination of a
+  suspended app give no warning, so keep the model when the app goes to the background:
+  `app.model(timeout)` in `onSaveInstanceState`/`onStop` (Android) or
+  `applicationDidEnterBackground`/`sceneDidEnterBackground` (iOS), and store the string where
+  the platform keeps state (the saved-instance `Bundle`, a file). In the next process,
+  `Config::restore: Some(model)` starts the app from it: its fields over `init`'s, and `init`
+  if the view cannot draw it (the reason is logged to `Stream::Err`). A model holding something
+  JSON cannot carry (a function, a connection) is `ModelError::NotJson`. A session recorded from
+  a restored start records the restored model as its first, so it replays.
+- **The background.** Nothing is needed from Helix: an idle app sleeps in its wait, and when the
+  OS freezes the process (Android's cached-app freezer, iOS suspension) the runtime's thread is
+  frozen with it. An app's own timers (`ui.every`) keep running until then.
+
+## Errors and panics
+
+- A program that does not load — a syntax or type error, arguments its `fn main` refuses, an
+  import a `Program::Source` cannot have, a dependency that cannot be resolved — is
+  `StartError::Program(text)`, the error as `helix run` prints it.
+- One that fails while running ends with `Exit::Failed(text)`. A failing `update` or view does
+  not end an app: the loop logs it (`Stream::Err`) and keeps the model, as it does in a browser.
+- A Rust panic on the runtime's thread — a Helix bug, or one in the host's own `on_frame` or
+  `on_output` — is caught at the thread's boundary and ends the app with
+  `Exit::Panicked(message)`; it never unwinds into the host, and the process is free for the
+  next app. **This needs the host's build to unwind**: Cargo applies only the root package's
+  profiles, so a host whose profile says `panic = "abort"` (rust-mobile's workspace included)
+  ends its process on a panic in the runtime, and Helix cannot prevent it. Helix sets no panic
+  hook; the host's runs.
+
+## iOS and Android (D7)
+
+The phone build is `--no-default-features --features mobile`: no JIT, so no writable and
+executable page; the VM gives the same answers. The embedded runtime starts no process and
+opens no socket of its own (`tests/embed.rs` checks both while the stopwatch runs). A grant of
+`processes()` lets an app run one where the platform allows it; iOS does not. Link the library
+statically; C ABI, JNI and Swift glue are the shell's, since they need `unsafe`, which Helix
+does not add.
+
+## Not supported yet
+
+- **Several apps in one process.** One runs at a time; the authority and ceiling are the
+  process's. In a `--features python` build, one app in a process's life (CPython's names are
+  the process's).
+- **A whole screen on demand.** A renderer that loses its tree while the app runs cannot ask for
+  the first frame again; keep the tree for the app's life (a native renderer's lives in the
+  process), or stop and start the app with `restore`.
+- **Lifecycle events for the app.** An app cannot yet learn that it went to the background (a
+  `ui.lifecycle(msg)` subscription beside `ui.environment(msg)` would carry it); until then a
+  host that must stop an app's timers stops the app and restores it.
+- **Interrupting a running `update`.** `stop` waits for it.
+- **Hot reload on a device**, through the same channel (D7): a development-build feature of the
+  shell, later.
+- **A multi-file app without a filesystem.** `Program::Source` is one file; a multi-file app is a
+  `Program::File` on disk (extracted from the APK's assets, for instance).
+- **Choosing the engine.** An embedded app runs on the default engine of the build (the JIT where
+  the build has it, else the VM); `HELIX_NOJIT`/`HELIX_NOVM` are the command line's.

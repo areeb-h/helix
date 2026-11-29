@@ -7,7 +7,7 @@
 //!   [`Process`] of the standard library's own functions. Everything Helix reads of a process
 //!   goes through here and answers from that, so the command line behaves exactly as it did
 //!   when each module asked `std::env` itself.
-//! - **An embedded runtime** (step 4, `helix::embed::App::start`), started through [`start`]: a
+//! - **An embedded runtime** (`helix::embed::App::start`, step 4), started through [`start`]: a
 //!   host's own process, which Helix has no business reading. Here nothing was handed over, so
 //!   every variable reads as unset, there is no executable to find a `helix build` overlay or a
 //!   `std/` directory beside, and there are no arguments: the host's environment cannot become
@@ -52,19 +52,24 @@ enum Role {
     Embedded,
 }
 
-/// The cells [`start`] and [`enter`] decide on — the process's own in [`PROCESS`], or a test's.
+/// The cells [`start`] and [`enter`] decide on — the process's own (`process()`), or a test's.
 pub(crate) struct Cells<'a> {
     role: &'a OnceLock<Role>,
     running: &'a AtomicBool,
     authority: &'a OnceLock<Authority>,
+    /// Whether an app has started in this process before.
+    ran: &'a AtomicBool,
 }
 
 static ROLE: OnceLock<Role> = OnceLock::new();
 /// Whether an embedded app is running now (D3: one at a time).
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Whether an embedded app has ever started in this process: a `python` build runs one app in a
+/// process's life, since CPython's names are the process's (`python.rs` `GLOBALS`).
+static RAN: AtomicBool = AtomicBool::new(false);
 
 fn process() -> Cells<'static> {
-    Cells { role: &ROLE, running: &RUNNING, authority: crate::capability::authority_cell() }
+    Cells { role: &ROLE, running: &RUNNING, authority: crate::capability::authority_cell(), ran: &RAN }
 }
 
 /// Why [`start`] refused.
@@ -76,6 +81,9 @@ pub(crate) enum Refused {
     AppRunning,
     /// A different authority is already installed in this process, and it is write-once.
     OtherAuthority,
+    /// An app already ran in this process, and this build embeds CPython, whose names are the
+    /// process's: a second app would see the first's (`--features python`).
+    PythonOnce,
 }
 
 impl std::fmt::Display for Refused {
@@ -89,6 +97,10 @@ impl std::fmt::Display for Refused {
             Refused::OtherAuthority => {
                 "an app already ran in this process with a different authority, and a process's \
                  authority is installed once: start this app in a new process"
+            }
+            Refused::PythonOnce => {
+                "an app already ran in this process, and this Helix embeds CPython (`--features python`), \
+                 whose names belong to the process: a second app would see the first's, so start it in a new process"
             }
         })
     }
@@ -120,18 +132,18 @@ pub(crate) fn enter_in(cells: &Cells<'_>, p: Process) -> Result<(), String> {
 
 /// Start an embedded app's hold on this process, with `authority` installed before any of its
 /// program runs (D4). Refused, with the reason, in a process that is the command line, while
-/// another app runs, or when a different authority was installed first; the internal entry
-/// that step 4's `helix::embed::App::start` calls.
-#[cfg_attr(not(test), allow(dead_code))] // step 4 (`helix::embed`) starts an app; until then, the tests do
+/// another app runs, when a different authority was installed first, or — in a `python` build —
+/// when an app ran before; the internal entry `helix::embed::App::start` calls.
 pub(crate) fn start(authority: Authority) -> Result<Running<'static>, Refused> {
-    let hold = start_in(&process(), authority)?;
+    let hold = start_in(&process(), authority, cfg!(feature = "python"))?;
     // A new run starts with none of the last one's process-wide per-run state.
     crate::tape::new_run();
     crate::module::set_file_lines(Vec::new());
     Ok(hold)
 }
 
-pub(crate) fn start_in<'a>(cells: &Cells<'a>, authority: Authority) -> Result<Running<'a>, Refused> {
+/// `once`: this build runs one app in a process's life (a `python` build).
+pub(crate) fn start_in<'a>(cells: &Cells<'a>, authority: Authority, once: bool) -> Result<Running<'a>, Refused> {
     if let Role::Cli(_) = cells.role.get_or_init(|| Role::Embedded) {
         return Err(Refused::CommandLine);
     }
@@ -139,7 +151,11 @@ pub(crate) fn start_in<'a>(cells: &Cells<'a>, authority: Authority) -> Result<Ru
         return Err(Refused::AppRunning);
     }
     let hold = Running { running: cells.running };
+    if once && cells.ran.load(Ordering::SeqCst) {
+        return Err(Refused::PythonOnce);
+    }
     crate::capability::install_exactly_in(cells.authority, authority).map_err(|_| Refused::OtherAuthority)?;
+    cells.ran.store(true, Ordering::SeqCst);
     Ok(hold)
 }
 
@@ -153,6 +169,12 @@ fn cli() -> Option<&'static Process> {
 /// Whether this process is the `helix` command line.
 pub(crate) fn is_cli() -> bool {
     cli().is_some()
+}
+
+/// Whether this process is an embedded runtime's (an app was started in it with [`start`]):
+/// no listener, no standard input, output to the host, authority only from the host.
+pub(crate) fn is_embedded() -> bool {
+    matches!(ROLE.get(), Some(Role::Embedded))
 }
 
 /// An environment variable of the `helix` command line's process; `None` in any other process.

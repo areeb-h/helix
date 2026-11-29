@@ -159,6 +159,12 @@ impl Authority {
         }
     }
 
+    /// `Enforce` with nothing granted: what an embedded app has unless its host grants more
+    /// (`helix::embed::Grants::none()`, ADR 0069 D4).
+    pub fn none() -> Self {
+        Authority { mode: Mode::Enforce, fs_read: false, fs_write: false, net: false, process: false, db_write: false, env: false }
+    }
+
     /// The grant a refusal should NAME: the one that is missing. `db-write` needs `net`
     /// as well, so a program that set `HELIX_ALLOW_DB=write` and not the network was told
     /// it lacked `db-write` — the grant it had (field build). Name the absent one.
@@ -192,19 +198,40 @@ static AUTHORITY: OnceLock<Authority> = OnceLock::new();
 /// Combining at read time rather than rewriting `AUTHORITY` keeps the install path
 /// single-write. An authority that could be replaced mid-run is a thing an attacker would
 /// look for, and there is no reason to have one.
-static CEILING: OnceLock<crate::pkg::Capabilities> = OnceLock::new();
+///
+/// `None` inside is "no ceiling, decided": only an embedded runtime installs it
+/// ([`install_ceiling_exactly`]), so a later app in the same process cannot bring one either.
+static CEILING: OnceLock<Option<crate::pkg::Capabilities>> = OnceLock::new();
 
 /// Install the declared ceiling (idempotent — first writer wins). Called once the entry
 /// file's project is known.
 pub fn install_ceiling(c: crate::pkg::Capabilities) {
-    let _ = CEILING.set(c);
+    let _ = CEILING.set(Some(c));
 }
+
+/// Install the ceiling an embedded app's program declares (`None`: it declares none), or find
+/// the same one already there (ADR 0069 D4, as [`install_exactly_in`] does for the authority):
+/// an error when an earlier app in this process installed a DIFFERENT one, since the cell is
+/// write-once and a ceiling only narrows — the second app would run under the first's. Called
+/// by the run pipeline of an embedded runtime after its program loads and before any of it runs.
+pub(crate) fn install_ceiling_exactly(c: Option<crate::pkg::Capabilities>) -> Result<(), String> {
+    match CEILING.set(c) {
+        Ok(()) => Ok(()),
+        Err(c) if CEILING.get() == Some(&c) => Ok(()),
+        Err(_) => Err(CEILING_DIFFERS.to_string()),
+    }
+}
+
+/// [`install_ceiling_exactly`]'s refusal.
+pub(crate) const CEILING_DIFFERS: &str = "error: this program declares another `[capabilities]` ceiling than the app that ran \
+     before it in this process, and a process's ceiling is installed once\n\
+     help: start this app in a new process (ADR 0069 D4)\n";
 
 /// The ceiling the loaded project declared, if any — for `helix build`, which has to bake
 /// it into the artifact. A bundle has no manifest to read at run time, so the declaration
 /// travels inside it or it does not travel at all.
 pub fn declared_ceiling() -> Option<crate::pkg::Capabilities> {
-    CEILING.get().cloned()
+    CEILING.get().cloned().flatten()
 }
 
 /// Install the process authority (idempotent — first writer wins). Call once at startup.
@@ -254,9 +281,18 @@ pub(crate) fn install_exactly_in(cell: &OnceLock<Authority>, a: Authority) -> Re
 ///
 /// With no manifest ceiling this is exactly the installed authority, so an existing program
 /// sees no change at all.
+///
+/// **Nothing installed is unconfined only for the command line** (where `main.rs` installs
+/// before anything runs, so it is not reached) and the library's own unit tests, which drive the
+/// interpreter directly. In any other process — an embedded runtime (`launch::start` installs its
+/// host's grants before its program runs, so this is not reached either), or a host that reached
+/// a command it must not call — it is [`Authority::none`]: a library never defaults to
+/// unconfined (ADR 0069 D4).
 pub fn current() -> Authority {
-    let env = AUTHORITY.get().cloned().unwrap_or_else(Authority::unconfined);
-    let Some(c) = CEILING.get() else { return env };
+    let env = AUTHORITY.get().cloned().unwrap_or_else(|| {
+        if cfg!(test) || crate::launch::is_cli() { Authority::unconfined() } else { Authority::none() }
+    });
+    let Some(c) = CEILING.get().and_then(Option::as_ref) else { return env };
     // The environment only narrows where it was actually configured. `Mode::Off` means no
     // variable asked for anything, so the ceiling stands alone.
     let env_says = env.mode != Mode::Off;
@@ -371,7 +407,17 @@ fn first_str_target(args: &[Value]) -> String {
 }
 
 /// The gate for **builtins**: consulted by `call_builtin` before dispatch.
+///
+/// An embedded runtime has no listener, whatever its host granted (ADR 0069 D3, "Not doing"):
+/// its renderer reaches the app through the host's link, so `listen` is refused there before
+/// any grant is looked at. (Not inside a constant-folding sandbox, whose own refusal comes first.)
 pub fn gate(name: &str, args: &[Value], line: usize, col: usize) -> Result<(), HelixError> {
+    if name == "listen" && !crate::fold::sandbox_active() && crate::launch::is_embedded() {
+        return Err(HelixError::new("an embedded app opens no port, so `listen` is not available in it", line, col).hint(
+            "a host's renderer reaches its app through the host's own link, which `ui.app` takes by itself (ADR 0069 D3); \
+             a server is a program for `helix run`, not an app a host embeds.",
+        ));
+    }
     gate_effect(effect_of(name), name, args, line, col)
 }
 
@@ -443,14 +489,34 @@ pub fn gate_effect(eff: Effect, name: &str, args: &[Value], line: usize, col: us
                      in at `helix build` time.",
                 ));
             }
-            Err(HelixError::new(
+            let denied = HelixError::new(
                 format!(
                     "capability denied: `{name}` needs `{}` authority, which is not granted",
                     eff.label()
                 ),
                 line,
                 col,
-            )
+            );
+            // An embedded app's authority is its host's to give, never the environment's
+            // (ADR 0069 D4), so the way forward is the host's grant, not a variable that is
+            // never read there: the same refusal, a hint that points somewhere real.
+            if crate::launch::is_embedded() {
+                return Err(denied.hint(match eff {
+                    Effect::FsRead => "an embedded app has only what its host grants: `Grants::none().read_files()` in `helix::embed::Config::authority`.",
+                    Effect::FsWrite => "an embedded app has only what its host grants: `Grants::none().write_files()` in `helix::embed::Config::authority`.",
+                    Effect::Net => "an embedded app has only what its host grants: `Grants::none().network()` in `helix::embed::Config::authority`.",
+                    Effect::Process => {
+                        "an embedded app has only what its host grants: `Grants::none().processes()` in `helix::embed::Config::authority` — \
+                         but a subprocess reaches whatever ITS permissions allow (ADR 0037 D3), and iOS starts none."
+                    }
+                    Effect::DbWrite => {
+                        "an embedded app has only what its host grants: `Grants::none().network().write_databases()` in \
+                         `helix::embed::Config::authority`."
+                    }
+                    Effect::Env | Effect::Pure => "this effect has no grant yet; it is classified but ungranted.",
+                }));
+            }
+            Err(denied
             .hint(match eff {
                 Effect::FsRead => "grant it for this run with `HELIX_ALLOW_FS=read` (or `all`).",
                 Effect::FsWrite => "grant it for this run with `HELIX_ALLOW_FS=write` (or `all`).",
@@ -549,6 +615,10 @@ mod tests {
             "session_tape",
             // Reads one flag the executable's own bundle set at start-up.
             "built_app",
+            // An embedded app's own link to its host (ADR 0069 D3), taken once, `missing`
+            // anywhere else. Like `app_window` it opens no port and connects to nothing: its
+            // requests come only from the host that embeds the runtime.
+            "host_link",
         ];
         for b in crate::registry::BUILTINS {
             if b.pure || effect_of(b.path).gated() {

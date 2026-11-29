@@ -407,6 +407,13 @@ pub(super) fn builtin_type(name: &str, args: &[Type], line: usize, col: usize) -
             }
             Ok(Type::Unknown)
         }
+        // An embedded app's link to its host (ADR 0069 D3): `{link, model}`, or `missing`.
+        "host_link" => {
+            if !args.is_empty() {
+                return Err(arity_err(name, 0, 0, args.len(), line, col));
+            }
+            Ok(Type::Unknown)
+        }
         // A native window fed to the app's loop (ADR 0063): a listener, or `missing`.
         "app_window" => {
             if args.is_empty() || args.len() > 3 {

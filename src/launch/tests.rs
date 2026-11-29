@@ -15,15 +15,15 @@ fn fake() -> Process {
 /// with the same authority runs; one with another authority is refused (D4); none panics.
 #[test]
 fn a_second_start_is_refused_while_one_runs() {
-    let (role, running, authority) = (OnceLock::new(), AtomicBool::new(false), OnceLock::new());
-    let cells = Cells { role: &role, running: &running, authority: &authority };
-    let first = start_in(&cells, none()).expect("the first start runs");
-    assert_eq!(start_in(&cells, none()).err(), Some(Refused::AppRunning));
-    assert_eq!(start_in(&cells, Authority::unconfined()).err(), Some(Refused::AppRunning));
+    let (role, running, authority, ran) = (OnceLock::new(), AtomicBool::new(false), OnceLock::new(), AtomicBool::new(false));
+    let cells = Cells { role: &role, running: &running, authority: &authority, ran: &ran };
+    let first = start_in(&cells, none(), false).expect("the first start runs");
+    assert_eq!(start_in(&cells, none(), false).err(), Some(Refused::AppRunning));
+    assert_eq!(start_in(&cells, Authority::unconfined(), false).err(), Some(Refused::AppRunning));
     drop(first);
-    let again = start_in(&cells, none()).expect("a start after the first stopped runs");
+    let again = start_in(&cells, none(), false).expect("a start after the first stopped runs");
     drop(again);
-    assert_eq!(start_in(&cells, Authority::unconfined()).err(), Some(Refused::OtherAuthority));
+    assert_eq!(start_in(&cells, Authority::unconfined(), false).err(), Some(Refused::OtherAuthority));
     // A refused start holds nothing.
     assert!(!running.load(Ordering::SeqCst));
     assert_eq!(authority.get(), Some(&none()));
@@ -33,13 +33,29 @@ fn a_second_start_is_refused_while_one_runs() {
 
 #[test]
 fn the_command_line_cannot_start_an_embedded_app() {
-    let (role, running, authority) = (OnceLock::new(), AtomicBool::new(false), OnceLock::new());
-    let cells = Cells { role: &role, running: &running, authority: &authority };
+    let (role, running, authority, ran) = (OnceLock::new(), AtomicBool::new(false), OnceLock::new(), AtomicBool::new(false));
+    let cells = Cells { role: &role, running: &running, authority: &authority, ran: &ran };
     enter_in(&cells, fake()).expect("the first enter");
     assert!(enter_in(&cells, fake()).is_err(), "a second enter is refused");
-    assert_eq!(start_in(&cells, none()).err(), Some(Refused::CommandLine));
+    assert_eq!(start_in(&cells, none(), false).err(), Some(Refused::CommandLine));
     assert!(authority.get().is_none(), "a refused start installs nothing");
     assert!(!running.load(Ordering::SeqCst));
+}
+
+/// A build that embeds CPython (`--features python`, whose `GLOBALS` are the process's) runs one
+/// app in a process's life: the first starts, and after it stops a second is refused, with the
+/// reason, and holds nothing.
+#[test]
+fn a_build_with_python_runs_one_app_per_process() {
+    let (role, running, authority, ran) = (OnceLock::new(), AtomicBool::new(false), OnceLock::new(), AtomicBool::new(false));
+    let cells = Cells { role: &role, running: &running, authority: &authority, ran: &ran };
+    drop(start_in(&cells, none(), true).expect("the first app starts"));
+    let refused = start_in(&cells, none(), true).err();
+    assert_eq!(refused, Some(Refused::PythonOnce));
+    assert!(refused.unwrap().to_string().contains("CPython"));
+    assert!(!running.load(Ordering::SeqCst), "a refused start holds nothing");
+    // Without CPython, the same second start runs.
+    drop(start_in(&cells, none(), false).expect("a build without python starts a second app"));
 }
 
 /// Outside the command line the library reads nothing of its process: no variable (the
@@ -94,8 +110,12 @@ fn starts_in_this_process() {
     assert_eq!(start(none()).err(), Some(Refused::AppRunning));
     assert_eq!(start(none()).err().map(|r| r.to_string()).as_deref(), Some("an app is already running in this process, and a process runs one at a time"));
     drop(first);
-    drop(start(none()).expect("a start after the first stopped runs"));
-    assert_eq!(start(Authority::unconfined()).err(), Some(Refused::OtherAuthority));
+    if cfg!(feature = "python") {
+        assert_eq!(start(none()).err(), Some(Refused::PythonOnce), "a python build runs one app in a process's life");
+    } else {
+        drop(start(none()).expect("a start after the first stopped runs"));
+        assert_eq!(start(Authority::unconfined()).err(), Some(Refused::OtherAuthority));
+    }
     assert!(enter(fake()).is_err(), "an embedded process cannot enter the command line");
     assert_eq!(var_os("PATH"), None);
     println!("STARTS-OK");

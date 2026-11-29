@@ -103,10 +103,9 @@ pub enum NetHandle {
         status: i64,
         reader: RefCell<Option<std::io::BufReader<Box<dyn std::io::Read>>>>,
     },
-    /// A listener fed by the app's own native window instead of a socket (ADR 0063,
-    /// `src/localnet.rs`), and one connection from it. The loop in `std/ui.helix` drives them
-    /// with the same verbs as TCP; no port is opened.
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    /// A listener fed by the app's own native window, or by the host that embeds the runtime,
+    /// instead of a socket (ADR 0063, ADR 0069 D3, `src/localnet.rs`), and one connection from
+    /// it. The loop in `std/ui.helix` drives them with the same verbs as TCP; no port is opened.
     Local(Rc<crate::localnet::Link>),
     LocalConn(crate::localnet::Conn),
     /// A cookie jar (ADR 0031 §4): explicit, program-held state that a request threads
@@ -1109,7 +1108,7 @@ pub fn accept_poll(handle: &Rc<NetHandle>, line: usize, col: usize) -> Result<Va
             Some(crate::localnet::Incoming::Request { method, path, query, body, reply }) => {
                 Value::Net(Rc::new(NetHandle::LocalConn(crate::localnet::Conn {
                     link: link.clone(),
-                    request: RefCell::new(crate::localnet::request_record(&method, &path, &query, &body)),
+                    request: RefCell::new(crate::localnet::request_record(&method, &path, &query, &body, link.transport())),
                     reply: RefCell::new(reply),
                     streaming: Cell::new(false),
                     open: Cell::new(true),
@@ -1275,6 +1274,10 @@ pub fn wait(
     if let NetHandle::Local(link) = &**handle {
         let _ = conns;
         link.wait(timeout_ms);
+        // An embedding host that stopped its app (ADR 0069 D3): the loop ends at this wait.
+        if link.stopped_by_host() {
+            return Err(HelixError::new(crate::localnet::HOST_STOPPED, line, col));
+        }
         return Ok(Value::Unit);
     }
     if !matches!(&**handle, NetHandle::Listener(_)) {
