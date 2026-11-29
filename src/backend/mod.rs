@@ -131,7 +131,7 @@ pub fn build_frame(
 /// — lands on the engine Helix actually ships.
 #[cfg(all(feature = "dataframes", feature = "native-df"))]
 pub(crate) fn polars_selected() -> bool {
-    std::env::var("HELIX_DF_ENGINE").map(|v| v == "polars").unwrap_or(false)
+    crate::launch::var("HELIX_DF_ENGINE").is_some_and(|v| v == "polars")
 }
 
 /// The DataFrame engines this binary was actually built with, in the order a
@@ -158,7 +158,7 @@ pub fn available_engines() -> &'static [&'static str] {
 ///
 /// Returns the diagnostic to print, or `None` when the setting is honourable.
 pub fn check_engine_selection() -> Option<String> {
-    let Ok(raw) = std::env::var("HELIX_DF_ENGINE") else { return None };
+    let raw = crate::launch::var("HELIX_DF_ENGINE")?;
     let want = raw.trim();
     if want.is_empty() {
         return None; // unset-by-emptiness, the shell idiom for "no preference"

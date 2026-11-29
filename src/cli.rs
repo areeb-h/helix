@@ -32,18 +32,37 @@ pub fn check_engine_selection() -> Option<String> {
     crate::backend::check_engine_selection()
 }
 
+pub use crate::launch::Process;
+
+/// Declare this process the `helix` command line, and hand over how to read it: its
+/// environment, its executable's path and its arguments (`launch`, ADR 0069 D4). The first
+/// thing `main.rs` does. Until it is called, and in any process that never calls it, Helix reads
+/// none of the three: every variable is unset, there is no executable to find a built program or
+/// a `std/` directory beside, and no arguments. An error when the process already chose.
+pub fn enter(process: Process) -> Result<(), String> {
+    crate::launch::enter(process)
+}
+
 /// The command line's authority (ADR 0021), from `HELIX_CAP` and the grants beside it
 /// (`HELIX_ALLOW_FS` and the rest), installed once for the process; a malformed value is the
 /// error to print (`capability::install_from_env`). This is how a PERSON running `helix` says
-/// what they allow. It is not how a host grants authority to an embedded app (ADR 0069 D4).
+/// what they allow. It is not how a host grants authority to an embedded app (ADR 0069 D4):
+/// the variables are read only from the process [`enter`] handed over, and in a process that
+/// did not enter the command line this refuses rather than install anything.
 pub fn install_authority_from_env() -> Result<(), String> {
-    crate::capability::install_from_env()
+    if !crate::launch::is_cli() {
+        return Err("error: only the `helix` command line installs authority from its environment\n".to_string());
+    }
+    crate::capability::install_from_env(&crate::launch::var)
 }
 
 /// When this executable is a `helix build` artifact, runs the program built into it and
-/// returns its exit code; `None` for a plain `helix`, whose command line then runs.
+/// returns its exit code; `None` for a plain `helix`, whose command line then runs. The
+/// executable read is the one [`enter`] handed over: in any other process there is none, so a
+/// host's own executable is never read as a built program, nor its trailer as a ceiling.
 pub fn run_built_program() -> Option<ExitCode> {
-    let emb = crate::bundle::embedded()?;
+    let exe = crate::launch::current_exe().ok()?;
+    let emb = crate::bundle::embedded(&exe)?;
     Some(crate::desktop::run_main(crate::serve::eval_stack_size(), move || run_embedded(emb)))
 }
 
@@ -641,7 +660,7 @@ pub fn cli_jit_explain(args: &[String]) -> ExitCode {
         };
         // The same switch the run path honours, so this reports what a run WOULD do
         // rather than what an unconfigured build could do.
-        let nojit = std::env::var_os("HELIX_NOJIT").is_some();
+        let nojit = crate::launch::var_os("HELIX_NOJIT").is_some();
         let jit = if nojit {
             None
         } else {
@@ -921,7 +940,7 @@ pub fn run_eval(code: &str) -> ExitCode {
     // directory would: `helix eval 'import std.ui …'` used to answer "`ui` is not defined",
     // because the import was never read.
     if code.lines().any(|l| l.trim_start().starts_with("import ")) {
-        return run_on_big_stack(|| match module::load_source(code, "<eval>") {
+        return run_on_big_stack(|| match module::load_source(code, "<eval>", &std::env::current_dir().unwrap_or_default()) {
             Ok(mut loaded) => match run_program(&mut loaded.stmts, &loaded.spans, loaded.multi_module) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(rendered) => {
@@ -1969,7 +1988,7 @@ pub fn run_emit_rust(args: &[String]) -> ExitCode {
             eprintln!("error: cannot write the trace program: {e}");
             return ExitCode::FAILURE;
         }
-        let result = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("run").arg(&file).stdin(std::process::Stdio::null()).output());
+        let result = crate::launch::current_exe().and_then(|exe| std::process::Command::new(exe).arg("run").arg(&file).stdin(std::process::Stdio::null()).output());
         match result {
             Ok(o) if o.status.success() => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -2121,7 +2140,7 @@ pub fn run_replay(args: &[String]) -> ExitCode {
         eprintln!("error: `--accept` rewrites the session, so it cannot run beside `--engines`: accept, then replay with `--engines`");
         return ExitCode::FAILURE;
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = crate::launch::current_exe() else {
         eprintln!("error: cannot find this helix binary to run the replay");
         return ExitCode::FAILURE;
     };
@@ -2445,8 +2464,8 @@ fn run_embedded(emb: bundle::Embedded) -> ExitCode {
         desktop::BUILT_APP.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // The program's own arguments, not `helix`'s: argv[0] is this artifact's name.
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    let tool = std::env::current_exe()
+    let argv: Vec<String> = crate::launch::args().map(|a| a.skip(1).collect()).unwrap_or_default();
+    let tool = crate::launch::current_exe()
         .ok()
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "tool".to_string());
@@ -3626,7 +3645,7 @@ fn run_doc_examples(
 fn engine_divergence(path: &std::path::Path) -> Option<String> {
     let mut runs: Vec<(&str, std::process::Output)> = Vec::new();
     for (name, env) in TEST_ENGINES {
-        let exe = std::env::current_exe().ok()?;
+        let exe = crate::launch::current_exe().ok()?;
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("run").arg(path).stdin(std::process::Stdio::null());
         for (k, v) in env {
@@ -3682,7 +3701,7 @@ const TEST_ENGINES: [(&str, &[(&str, &str)]); 3] = [
 /// stdout, or — when stdout is empty and it failed — the first line of stderr, so an
 /// example may document an error the same way it documents a value.
 fn run_example_once(path: &std::path::Path, env: &[(&str, &str)]) -> String {
-    let Ok(exe) = std::env::current_exe() else { return String::new() };
+    let Ok(exe) = crate::launch::current_exe() else { return String::new() };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("run").arg(path).stdin(std::process::Stdio::null()).env("HELIX_DOC_EXAMPLE", "1");
     for (k, v) in env {

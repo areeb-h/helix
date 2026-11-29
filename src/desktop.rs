@@ -180,8 +180,8 @@ mod imp {
         if cfg!(any(target_os = "macos", target_os = "windows")) {
             return true;
         }
-        std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
-            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty())
+        crate::launch::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
+            || crate::launch::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty())
     }
 
     pub fn request(url: String, title: String, w: f64, h: f64) -> bool {

@@ -132,7 +132,7 @@ pub enum Mode {
 
 /// The process authority: the mode plus the coarse per-category grants (phase 1 is on/off;
 /// scoped paths/hosts arrive with cap-std). In `Audit`/`Enforce` an absent grant is denied.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authority {
     pub mode: Mode,
     pub fs_read: bool,
@@ -212,6 +212,28 @@ pub fn install(a: Authority) {
     let _ = AUTHORITY.set(a);
 }
 
+/// The process's authority cell, for `launch::start`, which installs into it with
+/// [`install_exactly_in`].
+pub(crate) fn authority_cell() -> &'static OnceLock<Authority> {
+    &AUTHORITY
+}
+
+/// Install `a` in `cell`, or find it already there: an error, carrying the authority in force,
+/// when a DIFFERENT one was installed first (ADR 0069 D4). An embedded runtime starts through
+/// this on [`AUTHORITY`], so its write-once property is kept, not worked around: a second
+/// runtime asking for other grants than the first is refused, never given them.
+pub(crate) fn install_exactly_in(cell: &OnceLock<Authority>, a: Authority) -> Result<(), Authority> {
+    match cell.set(a) {
+        Ok(()) => Ok(()),
+        Err(a) => match cell.get() {
+            Some(now) if *now == a => Ok(()),
+            Some(now) => Err(now.clone()),
+            // `set` fails only on a cell that holds a value, so this is not reached.
+            None => Err(a),
+        },
+    }
+}
+
 /// The authority actually in force: the environment's, narrowed by the manifest's declared
 /// ceiling.
 ///
@@ -267,8 +289,12 @@ pub fn current() -> Authority {
 /// Returns the message to print when the environment is malformed; the caller exits. This
 /// is configuration read once at startup, not user program input, so refusing is the
 /// fail-closed answer rather than an ADR 0024 abort.
-pub fn install_from_env() -> Result<(), String> {
-    let raw = std::env::var("HELIX_CAP").ok();
+///
+/// `var` is how the variables are read: the `helix` executable's environment
+/// (`launch::var`, ADR 0069 D4), and nothing else in the library ever reads it, so a host
+/// embedding Helix cannot have its environment read as authority.
+pub fn install_from_env(var: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    let raw = var("HELIX_CAP");
     let mode = match raw.as_deref() {
         Some("audit") => Mode::Audit,
         Some("enforce") => Mode::Enforce,
@@ -294,7 +320,7 @@ pub fn install_from_env() -> Result<(), String> {
     // "capability denied" from a program they authorised, and has nothing pointing at the
     // variable. Refusing at startup turns a confusing runtime denial into one sentence.
     let grant = |name: &str, allowed: &[&str]| -> Result<Option<String>, String> {
-        match std::env::var(name).ok().as_deref() {
+        match var(name).as_deref() {
             // Absent, or emptied — `VAR=` is how a shell unsets one it inherited.
             None | Some("") => Ok(None),
             Some(v) if allowed.contains(&v) => Ok(Some(v.to_string())),

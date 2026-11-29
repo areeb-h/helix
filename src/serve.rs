@@ -223,7 +223,7 @@ const INBUF_GLOBAL: usize = 64 << 20; // 64 MiB per shard
 /// debug builds keep 1 GiB. `HELIX_STACK_MB` overrides for the rare program that
 /// recurses deep with huge frames.
 pub(crate) fn eval_stack_size() -> usize {
-    if let Ok(v) = std::env::var("HELIX_STACK_MB")
+    if let Some(v) = crate::launch::var("HELIX_STACK_MB")
         && let Ok(mb) = v.trim().parse::<usize>()
         && mb > 0
     {
