@@ -62,10 +62,12 @@ log() {
 # merge bar: no full CLI suite, no dual-engine campaign, no dfdiff, no vmparity, no checkall.
 # It runs
 #   1. clippy, exactly as the full gate does (`--all-targets -D warnings`);
-#   2. the unit tests, through the BIN target (`--bin helix`), never `--lib`. `src/lib.rs` is an
-#      empty file (kept for ADR 0069), so `--lib` builds an empty library and runs ZERO tests
-#      while reporting success: every unit test lives in main.rs's module tree. The old
-#      GATE_QUICK=1 loop ran exactly that, so it could not fail; GATE_QUICK=1 now means --quick;
+#   2. the unit tests, of both crate roots (`--lib --bins`). Since ADR 0069 step 2 the module
+#      tree, and with it every unit test, is the LIBRARY's (`src/lib.rs`); `src/main.rs` is the
+#      command line and has none today. Before that, lib.rs was empty and the tests were the
+#      bin's, so `--lib` alone ran ZERO tests while reporting success -- the old GATE_QUICK=1
+#      loop ran exactly that, so it could not fail -- and naming one target can go stale again.
+#      The step fails if no target ran a test (GATE_QUICK=1 now means --quick);
 #   3. `helix check` and `helix fmt --check` on the .helix files that changed;
 #   4. the CLI tests whose NAMES contain a word the table below gives for a changed file, plus
 #      every CLI test whose `fn` line the diff adds. That table is the whole mapping: a test
@@ -84,7 +86,7 @@ if [ "$QUICK" = "1" ]; then
     case "$1" in
       src/markup.rs|src/parser.rs|src/lexer.rs) echo "markup parse syntax" ;;
       src/module.rs|src/pkg.rs|src/registry.rs) echo "import module depend package lock manifest workspace" ;;
-      src/main.rs|src/climain.rs) echo "check lint cli help version args" ;;
+      src/main.rs|src/cli.rs|src/climain.rs) echo "check lint cli help version args" ;;
       src/types.rs|src/types/*) echo "check type" ;;
       src/fold/*) echo "fold" ;;
       src/view.rs|std/ui.helix|src/style.rs|src/style_palette.rs|src/uidocs.rs) echo "ui_ view app markup style" ;;
@@ -123,9 +125,9 @@ if [ "$QUICK" = "1" ]; then
   tail -1 "$CLOG"
   rm -f "$CLOG"
 
-  log "unit tests (--bin helix, $PROFILE)"
+  log "unit tests (--lib --bins, $PROFILE)"
   TLOG=$(mktemp)
-  cargo test "${TEST_ARGS[@]}" --bin helix >"$TLOG" 2>&1 || rc=1
+  cargo test "${TEST_ARGS[@]}" --lib --bins >"$TLOG" 2>&1 || rc=1
   grep -E "test result:|FAILED|error\[|panicked" "$TLOG" | cut -c1-240 | tail -12
   # A run that ran nothing is a failure, not a pass — the trap the `--lib` loop fell into.
   if ! grep -qE "test result: (ok|FAILED)\. [1-9][0-9]* passed" "$TLOG"; then
@@ -207,8 +209,15 @@ grep -E "^error|^warning:" "$CLOG" | tail -5 || true
 rm -f "$CLOG"
 
 log "dual-engine differential (native default + polars oracle)"
-CARGO_TARGET_DIR=target/dual cargo test "${TEST_ARGS[@]}" --features dataframes --bins backend::native >"$TLOG" 2>&1 || rc=1
+# `--lib`: the unit tests are the library's since ADR 0069 step 2. This step said `--bins` while
+# they were the bin's, and a filter that matches nothing reports `ok. 0 passed` -- so, as in the
+# quick gate, a run that ran no test fails.
+CARGO_TARGET_DIR=target/dual cargo test "${TEST_ARGS[@]}" --features dataframes --lib backend::native >"$TLOG" 2>&1 || rc=1
 grep -E "test result:|FAILED|error\[|panicked" "$TLOG" | tail -5
+if ! grep -qE "test result: (ok|FAILED)\. [1-9][0-9]* passed" "$TLOG"; then
+  echo "the dual-engine step ran no test — that is a failure, not a pass"
+  rc=1
+fi
 rm -f "$TLOG"
 
 # ...AND THEN THE WHOLE-PROGRAM DIFF, which until now ran nowhere either. ADR 0036
@@ -218,7 +227,7 @@ rm -f "$TLOG"
 # It was not one — it ran only when a human typed it, which is the same shape as the
 # 28 tests above being "executed by nothing", one layer up.
 #
-# The test step does NOT produce the binary this needs (`cargo test --bins` builds the
+# The test step does NOT produce the binary this needs (`cargo test --lib` builds the
 # test harness, not the plain bin), so the link is explicit. Measured on this box: 363ms
 # to link against the already-warm deps, 2.9s for 120 programs under both backends.
 log "dfdiff (every tracked program under BOTH DataFrame backends)"

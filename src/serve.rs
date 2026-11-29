@@ -307,15 +307,15 @@ fn spawn_shards(total: usize, line: usize, col: usize) -> Result<(), HelixError>
                 IS_SHARD.with(|s| s.set(true));
                 match spec {
                     Rerun::File(p) => {
-                        if let Err(e) = crate::run_file_capture(&p) {
+                        if let Err(e) = crate::cli::run_file_capture(&p) {
                             eprint!("shard {k}: {e}");
                         }
                     }
                     Rerun::Source(code, name) => {
-                        let _ = crate::run_source(&code, &name);
+                        let _ = crate::cli::run_source(&code, &name);
                     }
                     Rerun::Archive(modules, entry) => {
-                        if let Err(e) = crate::run_archive_capture(modules, entry) {
+                        if let Err(e) = crate::cli::run_archive_capture(modules, entry) {
                             eprint!("shard {k}: {e}");
                         }
                     }
