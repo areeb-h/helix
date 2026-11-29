@@ -1,0 +1,250 @@
+# The v0.15.0 release notes, as a program.
+#
+# Every line below is a claim the changelog makes, quoted or taken from its examples. The
+# expectations in `v0.15.0-claims.expected` are authored BY HAND from the notes — capturing
+# them from a binary would prove only that the binary agrees with itself. The cells whose answer
+# is a refusal are in `v0.15.0-errors.tsv`.
+#
+# What only a running app, a recorded session, a second process or another build can show is
+# pinned elsewhere, and is not repeated here: the black box and `helix replay` (corpus, `--view`,
+# `--accept`, the style-only outcome) in `tests/cli.rs`'s `the_black_box_*`,
+# `a_changed_stylesheet_is_its_own_outcome_of_a_replay` and
+# `a_mobile_shells_replay_corpus_still_replays`; the frame protocol v1 and its hooks by
+# `tests/frames/check.rs`; `stylesheet: "tokens" | "none"` and `ui.environment` by
+# `an_app_takes_std_uis_stylesheet_whole_its_tokens_only_or_none_of_it` and
+# `the_environment_is_an_input_the_black_box_records`; the `mobile` profile and its Android size
+# budget by CI (`scripts/mobilediff.sh`, docs/binary-size.md); the agent benchmark by
+# `scripts/agentbench.py --selftest`; library dependencies, `<rm.Card>` and the shadowing hint by
+# `a_library_is_a_path_dependency` and the CLI tests beside it (a hint that needs two `fn` lines
+# cannot be one line of the errors table); `helix check --lint`; `fn main`'s typed defaults
+# (`an_unannotated_main_parameter_binds_as_its_default_s_type`, which needs command-line
+# arguments); and start-up and VM speed, which `bench/general/RESULTS.md` measures.
+# A release is built with default features, so nothing here needs `desktop` or `mobile`.
+
+import std.ui
+
+# --- Added (ADR 0066 phase 1): "`for x in xs { total += x }` now runs … A loop is notation the
+# --- parser turns into the `reduce` it stands for."
+fn sum_of(xs) = do {
+  total = 0
+  for x in xs {
+    total += x
+  }
+  total
+}
+print(sum_of([1, 2, 3, 4]))
+print(sum_of([1, 2, 3, 4]) == [1, 2, 3, 4].reduce(0, (acc, x) => acc + x))
+# "A name the body assigns that was bound BEFORE the loop … holds the last value afterwards."
+fn last_and_count(xs) = do {
+  last = missing
+  n = 0
+  for x in xs {
+    last = x
+    n += 1
+  }
+  "{last} {n}"
+}
+print(last_and_count(["a", "b", "c"]))
+# "Forms. `for x in xs`, `for (k, v) in d.items()`, `for [a, b, ...rest] in rows`, over anything
+# `reduce` takes: an array, `range(n)`, `0..n`. Loops nest."
+fn pairs(d) = do {
+  out = []
+  for (k, v) in d.items() {
+    out = out.concat(["{k}={v}"])
+  }
+  out
+}
+print(pairs({"x": 1, "y": 2}))
+fn heads(rows) = do {
+  sums = []
+  extra = 0
+  for [a, b, ...rest] in rows {
+    sums = sums.concat([a + b])
+    extra += rest.count()
+  }
+  "{sums} {extra}"
+}
+print(heads([[1, 2, 3], [4, 5], [6, 7, 8, 9]]))
+fn products(n) = do {
+  cells = 0
+  for i in range(n) {
+    for j in 0..n {
+      cells += i * j
+    }
+  }
+  cells
+}
+print(products(4))
+# "`name += value`, and `-=`, `*=`, `/=`, is `name = name + value`".
+fn ops(n) = do {
+  x = 100.0
+  for i in range(n) {
+    x -= 1.0
+    x *= 2.0
+    x /= 4.0
+  }
+  x
+}
+print(ops(2))
+# "or a top-level statement, where the names it carries must be `mut`".
+mut grand = 0
+for x in [10, 20] {
+  grand += x
+}
+print(grand)
+# "`for` is still a name everywhere a loop cannot start (it is an HTML attribute in markup)".
+print(view_html(<label for="name">Name</label>))
+r = {for: "you"}
+print(r.for)
+
+# --- Added: "`ui.spring(response, damping)`: … a response in seconds (SwiftUI's) and a damping
+# --- ratio — as `{easing, ms, duration}` … sampled into `linear(…)` by the same code as the
+# --- design's own springs (`spring_ratio_curve`), and the duration it implies."
+s = ui.spring(1.0, 1.0)
+print(s.keys().sort())
+w = 2.0 * pi
+print(s.easing == ui.spring_ratio_curve(w * w, 1.0).easing)
+print(s.easing.starts_with("linear(") and s.easing.ends_with(", 1)"))
+print("{s.ms} {s.duration}")
+# "`ui.spring(prop, stiffness, damping)` is unchanged."
+print(ui.spring("transform", 170.0, 26.0).starts_with("transform "))
+bad_spring = try (ui.spring(0, 1.0))
+print(bad_spring.ok)
+
+# --- Added: "`data:` is a prop, like `aria:`. `data: {variant: "primary", size: "sm"}` is
+# --- `data-variant="primary" data-size="sm"` (`_` becomes `-`; a number or Bool is its text;
+# --- `missing` leaves it out)." "Markup's `data-variant="…"` is now the same `data` prop".
+print(view_html(ui.el("div", {data: {variant: "primary", size: "sm"}}, [])))
+print(view_html(ui.el("i", {data: {row_id: 7, pinned: true, gone: missing}}, [])))
+print(view_html(<div data-variant="primary">x</div>) == view_html(ui.el("div", {data: {variant: "primary"}}, ["x"])))
+# "a name that is one of them (`data-click`, …) is refused with what sets it" (more in the TSV).
+reserved = try (view_html(ui.el("div", {data: {click: "x"}}, [])))
+print(not reserved.ok and reserved.error.contains("`data-click`") and reserved.error.contains("`click`"))
+
+# --- Added: "Each of those four has a prop (`onscreen`, `roving`, `tree_select`, `tree_toggle`;
+# --- in markup `onscreen`, `tree-select`…)" — the runtime hooks that replaced class names.
+print(view_html(<div onscreen roving tree-select tree-toggle>x</div>))
+print(view_html(ui.el("div", {onscreen: true, roving: true, tree_select: true, tree_toggle: true}, ["x"])))
+
+# --- Added: "`ui.app({stylesheet: "full" | "tokens" | "none"})` … An unknown value is refused at
+# --- `ui.app`, naming the three, before a port opens."
+app = {title: "t", init: 0, update: (m, e) => m, view: (m) => ui.text("x")}
+sheet = try (ui.app({...app, stylesheet: "nope"}))
+print(not sheet.ok and ["\"full\"", "\"tokens\"", "\"none\""].all((name) => sheet.error.contains(name)))
+
+# --- Fixed: "A theme other than `"light"` or `"dark"` … is refused like a failing view … the
+# --- error names `theme` and what it returned … at startup the app does not start."
+sepia = try (ui.app({...app, theme: (m) => "sepia"}))
+print(not sepia.ok and sepia.error.contains("`theme`") and sepia.error.contains("sepia"))
+# "… unescaped into the page's `<html data-theme="…">`, where a string from the model could close
+# the attribute" — such a theme is refused the same way.
+quote = try (ui.app({...app, theme: (m) => "\" onload=\"x"}))
+print(quote.ok)
+
+# --- Fixed: "Attribute names are now unique, compared without case: `class` and `style` given
+# --- both ways are joined into one (the prop's first), and any other name given twice is an error
+# --- in the view."
+print(view_html(ui.el("p", {class: "a", attrs: {class: "b"}}, [])))
+print(view_html(ui.el("p", {style: "color: red", attrs: {style: "margin: 0"}}, [])))
+twice_id = try (view_html(ui.el("p", {id: "a", attrs: {ID: "b"}}, [])))
+print(twice_id.ok)
+twice_label = try (view_html(ui.el("p", {aria: {label: "a"}, attrs: {"aria-label": "b"}}, [])))
+print(twice_label.ok)
+
+# --- Added (ADR 0060): "`smooth:`, the smooth corner on any radius: `smooth:rounded-[20px]`,
+# --- `smooth:rounded-xl`, `smooth:rounded-tl-card`. It writes `corner-shape: superellipse(1.5)` …
+# --- with the radius scaled by 1.35 where the browser has `corner-shape` … elsewhere it is that
+# --- circle."
+xl = utility_css(["smooth:rounded-xl"])
+print(xl.contains("@supports (corner-shape: superellipse(1.5)) {{ :root {{ --tw-smooth: 1.35; }} }}"))
+print(xl.contains("border-radius: calc(0.75rem * var(--tw-smooth, 1)); corner-shape: superellipse(1.5);"))
+print(utility_css(["smooth:rounded-[20px]"]).contains("calc(20px * var(--tw-smooth, 1))"))
+print(utility_css(["smooth:rounded-tl-card"]).contains("corner-top-left-shape: superellipse(1.5)"))
+# "A capsule (`rounded-full` …) stays one and `rounded-none` has no corner, so `smooth:` on
+# those, on anything that is not a radius, or on an arbitrary value that is not one plain length
+# (`[50%]`, `[calc(…)]`, `[var(--x)]`) produces nothing."
+print(["smooth:rounded-full", "smooth:rounded-none", "smooth:p-4", "smooth:rounded-[50%]", "smooth:rounded-[calc(1px+2px)]", "smooth:rounded-[var(--x)]"].map((c) => utility_css([c])))
+
+# --- Fixed: "Utility classes: `rounded-card` and the other geometry radii … now carry [the corner
+# --- shape] as std.ui's own components do — the design's `--corner` … with the radius scaled by
+# --- its `--smooth` … per-side and per-corner forms set the matching `corner-*-shape`."
+print(utility_css(["rounded-card"]).contains("border-radius: calc(var(--r-card) * var(--smooth, 1)); corner-shape: var(--corner, round);"))
+print(utility_css(["rounded-tl-card"]).contains("corner-top-left-shape: var(--corner, round)"))
+
+# --- Fixed: "A card's nested surface was `max(4, card − padding)` — 8 px in the default design …
+# --- `ui.geometry()` now gives a card's nested surface at least a control's radius plus a list's
+# --- inset (never more than the card's: 14 px by default) and adds `row_in_card`, its rows'
+# --- radius". The default design is soft and comfortable.
+g = ui.geometry("soft", "comfortable")
+print(g.card - g.pad_card == 8)
+print(g.in_card == 14)
+print(g.in_card >= g.ctl + g.pad_list and g.in_card <= g.card)
+print(g.row_in_card == g.in_card - g.pad_list)
+print(ui.tokens(ui.design({}), "css").contains("r-row-in-card: "))
+
+# --- Fixed: "std.ui: icons that were characters. The dialog's close button was a "✕", the caret
+# --- of a menu's or popover's button a "▾" … They are the icon set's `close`, `chevron_down`,
+# --- `copy`, `more_h` and `command`."
+dlg = view_html(ui.dialog("d", true, "Title", [ui.text("body")], "close"))
+print(dlg.contains(view_html(ui.icon("close"))) and not dlg.contains("✕"))
+menu = view_html(ui.menu("m", "More", false, "toggle", []))
+print(menu.contains(view_html(ui.icon("chevron_down", "xs"))) and not menu.contains("▾"))
+print(["close", "chevron_down", "copy", "more_h", "command"].all((n) => ui.icon_names().contains(n)))
+# "std.ui: four icons had square corners. `copy`, `grid`, `archive` and `lock` … are redrawn with
+# rounded corners" — each now draws its box with arcs.
+print(["copy", "grid", "archive", "lock"].all((n) => view_html(ui.icon(n)).contains(" 0 0 1 ")))
+
+# --- Fixed: "A deeply nested value killed the process … a tail-recursive loop wrapping an
+# --- accumulator, `build(n - 1, [acc])` or `{next: acc}`, makes a million levels … any value a
+# --- program can build it can also print, compare, serialize and drop."
+fn build(n, acc) = if n == 0 then acc else build(n - 1, [acc])
+fn chain(n, acc) = if n == 0 then acc else chain(n - 1, {next: acc})
+deep = build(1000000, 0)
+print(deep == build(1000000, 0))
+print(deep != build(999999, 0))
+# Its text is a million `[`, the 0, and a million `]`.
+text = "{deep}"
+print(text.length())
+print(text.starts_with("[[[") and text.contains("[0]") and text.ends_with("]]]"))
+print(deep.to_json().length())
+print([deep, deep].unique().count())
+print([deep].contains(deep))
+links = chain(1000000, missing)
+print(type_of(links))
+dropped = [build(1000000, 1), chain(1000000, 2)].count()
+print(dropped)
+
+# --- Fixed: "A value that holds one part many times hung, or killed the process. `[x, x]` wrapped
+# --- sixty times is sixty-one arrays and 2^60 leaves … `==`, `!=`, `unique`, `contains`,
+# --- `frequencies`, `assert_eq` and tuple `<` never finished … `v + 1` and the other elementwise
+# --- operations, `abs` … sorting such tuples". Each now answers once per distinct container.
+fn twice(n, v) = if n == 0 then v else twice(n - 1, [v, v])
+fn pair(n, v) = if n == 0 then v else pair(n - 1, (v, v))
+v = twice(60, 1)
+print(v == twice(60, 1))
+print(v != twice(60, 2))
+print([v, twice(60, 1)].unique().count())
+print([twice(60, 2), v].contains(twice(60, 1)))
+print([v, twice(60, 1), 7].frequencies().map((p) => p[1]))
+assert_eq(v, twice(60, 1))
+print(v + 1 == twice(60, 2))
+print(abs(twice(60, -3)) == twice(60, 3))
+print(pair(60, 1) < pair(60, 2))
+print([pair(60, 2), pair(60, 1)].sort() == [pair(60, 1), pair(60, 2)])
+# "Text that would pass the one-string cap is refused" (the TSV has `print`'s own refusal).
+shared_text = try ("{v}")
+print(not shared_text.ok and shared_text.error.ends_with("would exceed 1073741824 bytes"))
+
+# --- Fixed: "Growing a string or array past 1 GB killed the process … Every operation whose
+# --- result can be larger than its inputs now works out the result's size before building it
+# --- and refuses past the limits … `` `replace` would exceed 1073741824 bytes ``".
+mb = "x".repeat(1048576)
+grown = try ("a".repeat(2000).replace("a", mb))
+print(grown.error)
+joined = try (range(1000).map((i) => mb).join(mb))
+print(joined.error)
+regex_grown = try ("a".repeat(2000).re_replace("a", mb))
+print(regex_grown.error)
+
+# --- Added: "`has_feature("mobile")` answers for it." A release is built without it.
+print(has_feature("mobile"))

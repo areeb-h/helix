@@ -4,13 +4,29 @@ A running note so the thread is not lost between sessions. **Newest first.** Eve
 is measured or gated unless it says otherwise — a claim without a number in this file is a
 claim nobody checked.
 
-Last updated: 2026-11-28 (the Released list and "In flight"; the sections below them are
+Last updated: 2026-11-29 (the Released list and "In flight"; the sections below them are
 dated by the release they describe).
 
 ---
 
 ## Released
 
+- **v0.15.0** — tag `v0.15.0`, release commit 2026-11-29. `for` loops and `+=` (ADR 0066
+  phase 1), as notation for the `reduce` they stand for. The black box tapes the whole
+  program — `main`'s startup, write methods, each call's arguments, which program ran — and
+  `helix replay app.helix <folder>` gates a corpus of real sessions, with `--view`, `--accept`
+  and a changed stylesheet reported as its own outcome; the mobile shell's corpus replays in
+  Helix's CI (ADR 0069 D6). The wire an embedding renderer reads is specified and versioned
+  (ADR 0069, frame protocol v1, docs/frames.md). Libraries for apps: a dependency is THE way to
+  use one, `<rm.Card>` calls its components, and std.ui yields to a design system
+  (`stylesheet: "tokens" | "none"`, `ui.environment`, `data:`, `ui.spring(response, damping)`,
+  `smooth:`). A `mobile` build profile held to the default build's screens and an Android size
+  budget in CI (docs/binary-size.md), and the agent benchmark (ADR 0068 Part 0). Deep and
+  shared values and growth past the size caps are errors, never a dead process. An app's
+  start-up costs up to 43% fewer instructions, and code the JIT does not compile about a
+  quarter fewer. One behaviour change: an unannotated `fn main` parameter with a literal
+  default binds as that default's type. Release notes run as a program before the tag: 68
+  value claims and 29 refusals. See CHANGELOG.md for the full list.
 - **v0.14.0** — tag `v0.14.0`, published 2026-11-21. Apps compete by being different (ADR
   0063): a windowed app opens no port (its page talks to the app over the web view's own
   message channel); the black box records a session that `helix replay` reproduces exactly,
@@ -91,21 +107,8 @@ carries one has to be cut as `minor` by hand. This cycle is one.
 
 ## In flight for the next release
 
-What is on `main` since v0.14.0, from CHANGELOG.md's "Unreleased" (it is the full list):
-
-- **`for` loops and `+=`** (ADR 0066 phase 1), as notation for the `reduce` they stand for.
-- **The black box tapes the whole program**: `main`'s startup before `ui.app`, write methods,
-  argument fingerprints and which program ran; `helix replay app.helix <folder>` gates a
-  corpus, with `--view` and `--accept`. The mobile shell's corpus (areeb-h/rust-mobile, its ADR 0069 D6) replays here.
-- **A `mobile` build profile**, held to the default build's screens and an Android size budget
-  in CI (docs/binary-size.md).
-- **The agent benchmark** (ADR 0068 Part 0), with no recorded baseline yet
-  (bench/agents/RESULTS.md).
-- **Hardening**: deep and shared values and growth past the size caps are errors, never a dead
-  process; recording never kills a program; the VM runs general code with fewer instructions,
-  and apps start faster.
-- **One behaviour change**: an unannotated `fn main` parameter with a literal default binds as
-  that default's type.
+Nothing yet: everything that was on `main` since v0.14.0 is in v0.15.0. After the tag,
+`scripts/post-release.sh 0.15.0` re-arms the tree and reopens CHANGELOG.md's "Unreleased".
 
 ## What landed in v0.12.0
 

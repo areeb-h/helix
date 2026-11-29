@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.15.0 — 2026-11-29
+
 ### Added
 
 - **A stylesheet rides with its hash.** Frames carry `css_hash` with `css` and `util_hash` with
