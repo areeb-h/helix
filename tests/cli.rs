@@ -2756,9 +2756,13 @@ fn capability_gate_covers_write_methods() {
     // The `write_to` STRING METHOD is `fs-write` authority — a hole until phase 1b, since the
     // builtin gate only saw the `read_*` builtins. Writing to a path must be denied under
     // enforce without the grant, and allowed with it.
-    let path = "/tmp/helix_cap_write_probe.txt";
+    // The system's temporary directory, not `/tmp`: this test is not Unix-specific. In the
+    // Helix string a Windows path's backslashes are escaped.
+    let probe = std::env::temp_dir().join(format!("helix_cap_write_probe_{}.txt", std::process::id()));
+    let path = probe.as_path();
     let _ = std::fs::remove_file(path);
-    let src = format!("x = \"capdata\".write_to(\"{path}\")\nprint(\"wrote\")\n");
+    let lit = probe.to_str().unwrap().replace('\\', "\\\\");
+    let src = format!("x = \"capdata\".write_to(\"{lit}\")\nprint(\"wrote\")\n");
 
     // Enforce, no grant: the write is denied (fs-write), nothing is written.
     let (_out, err, code) = run_source(&src, &[("HELIX_CAP", "enforce")], "cap_w_deny");
@@ -4885,7 +4889,10 @@ fn std_ui_is_built_in_and_importable_from_anywhere() {
     let exe = dir.join("counter-app");
     let (out, err, code) = run(&["build", app_s, "-o", exe.to_str().unwrap()], &[], "");
     assert_eq!(code, Some(0), "build: {out}{err}");
-    let res = Command::new(&exe).current_dir("/").stdin(Stdio::null()).output().expect("run the built app");
+    // From an empty directory of its own (not `/`, which is not a directory name on Windows).
+    let bare = dir.join("nowhere");
+    std::fs::create_dir_all(&bare).unwrap();
+    let res = Command::new(&exe).current_dir(&bare).stdin(Stdio::null()).output().expect("run the built app");
     assert_eq!(res.status.code(), Some(0), "{}", String::from_utf8_lossy(&res.stderr));
     assert_eq!(String::from_utf8_lossy(&res.stdout).lines().last(), Some(want));
     let _ = std::fs::remove_dir_all(&dir);
