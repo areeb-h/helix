@@ -1,6 +1,7 @@
 # ADR 0033 — A native DataFrame engine: replace polars, staged, with polars as the oracle
 
-- **Status:** **Accepted 2026-08-23; Stage 0 implemented** (commit `5c203dc`) — the
+- **Status:** **Accepted 2026-08-23; Stages 0–4 implemented** — the default build's engine is
+  the native one, and polars is the oracle behind `dataframes`. Stage 0 (commit `5c203dc`): the
   frozen frame format lives in `src/framefmt.rs` (the module doc IS the spec; its
   first test asserts the spec's example byte-for-byte), `collect_string` left the
   seam, `POLARS_FMT_*` no longer reaches program output, three engines verified

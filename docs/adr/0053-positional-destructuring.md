@@ -6,7 +6,7 @@
 - **Date:** 2026-09-23
 - **Deciders:** Areeb + Claude
 - **Related:** [ADR 0046](0046-record-destructuring.md) (the record form this mirrors, and
-  the desugar it reuses), [ADR 0024](0024-total-runtime.md) (a wrong length is an error, not
+  the desugar it reuses), [ADR 0024](0024-total-runtime-no-host-panics.md) (a wrong length is an error, not
   a `missing`), [ADR 0044](0044-postgresql.md) (the batch that answers an Array — the case
   that asked).
 

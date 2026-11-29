@@ -66,6 +66,38 @@ fn get(v: &Value, name: &str) -> Option<Value> {
     found.filter(|v| !matches!(v, Value::Missing))
 }
 
+/// A node's props, read many times: `parse` asks for each of the forty props it knows.
+///
+/// [`get`] on a record asks the symbol table for every field's name on every call — a lock
+/// taken and released per field per prop, which was a tenth of a rendered app's whole run.
+/// This asks once per field and keeps the names, so each prop is a scan of a few string
+/// slices. Anything that is not a record is read through [`get`], exactly as before.
+enum Props<'a> {
+    Record(Vec<(&'static str, &'a Value)>),
+    Other(&'a Value),
+}
+
+impl<'a> Props<'a> {
+    fn of(v: &'a Value) -> Self {
+        match v {
+            Value::Record(r) => Props::Record(r.iter().map(|(k, v)| (k.as_str(), v)).collect()),
+            other => Props::Other(other),
+        }
+    }
+
+    /// What `get(props, name)` answers.
+    fn get(&self, name: &str) -> Option<Value> {
+        match self {
+            Props::Record(fields) => fields
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).clone())
+                .filter(|v| !matches!(v, Value::Missing)),
+            Props::Other(v) => get(v, name),
+        }
+    }
+}
+
 /// A value as text: a string as it is, anything else as interpolation writes it.
 fn text_of(v: &Value, line: usize, col: usize) -> Result<String, HelixError> {
     match v {
@@ -160,10 +192,156 @@ fn guard(tag: &str, attrs: &mut [(String, String)], line: usize, col: usize) -> 
     Ok(())
 }
 
+/// The `data-*` names the runtime itself reads (the page's script, its stylesheet, and the
+/// page's root): each with what sets it. A `data:` prop or a markup `data-…` attribute may not
+/// use one, or a variant name could become an event wire (`data-click`) or a dialog's state.
+const RUNTIME_DATA: &[(&str, &str)] = &[
+    ("key", "the `key` prop"), ("click", "the `click` prop"), ("value", "the `value` prop"), ("value-type", "the `value` prop"),
+    ("input", "the `input` prop"), ("change", "the `change` prop"), ("submit", "the `submit` prop"), ("dismiss", "the `dismiss` prop"),
+    ("scroll", "the `scroll` prop"), ("enter", "the `enter` prop"), ("exit", "the `exit` prop"), ("layout", "the `layout` prop"),
+    ("share", "the `share` prop"), ("dblclick", "the `dblclick` prop"), ("contextmenu", "the `contextmenu` prop"),
+    ("keydown", "the `keydown` prop"), ("shortcuts", "the `shortcuts` prop"), ("reveal", "the `reveal` prop"), ("copy", "the `copy` prop"),
+    ("drag", "the `drag` prop"), ("drag-axis", "the `drag_axis` prop"), ("drag-commit", "the `drag_commit` prop"),
+    ("drag-handle", "the `handle` prop"), ("reorder", "the `reorder` prop"), ("reorder-group", "the `reorder_group` prop"),
+    ("resize", "the `resize` prop"), ("drop", "the `drop` prop"),
+    ("modal", "`ui.dialog`"), ("open", "`ui.dialog`"), ("carousel", "`ui.carousel`"), ("scroll-target", "`ui.carousel`"),
+    ("scroll-step", "`ui.carousel`"), ("scroll-index", "`ui.carousel`"),
+    ("theme", "the runtime, from the app's `theme:`"), ("effects", "the runtime, from the design's `effects`"),
+    ("perf", "the runtime"), ("transport", "the runtime"), ("client", "the runtime"), ("version", "the runtime"), ("gesture", "the runtime"),
+    ("onscreen", "the `onscreen` prop"), ("roving", "the `roving` prop"), ("tree-select", "the `tree_select` prop"),
+    ("tree-toggle", "the `tree_toggle` prop"), ("stopped", "the runtime"), ("hash", "the runtime, on its stylesheets"),
+];
+
+/// Why `data-<name>` cannot be a view's own data attribute, with what to write instead; `None`
+/// when it can. `written` is the key as the view wrote it (`row_id`, or markup's `row-id`). A
+/// name is lower-case ASCII letters, digits and `-`, starting with a letter: nothing a browser
+/// would fold to another name, and nothing the runtime reads ([`RUNTIME_DATA`]). Markup's
+/// `data-…` attributes are checked by this same function (src/parser.rs), so the two agree.
+pub(crate) fn data_name_problem(name: &str, written: &str) -> Option<(String, String)> {
+    if let Some((_, by)) = RUNTIME_DATA.iter().find(|(n, _)| *n == name) {
+        return Some((
+            format!("`data-{name}` is one of the runtime's own attributes (set by {by}), so a view's `data` cannot set it"),
+            "use that instead, or give a design system's own state a name of its own (`data: {state: \"open\"}`).".to_string(),
+        ));
+    }
+    let plain = name.starts_with(|c: char| c.is_ascii_lowercase())
+        && !name.ends_with('-')
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if plain {
+        return None;
+    }
+    let lower: String = written.chars().flat_map(|c| if c.is_ascii_uppercase() { vec!['_', c.to_ascii_lowercase()] } else { vec![c] }).collect();
+    let why = if written.chars().any(|c| c.is_ascii_uppercase()) && written.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        let snake = lower.trim_start_matches('_').replace('-', "_");
+        format!("a data attribute's name is lower case: `{snake}` in a record, `data-{}` in markup", snake.replace('_', "-"))
+    } else {
+        "a data attribute's name is lower-case letters, digits and `-` (`_` in a record), starting with a letter".to_string()
+    };
+    Some((format!("`{written}` cannot name a data attribute: {why}"), "e.g. `data: {variant: \"primary\", row_id: 7}`, or `data-variant=\"primary\"` in markup.".to_string()))
+}
+
 fn shape_err(what: &str, line: usize, col: usize) -> HelixError {
     HelixError::new(format!("a view node must be an element record {{tag, props, children}} or text; {what}"), line, col)
         .hint("build views with `ui.el(tag, props, children)` and `ui.text(s)`.")
 }
+
+/// The props the runtime knows, in a fixed order so a tree renders to one string. The
+/// event props (`click`, `input`, `change`, `submit`, `dismiss`, `scroll`) name the message
+/// the event sends, and `value` is what a click sends with it; `enter`/`exit` name a motion
+/// preset the client plays when the node arrives or leaves, and `layout` asks it to animate
+/// the node to its new position (FLIP).
+///
+/// THE list of what a node's props can say. Markup's attribute names (`parser::MARKUP_PROPS`)
+/// and `helix check --lint`'s check of a props record (`NODE_PROPS`) are derived from it, so
+/// a prop added here is one both know; `every_prop_parse_reads_is_listed` holds `parse` to it.
+const RENDERED_PROPS: [(&str, &str); 33] = [
+    ("class", "class"),
+    ("id", "id"),
+    ("role", "role"),
+    ("key", "data-key"),
+    ("click", "data-click"),
+    ("value", "data-value"),
+    ("input", "data-input"),
+    ("change", "data-change"),
+    ("submit", "data-submit"),
+    ("dismiss", "data-dismiss"),
+    ("scroll", "data-scroll"),
+    ("enter", "data-enter"),
+    ("exit", "data-exit"),
+    ("layout", "data-layout"),
+    // A shared element: two nodes with the same `share` name, in one frame and the next,
+    // are one thing moving — the client morphs the new one from where and how big the old
+    // one was (a row growing into its detail, a selection gliding between options).
+    ("share", "data-share"),
+    // A desktop app's gestures. `dblclick` and `contextmenu` name the message a double
+    // click or a right click (or the menu key) sends, with the node's `value`; `keydown`
+    // names the message a key in `shortcuts` (space-separated chords: "Enter Ctrl+K /")
+    // sends from inside the node, carrying the chord. `reveal: true` scrolls the node into
+    // view when it becomes the one revealed, and `copy` is text a click puts on the
+    // clipboard. All are data the page's own script reads: none is a handler.
+    ("dblclick", "data-dblclick"),
+    ("contextmenu", "data-contextmenu"),
+    ("keydown", "data-keydown"),
+    ("shortcuts", "data-shortcuts"),
+    ("reveal", "data-reveal"),
+    ("copy", "data-copy"),
+    // Gestures (the page's script does the dragging; the app hears the outcome). `drag`
+    // names the message a node sends when it is let go, with `drag: {dx, dy, vx, vy}`;
+    // `drag_axis` is "x", "y", "both" or a direction ("down", "left"…), and `drag_commit`
+    // the distance (px) a throw must reach to be sent at all. `reorder` on a container
+    // names the message its keyed children send when dragged into a new order (`{key,
+    // from, to}`); `resize` on a divider names the message that carries the size of the
+    // pane before it. `handle: true` marks the part of a draggable node that grabs it.
+    ("drag", "data-drag"),
+    ("drag_axis", "data-drag-axis"),
+    ("drag_commit", "data-drag-commit"),
+    ("reorder", "data-reorder"),
+    ("resize", "data-resize"),
+    ("handle", "data-drag-handle"),
+    // Between containers: containers with the same `reorder_group` trade rows (a board's
+    // columns), and a node with `drop` names the message a row let go over it sends.
+    ("reorder_group", "data-reorder-group"),
+    ("drop", "data-drop"),
+    // Focus and place (docs/frames.md, "Runtime hooks"): `onscreen: true` keeps a node placed
+    // at the pointer inside the window, `roving: true` makes siblings one tab stop the arrow
+    // keys move, and in a `role="treeitem"` `tree_select` marks its row and `tree_toggle` what
+    // opens and closes it.
+    ("onscreen", "data-onscreen"),
+    ("roving", "data-roving"),
+    ("tree_select", "data-tree-select"),
+    ("tree_toggle", "data-tree-toggle"),
+];
+
+/// The props markup's attribute names map to directly: the rendered ones, then `style` (a
+/// record, or a string of declarations) and `transition`, which `parse` writes into `style`.
+pub const DIRECT_PROPS: [&str; RENDERED_PROPS.len() + 2] = {
+    let mut out = [""; RENDERED_PROPS.len() + 2];
+    let mut i = 0;
+    while i < RENDERED_PROPS.len() {
+        out[i] = RENDERED_PROPS[i].0;
+        i += 1;
+    }
+    out[i] = "style";
+    out[i + 1] = "transition";
+    out
+};
+
+/// Every prop a node's props record can carry and the renderer reads: [`DIRECT_PROPS`], plus
+/// `aria` (a record of ARIA attributes), `data` (a record of the view's own `data-*` attributes,
+/// checked by [`data_name_problem`]) and `attrs` (raw HTML attributes). Any other field is
+/// ignored when the node is rendered.
+pub const NODE_PROPS: [&str; DIRECT_PROPS.len() + 3] = {
+    let mut out = [""; DIRECT_PROPS.len() + 3];
+    let mut i = 0;
+    while i < DIRECT_PROPS.len() {
+        out[i] = DIRECT_PROPS[i];
+        i += 1;
+    }
+    out[i] = "aria";
+    out[i + 1] = "data";
+    out[i + 2] = "attrs";
+    out
+};
 
 fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
     if !matches!(v, Value::Record(_) | Value::Dict(_)) {
@@ -181,63 +359,11 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
         return Ok(Node::Text(text));
     }
     let props = get(v, "props").unwrap_or(Value::Missing);
-    let key = get(&props, "key").map(|k| text_of(&k, line, col)).transpose()?;
+    let props = Props::of(&props);
+    let key = props.get("key").map(|k| text_of(&k, line, col)).transpose()?;
     let mut attrs: Vec<(String, String)> = Vec::new();
-    // The props the runtime knows, in a fixed order so a tree renders to one string. The
-    // event props (`click`, `input`, `change`, `submit`, `dismiss`, `scroll`) name the message
-    // the event sends, and `value` is what a click sends with it; `enter`/`exit` name a motion
-    // preset the client plays when the node arrives or leaves, and `layout` asks it to animate
-    // the node to its new position (FLIP).
-    for (prop, out) in [
-        ("class", "class"),
-        ("id", "id"),
-        ("role", "role"),
-        ("key", "data-key"),
-        ("click", "data-click"),
-        ("value", "data-value"),
-        ("input", "data-input"),
-        ("change", "data-change"),
-        ("submit", "data-submit"),
-        ("dismiss", "data-dismiss"),
-        ("scroll", "data-scroll"),
-        ("enter", "data-enter"),
-        ("exit", "data-exit"),
-        ("layout", "data-layout"),
-        // A shared element: two nodes with the same `share` name, in one frame and the next,
-        // are one thing moving — the client morphs the new one from where and how big the old
-        // one was (a row growing into its detail, a selection gliding between options).
-        ("share", "data-share"),
-        // A desktop app's gestures. `dblclick` and `contextmenu` name the message a double
-        // click or a right click (or the menu key) sends, with the node's `value`; `keydown`
-        // names the message a key in `shortcuts` (space-separated chords: "Enter Ctrl+K /")
-        // sends from inside the node, carrying the chord. `reveal: true` scrolls the node into
-        // view when it becomes the one revealed, and `copy` is text a click puts on the
-        // clipboard. All are data the page's own script reads: none is a handler.
-        ("dblclick", "data-dblclick"),
-        ("contextmenu", "data-contextmenu"),
-        ("keydown", "data-keydown"),
-        ("shortcuts", "data-shortcuts"),
-        ("reveal", "data-reveal"),
-        ("copy", "data-copy"),
-        // Gestures (the page's script does the dragging; the app hears the outcome). `drag`
-        // names the message a node sends when it is let go, with `drag: {dx, dy, vx, vy}`;
-        // `drag_axis` is "x", "y", "both" or a direction ("down", "left"…), and `drag_commit`
-        // the distance (px) a throw must reach to be sent at all. `reorder` on a container
-        // names the message its keyed children send when dragged into a new order (`{key,
-        // from, to}`); `resize` on a divider names the message that carries the size of the
-        // pane before it. `handle: true` marks the part of a draggable node that grabs it.
-        ("drag", "data-drag"),
-        ("drag_axis", "data-drag-axis"),
-        ("drag_commit", "data-drag-commit"),
-        ("reorder", "data-reorder"),
-        ("resize", "data-resize"),
-        ("handle", "data-drag-handle"),
-        // Between containers: containers with the same `reorder_group` trade rows (a board's
-        // columns), and a node with `drop` names the message a row let go over it sends.
-        ("reorder_group", "data-reorder-group"),
-        ("drop", "data-drop"),
-    ] {
-        if let Some(v) = get(&props, prop) {
+    for (prop, out) in RENDERED_PROPS {
+        if let Some(v) = props.get(prop) {
             let t = if prop == "class" { class_of(&v, line, col)? } else { text_of(&v, line, col)? };
             if prop == "class" && t.is_empty() {
                 continue;
@@ -257,16 +383,43 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
     // `aria` is a record of ARIA states and properties: `{label: "Close", expanded: false}` is
     // `aria-label="Close" aria-expanded="false"` — `_` becomes `-`, and a Bool is written as
     // the words ARIA expects rather than dropped, since `aria-expanded="false"` means something.
-    if let Some(aria) = get(&props, "aria").as_ref().and_then(pairs) {
+    if let Some(aria) = props.get("aria").as_ref().and_then(pairs) {
         for (k, v) in aria {
             if !matches!(v, Value::Missing) {
                 attrs.push((format!("aria-{}", k.replace('_', "-")), text_of(&v, line, col)?));
             }
         }
     }
+    // `data` is a record of the element's own `data-*` attributes, for a design system's
+    // variants and states: `{variant: "primary", size: "sm"}` is `data-variant="primary"
+    // data-size="sm"` (`_` becomes `-`). The runtime's own hooks are `data-*` attributes too
+    // (`data-click` is an event wire), so a name is checked before it is written: one of the
+    // runtime's is refused with the prop that sets it, and anything but a plain lower-case name
+    // is refused — a variant taken from data can never become a hook.
+    if let Some(data) = props.get("data") {
+        let Some(fields) = pairs(&data) else {
+            return Err(HelixError::new(format!("`data` is a record of attributes, like `{{variant: \"primary\"}}`, not {}", crate::value::with_article(data.type_name())), line, col));
+        };
+        for (k, v) in fields {
+            let name = k.replace('_', "-");
+            if let Some((why, hint)) = data_name_problem(&name, &k) {
+                return Err(HelixError::new(why, line, col).hint(hint));
+            }
+            let text = match &v {
+                Value::Missing => continue,
+                Value::Str(s) => s.as_str().to_string(),
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) => shown(&v, line, col)?,
+                other => {
+                    return Err(HelixError::new(format!("`data-{name}` is text, a number or a Bool, not {}", crate::value::with_article(other.type_name())), line, col)
+                        .hint("a data attribute holds one word or number a stylesheet can match: `data: {variant: \"primary\"}`."));
+                }
+            };
+            attrs.push((format!("data-{name}"), text));
+        }
+    }
     // `style` is a record of CSS properties (`border_radius` is `border-radius`), and
     // `transition` is appended to it — the same text the Helix renderer built.
-    let style = get(&props, "style");
+    let style = props.get("style");
     let base = match style.as_ref().and_then(pairs) {
         Some(st) => st
             .iter()
@@ -279,7 +432,7 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
             _ => String::new(),
         },
     };
-    let styled = match get(&props, "transition") {
+    let styled = match props.get("transition") {
         Some(t) => format!("{base}; transition: {}", text_of(&t, line, col)?),
         None => base,
     };
@@ -288,21 +441,64 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
     }
     // Raw attributes. A Bool is an HTML boolean attribute: `disabled: true` is present (as
     // `disabled=""`), `disabled: false` is absent — `disabled="false"` would still disable.
-    if let Some(raw) = get(&props, "attrs").as_ref().and_then(pairs) {
+    if let Some(raw) = props.get("attrs").as_ref().and_then(pairs) {
         for (k, v) in raw {
-            match v {
-                Value::Bool(false) | Value::Missing => {}
-                Value::Bool(true) => attrs.push((k, String::new())),
-                v => attrs.push((k, text_of(&v, line, col)?)),
-            }
+            let v = match v {
+                Value::Bool(false) | Value::Missing => continue,
+                Value::Bool(true) => String::new(),
+                v => text_of(&v, line, col)?,
+            };
+            add_raw(tag.as_str(), &mut attrs, k, v, line, col)?;
         }
     }
+    unique(tag.as_str(), &attrs, line, col)?;
     guard(tag.as_str(), &mut attrs, line, col)?;
     let mut kids = Vec::new();
     if let Some(Value::Array(a)) = get(v, "children") {
         children(&a.to_values(), &mut kids, line, col)?;
     }
     Ok(Node::El { tag: tag.as_str().to_string(), key, attrs, kids })
+}
+
+/// A raw attribute (`attrs: {…}`), beside the ones the props made. A node's attribute names
+/// are UNIQUE — compared without case, as an HTML document compares them — because a renderer
+/// keeps one value per name, and two would leave which one shows to the order it applied them
+/// in (an HTML parser keeps the first, `setAttribute` the last), and a diff that compares
+/// attributes by name would compare one of them. So `class` and `style`, the two a component
+/// composes, given both ways are ONE attribute: the class lists joined, the declarations
+/// joined, the props' first. Any other name given twice is refused.
+fn add_raw(tag: &str, attrs: &mut Vec<(String, String)>, k: String, v: String, line: usize, col: usize) -> Result<(), HelixError> {
+    let Some((have, value)) = attrs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&k)) else {
+        attrs.push((k, v));
+        return Ok(());
+    };
+    let join = match k.as_str() {
+        "class" if *have == "class" => " ",
+        "style" if *have == "style" => "; ",
+        _ => return Err(twice(tag, &k, line, col)),
+    };
+    if !v.trim().is_empty() {
+        if !value.is_empty() {
+            value.push_str(join);
+        }
+        value.push_str(&v);
+    }
+    Ok(())
+}
+
+/// Every attribute name once (see [`add_raw`]).
+fn unique(tag: &str, attrs: &[(String, String)], line: usize, col: usize) -> Result<(), HelixError> {
+    for (i, (k, _)) in attrs.iter().enumerate() {
+        if attrs[..i].iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            return Err(twice(tag, k, line, col));
+        }
+    }
+    Ok(())
+}
+
+fn twice(tag: &str, k: &str, line: usize, col: usize) -> HelixError {
+    HelixError::new(format!("<{tag}> is given the attribute `{k}` twice (names are compared without case)"), line, col)
+        .hint("give each attribute once: through its prop (`id:`, `click:`, `aria: {…}`) or in `attrs`, not both. Only `class` and `style` may come both ways; they are joined.")
 }
 
 /// A node's children, as markup writes them (ADR 0061): a string or a number is text, a list
@@ -581,6 +777,29 @@ mod tests {
         }
     }
 
+    /// `NODE_PROPS` is what `helix check --lint` holds a props record to, so a prop `parse`
+    /// reads that is not in it would be reported as a mistake on every correct use. Every
+    /// `props.get("…")` in `parse` is a prop the list names, and markup's list is the
+    /// renderer's direct props, in order.
+    #[test]
+    fn every_prop_parse_reads_is_listed() {
+        let src = include_str!("view.rs");
+        let from = src.find("fn parse(v: &Value").unwrap();
+        let to = src[from..].find("\nfn children(").unwrap() + from;
+        let mut read = 0;
+        for piece in src[from..to].split("props.get(\"").skip(1) {
+            let name = &piece[..piece.find('"').unwrap()];
+            assert!(NODE_PROPS.contains(&name), "`parse` reads the prop `{name}`, which NODE_PROPS does not list");
+            read += 1;
+        }
+        assert!(read >= 5, "found only {read} literal prop reads; did `parse` move?");
+        for (prop, _) in RENDERED_PROPS {
+            assert!(DIRECT_PROPS.contains(&prop) && NODE_PROPS.contains(&prop));
+        }
+        assert_eq!(&NODE_PROPS[..DIRECT_PROPS.len()], &DIRECT_PROPS[..]);
+        assert!(!NODE_PROPS.contains(&""));
+    }
+
     #[test]
     fn markup_that_runs_script_is_refused_or_made_inert() {
         let render = |t: Value| view_html(&t, 0, 0);
@@ -691,6 +910,61 @@ mod tests {
         let t = el("g", vec![("attrs", dict)], vec![]);
         let Value::Str(h) = view_html(&t, 0, 0).expect("render") else { panic!() };
         assert_eq!(h.as_str(), "<g clip-path=\"url(#p)\"></g>");
+    }
+
+    /// An element's attribute names are unique: `class` and `style` from both the props and
+    /// `attrs` are one attribute each, joined; any other name given twice (without regard to
+    /// case) is refused, so a diff that compares attributes by name compares the only one.
+    #[test]
+    fn an_attribute_name_is_given_once() {
+        let t = el("div", vec![("class", s("a")), ("style", rec(vec![("color", s("red"))])), ("attrs", rec(vec![("class", s("b")), ("style", s("margin: 0"))]))], vec![]);
+        let Value::Str(h) = view_html(&t, 0, 0).expect("render") else { panic!() };
+        assert_eq!(h.as_str(), "<div class=\"a b\" style=\"color: red; margin: 0\"></div>");
+        for t in [
+            el("div", vec![("id", s("x")), ("attrs", rec(vec![("id", s("y"))]))], vec![]),
+            el("div", vec![("attrs", rec(vec![("title", s("y")), ("TITLE", s("z"))]))], vec![]),
+            el("p", vec![("click", s("go")), ("attrs", rec(vec![("data-click", s("other"))]))], vec![]),
+        ] {
+            let Err(e) = view_html(&t, 0, 0) else { panic!("a repeated attribute was accepted") };
+            assert!(e.message.contains("twice"), "{}", e.message);
+        }
+    }
+
+    /// `Props` is a faster way to ask [`get`] the same question, so it must give the same
+    /// answer for whatever a node's `props` holds: a record (a `missing` field reads as
+    /// absent, and the first of a repeated name wins), a dict, or neither.
+    #[test]
+    fn props_read_through_the_cache_are_what_get_reads() {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(crate::value::DictKey::Str(Rc::new("class".to_string())), s("from-dict"));
+        m.insert(crate::value::DictKey::Str(Rc::new("id".to_string())), Value::Missing);
+        let twice = Value::record(vec![
+            (Symbol::intern("class"), s("first")),
+            (Symbol::intern("class"), s("second")),
+        ]);
+        let holders = [
+            rec(vec![("class", s("btn")), ("id", Value::Missing), ("value", Value::Int(7))]),
+            rec(vec![]),
+            twice,
+            Value::Dict(Rc::new(crate::value::Dict::from_map(m))),
+            Value::Missing,
+            s("not props"),
+        ];
+        for holder in &holders {
+            let props = Props::of(holder);
+            for name in ["class", "id", "value", "key", "never-interned-prop-name"] {
+                let (a, b) = (props.get(name), get(holder, name));
+                assert_eq!(a.map(|v| format!("{v}")), b.map(|v| format!("{v}")), "`{name}` of {holder}");
+            }
+        }
+        assert_eq!(Props::of(&holders[0]).get("class").map(|v| format!("{v}")), Some("btn".into()));
+        assert_eq!(Props::of(&holders[2]).get("class").map(|v| format!("{v}")), Some("first".into()));
+        assert!(Props::of(&holders[0]).get("id").is_none());
+        // The dict's own field reads through, and so does a whole node with dict props.
+        assert_eq!(Props::of(&holders[3]).get("class").map(|v| format!("{v}")), Some("from-dict".into()));
+        let node = rec(vec![("tag", s("p")), ("props", holders[3].clone()), ("children", Value::array(vec![]))]);
+        let Value::Str(h) = view_html(&node, 0, 0).expect("render") else { panic!() };
+        assert_eq!(h.as_str(), "<p class=\"from-dict\"></p>");
     }
 
     #[test]

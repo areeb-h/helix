@@ -10,7 +10,8 @@ name: ci
 # the two ever disagree, the local gate is the one people actually run, so this file
 # follows it.
 #
-# ALL NINE JOBS BLOCK (`ui` drives the app gallery in Chromium; `desktop`, a native window;
+# ALL TEN JOBS BLOCK (`ui` drives the app gallery in Chromium; `desktop`, a native window;
+# `mobile` holds the phone build to std.ui parity and an Android size budget;
 # `jit-platforms` runs the JIT on every released target). Three
 # shipped advisory — clippy on 9 warnings, MSRV unverified, `cargo audit` on 6 advisories
 # — each with a written condition for promotion, because asserting an unchecked claim as
@@ -38,6 +39,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# Actions are pinned to the commit of a release (Node 24 runtime), not a movable tag, so a
+# retagged or compromised release cannot change what runs here. The version is in the comment.
+
 jobs:
   # Fast feedback: lints finish in well under a minute, so they run as their own job and a
   # PR gets an answer without waiting for the suite.
@@ -56,11 +60,11 @@ jobs:
     name: clippy (blocking) + fmt (report)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (the version in rust-toolchain.toml)
         shell: bash
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: helix-ci
       - name: rustfmt (report only — see the comment above)
@@ -83,21 +87,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (the version in rust-toolchain.toml)
         shell: bash
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: helix-ci
       - name: Build the binary
         run: cargo build --profile gate --features postgres --bin helix
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
       - name: Install Playwright, Chromium and axe-core
         run: |
-          npm install --no-save --no-package-lock playwright@1.49.1 axe-core@4.10.2
+          npm install --no-save --no-package-lock playwright@1.65.1 axe-core@4.14.1
           npx playwright install --with-deps chromium
       - name: Drive the gallery
         run: node tests/ui/gallery.cjs --helix target/gate/helix --out target/ui
@@ -107,7 +111,7 @@ jobs:
         run: node tests/ui/files.cjs --helix target/gate/helix --out target/ui
       - name: Upload the screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ui-gallery-screenshots
           path: target/ui/*.png
@@ -122,11 +126,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (the version in rust-toolchain.toml)
         shell: bash
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: helix-desktop
       - name: Install WebKitGTK, a virtual display and a window manager
@@ -153,7 +157,7 @@ jobs:
         run: bash tests/ui/window.sh target/gate/helix target/ui
       - name: Upload the window screenshot
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-window-screenshot
           path: target/ui/*.png
@@ -164,11 +168,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (the version in rust-toolchain.toml)
         shell: bash
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: helix-ci
       - name: Build the binary the parity diff needs
@@ -206,14 +210,22 @@ jobs:
       # its own job because it needs the binary this job just built.
       - name: Stranger corpus (never-abort / determinism / no-leak / has-help)
         run: python3 scripts/stranger.py --bin ./target/gate/helix
-      # Every operation on a value nested 100k deep, of every container kind, on all three
-      # engines with a 4 MB evaluator stack: no abort, engines agree, no quadratic walk, and
-      # deep values WORK (a "fix" that refused depth with an error fails it). ~90 s. The
+      # Every operation on a value nested 100k deep, of every container kind — and of each
+      # kind holding the level below twice, 2^100000 leaves — on all three engines with a
+      # 4 MB evaluator stack: no abort, engines agree, no walk that follows paths, and such
+      # values WORK (a "fix" that refused them with an error fails it). ~3 min. The
       # selftest first, so a harness that stopped being able to fail cannot pass quietly.
       - name: Deep values (never-abort / engines-agree / in-time / as-expected)
         run: |
           python3 scripts/deepvalues.py --bin ./target/gate/helix --selftest
           python3 scripts/deepvalues.py --bin ./target/gate/helix
+
+      # The agent benchmark's acceptance checks (ADR 0068 Part 0) run here without an agent:
+      # each must pass on its reference solution and fail on its broken one and on the
+      # untouched files, so a language change that breaks a task, or a check that can no
+      # longer say no, is caught on the PR rather than in the next paid run.
+      - name: Agent benchmark checks (selftest, no agent)
+        run: python3 scripts/agentbench.py --bin ./target/gate/helix --selftest
 
   # THE JIT ON EVERY RELEASED TARGET, ON REAL HARDWARE. Until this job the JIT generated
   # native code on x86-64 Linux only: the VM calls generated code through an `extern "C"`
@@ -267,10 +279,10 @@ jobs:
       # should be the bytes that are committed, on every leg.
       - name: Check files out with the line ends they were committed with
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (the version in rust-toolchain.toml)
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: helix-jit-${{ matrix.os }}
       # `python3` is the Microsoft Store stub on a Windows runner; `python` is the real one.
@@ -361,7 +373,7 @@ jobs:
     name: MSRV (rust-version in Cargo.toml)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Read rust-version from Cargo.toml
         id: msrv
         run: |
@@ -370,10 +382,10 @@ jobs:
           # Ahead of rust-toolchain.toml's pin: this job checks the MINIMUM version.
           echo "RUSTUP_TOOLCHAIN=$V" >> "$GITHUB_ENV"
           echo "MSRV declared as $V"
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master branch
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: helix-msrv
       - run: cargo check --all-targets
@@ -392,11 +404,11 @@ jobs:
     name: cargo audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (the version in rust-toolchain.toml)
         shell: bash
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: helix-audit
       - run: cargo install cargo-audit --locked
@@ -417,11 +429,11 @@ jobs:
     name: non-default features
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (the version in rust-toolchain.toml)
         shell: bash
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: helix-features
       - name: python interop
@@ -446,6 +458,10 @@ jobs:
       # outside backend/polars.rs re-links 27 crates, and this cell is what notices.
       - name: appliance profile (clippy, deny warnings)
         run: cargo clippy --no-default-features --features appliance -- -D warnings
+      # The phone profile (Cargo.toml `mobile`) differs from the appliance by `regex`, and is
+      # shipped too, so it gets the same lint; the `mobile` job below builds and runs it.
+      - name: mobile profile (clippy, deny warnings)
+        run: cargo clippy --no-default-features --features mobile -- -D warnings
       # The dual-engine dev build (polars + native) is what the differential
       # campaign runs on — it must always compile, AND it must actually run.
       # `--all-targets` matters: without it the test targets are not compiled, which
@@ -474,11 +490,93 @@ jobs:
           CARGO_TARGET_DIR=target/dual cargo build --profile gate --features dataframes
           BIN=./target/dual/gate/helix bash scripts/dfdiff.sh
 
+  # THE PHONE BUILD (`--features mobile`, Cargo.toml). rust-mobile ships Helix inside Android
+  # apps, and had to know that `appliance` alone cannot run a UI app (std.ui calls `re_match`)
+  # and build `appliance,regex` by hand. The profile now has a name, and this job is
+  # what keeps the name honest, in two halves:
+  #
+  # 1. ON THE HOST, it RUNS: each example app's scripted session (bar the file manager's)
+  #    replays on every engine of the phone build byte-identically to the default build,
+  #    stopwatch serves its page (the appliance exits before printing a link), and
+  #    HELIX_CAP=enforce refuses network and process authority in exactly the same words
+  #    (scripts/mobilediff.sh). The test suite cannot do this, because it only ever sees the
+  #    one feature set it was built with.
+  # 2. FOR ANDROID, it BUILDS: aarch64-linux-android at API 28 with the runner's NDK, at the
+  #    `release` profile rust-mobile ships, stripped, and FAILS over a size budget. A phone
+  #    build that quietly gains a dependency is how an APK doubles; the budget makes that a
+  #    reviewed decision. The number and how it was measured are in docs/binary-size.md.
+  #    Nothing runs it here (no emulator); rust-mobile runs its x86_64 twin on one.
+  mobile:
+    name: mobile profile (std.ui on host, aarch64-linux-android size budget)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ANDROID_TARGET: aarch64-linux-android
+      ANDROID_API: 28
+      # Stripped bytes. Measured, with the margin, in docs/binary-size.md ("The phone build").
+      MOBILE_SIZE_BUDGET: 12700000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust (the version in rust-toolchain.toml) and the Android target
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup target add "$ANDROID_TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: helix-mobile
+      # Two builds of one crate, so the phone build gets its own target dir: sharing one would
+      # make each evict the other's artifacts (and target/gate/helix would be whichever ran last).
+      - name: Build the default and the phone binaries (host)
+        run: |
+          cargo build --profile gate --bin helix
+          CARGO_TARGET_DIR=target/mobile cargo build --profile gate --no-default-features --features mobile --bin helix
+      - name: std.ui replays and the capability gate, phone build vs default
+        run: bash scripts/mobilediff.sh target/gate/helix target/mobile/gate/helix
+      # The same environment rust-mobile's spike/build-helix-android.sh sets: the NDK's clang for
+      # the C in the tree (mimalloc, zstd, ring), its llvm-ar, and clang as the linker.
+      - name: Build for Android (${{ env.ANDROID_TARGET }}, API ${{ env.ANDROID_API }}, release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:?the runner image provides no ANDROID_NDK_LATEST_HOME}"
+          echo "NDK: $NDK"
+          grep '^Pkg.Revision' "$NDK/source.properties"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          T="${ANDROID_TARGET//-/_}"
+          U=$(echo "$ANDROID_TARGET" | tr 'a-z-' 'A-Z_')
+          export "CC_$T=$TC/${ANDROID_TARGET}${ANDROID_API}-clang"
+          export "CXX_$T=$TC/${ANDROID_TARGET}${ANDROID_API}-clang++"
+          export "AR_$T=$TC/llvm-ar"
+          export "CARGO_TARGET_${U}_LINKER=$TC/${ANDROID_TARGET}${ANDROID_API}-clang"
+          "$TC/${ANDROID_TARGET}${ANDROID_API}-clang" --version | sed -n 1p
+          CARGO_TARGET_DIR=target/mobile cargo build --release --target "$ANDROID_TARGET" \
+            --no-default-features --features mobile --bin helix
+          echo "TC=$TC" >> "$GITHUB_ENV"
+      - name: Strip, and hold the size budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/mobile/$ANDROID_TARGET/release/helix"
+          file "$BIN"
+          file "$BIN" | grep -q 'ARM aarch64' || { echo "FAIL: not an aarch64 binary"; exit 1; }
+          "$TC/llvm-strip" -o target/mobile/helix-android-stripped "$BIN"
+          built=$(stat -c %s "$BIN")
+          size=$(stat -c %s target/mobile/helix-android-stripped)
+          echo "as built (release has strip = true): $built bytes"
+          echo "stripped: $size bytes ($(( size / 1000 )) kB), budget $MOBILE_SIZE_BUDGET bytes"
+          echo "gzip -9 (about what an APK's deflate gives): $(gzip -9c target/mobile/helix-android-stripped | wc -c) bytes"
+          if [ "$size" -gt "$MOBILE_SIZE_BUDGET" ]; then
+            echo "FAIL: the phone build is over its size budget. If the growth is wanted, raise"
+            echo "MOBILE_SIZE_BUDGET here and record the new measurement in docs/binary-size.md."
+            exit 1
+          fi
+
   installer:
     name: install.sh logic
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # install.sh carries the repo's only version-comparison logic, and it runs on
       # every user's machine, under an unknown `sh`, before anything else can go
       # right. shellcheck it as POSIX sh, then table-test `version_lt` and the

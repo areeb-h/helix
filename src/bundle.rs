@@ -317,6 +317,7 @@ fn build_with(
     let mut types = crate::types::check(&loaded.stmts).map_err(|mut e| {
         let (src, filename, local) = crate::module::locate(&loaded.spans, e.line);
         e.line = local;
+        crate::shadow::refine_not_callable(&mut e, src);
         mkerr(format!("the program does not type-check:\n{}", e.render(src, filename)))
     })?;
     // And evaluate what a run evaluates before it starts (ADR 0050): a raise a pure call
@@ -325,6 +326,7 @@ fn build_with(
     crate::fold::fold_program(&mut loaded.stmts, &mut types).map_err(|mut e| {
         let (src, filename, local) = crate::module::locate(&loaded.spans, e.line);
         e.line = local;
+        crate::shadow::refine_not_callable(&mut e, src);
         mkerr(format!("the program raises before it runs:\n{}", e.render(src, filename)))
     })?;
 

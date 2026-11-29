@@ -105,7 +105,7 @@ ICONS = {
   heart: ["M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.3a4.3 4.3 0 0 1 7.5 2.5C19.5 15.4 12 20 12 20z"],
   trash: ["M4 7h16", "M9.5 7V4.5h5V7", "M6.5 7l.9 12.5a1 1 0 0 0 1 .9h7.2a1 1 0 0 0 1-.9L17.5 7"],
   pen: ["M15.5 4.5l4 4L9 19H5v-4z"],
-  copy: ["M9 9h10.5v10.5H9z", "M15 9V4.5H4.5V15H9"],
+  copy: ["M11.5 9h6a2.5 2.5 0 0 1 2.5 2.5v6a2.5 2.5 0 0 1-2.5 2.5h-6a2.5 2.5 0 0 1-2.5-2.5v-6a2.5 2.5 0 0 1 2.5-2.5z", "M15 6.5A2.5 2.5 0 0 0 12.5 4h-6A2.5 2.5 0 0 0 4 6.5v6A2.5 2.5 0 0 0 6.5 15"],
   share: ["M12 15V4", "M8 7.5 12 3.5l4 4", "M5 12v6.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V12"],
   download: ["M12 4v11", "M8 11l4 4 4-4", "M5 19.5h14"],
   upload: ["M12 15V4", "M8 8l4-4 4 4", "M5 19.5h14"],
@@ -121,14 +121,14 @@ ICONS = {
   sparkle: ["M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9z", "M18.5 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"],
   clock: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7.5V12l3 2"],
   filter: ["M4 5.5h16l-6.2 7.3V19l-3.6-1.6v-4.6z"],
-  grid: ["M4.5 4.5h6v6h-6z", "M13.5 4.5h6v6h-6z", "M4.5 13.5h6v6h-6z", "M13.5 13.5h6v6h-6z"],
+  grid: ["M6 4.5h3a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-3a1.5 1.5 0 0 1-1.5-1.5v-3a1.5 1.5 0 0 1 1.5-1.5z", "M15 4.5h3a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-3a1.5 1.5 0 0 1-1.5-1.5v-3a1.5 1.5 0 0 1 1.5-1.5z", "M6 13.5h3a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-3a1.5 1.5 0 0 1-1.5-1.5v-3a1.5 1.5 0 0 1 1.5-1.5z", "M15 13.5h3a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-3a1.5 1.5 0 0 1-1.5-1.5v-3a1.5 1.5 0 0 1 1.5-1.5z"],
   list: ["M8.5 6h11", "M8.5 12h11", "M8.5 18h11", "M4.5 6h.01", "M4.5 12h.01", "M4.5 18h.01"],
   info: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 11v5.5", "M12 7.8h.01"],
   warning: ["M12 4 2.8 19.5h18.4z", "M12 10v4.5", "M12 17.2h.01"],
   sun: ["M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M12 2.5v2", "M12 19.5v2", "M2.5 12h2", "M19.5 12h2", "M5.3 5.3l1.4 1.4", "M17.3 17.3l1.4 1.4", "M5.3 18.7l1.4-1.4", "M17.3 6.7l1.4-1.4"],
   moon: ["M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10z"],
   code: ["M8.5 7.5 4 12l4.5 4.5", "M15.5 7.5 20 12l-4.5 4.5", "M13.5 5l-3 14"],
-  archive: ["M4 5h16v4H4z", "M5.5 9v10h13V9", "M10 13h4"],
+  archive: ["M5.5 5h13a1.5 1.5 0 0 1 1.5 1.5v1a1.5 1.5 0 0 1-1.5 1.5h-13a1.5 1.5 0 0 1-1.5-1.5v-1a1.5 1.5 0 0 1 1.5-1.5z", "M5.5 9v8.5A1.5 1.5 0 0 0 7 19h10a1.5 1.5 0 0 0 1.5-1.5V9", "M10 13h4"],
   link: ["M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1", "M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"],
   arrow_left: ["M19 12H5", "M11 6l-6 6 6 6"],
   arrow_right: ["M5 12h14", "M13 6l6 6-6 6"],
@@ -137,10 +137,12 @@ ICONS = {
   eye: ["M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z", "M12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"],
   film: ["M5 4.5h14A1.5 1.5 0 0 1 20.5 6v12a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18V6A1.5 1.5 0 0 1 5 4.5z", "M8 4.5v15", "M16 4.5v15", "M3.5 9.5H8", "M16 9.5h4.5", "M3.5 14.5H8", "M16 14.5h4.5"],
   music: ["M9 18V6l11-2v12", "M6.5 15.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z", "M17.5 13.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"],
-  lock: ["M6 10.5h12v9.5H6z", "M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3"],
+  lock: ["M8 10.5h8a2 2 0 0 1 2 2v5.5a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-5.5a2 2 0 0 1 2-2z", "M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3"],
   command: ["M9 6v12", "M15 6v12", "M6 9h12", "M6 15h12"],
 }
 
+# Icons share one drawing language: a 24-unit grid, 1.8 strokes with round caps and joins, and
+# boxes with rounded corners (2–2.5 units, 1.5 for small ones), like the components around them.
 export fn icon_names() = ICONS.keys()
 # One of the library's icons by name (`ui.icon_names()` lists them: home, search, plus, close,
 # check, star, heart, trash, pen, doc, folder, clock, bell, settings, user, sun, moon, …). `size`
@@ -164,6 +166,11 @@ fn glyph(g, size = "md") = if ICONS.get(g).is_missing() then el("span", {class: 
 export fn button(caption, msg, variant = "default", value = missing, disabled = false, label = missing, icon = missing) =
   el("button", {class: "btn {variant_class(variant)}", click: msg, value: value, aria: {label: label}, attrs: {type: "button", disabled: disabled}},
     present([if icon.is_missing() then missing else glyph(icon, "sm"), text(caption)]))
+# The chevron a button that opens something carries: a drawn icon, not a typed "▾", which each
+# platform's fonts draw differently (or not at all). A helper, because `menu()`'s and
+# `popover()`'s `icon` parameter shadows the `icon` function.
+fn caret() = el("span", {class: "caret", aria: {hidden: true}}, [icon("chevron_down", "xs")])
+
 export fn icon_button(icon, label, msg, value = missing, variant = "ghost") =
   el("button", {class: "btn {variant_class(variant)} icon", click: msg, value: value, aria: {label: label}, attrs: {type: "button", title: label}}, [glyph(icon)])
 # The one primary action of a screen, floating at its corner.
@@ -381,7 +388,7 @@ export fn tabs(id, selected, items, msg, label = missing) = el("div", {class: "t
 export fn menu(id, caption, open, toggle, items, icon = missing, align = "start") = do {
   trigger = if icon.is_missing() then el("button", {id: "{id}-button", class: "btn default", click: toggle,
     aria: {haspopup: "menu", expanded: open, controls: if open then "{id}-menu" else missing},
-    attrs: {type: "button"}}, [text(caption), el("span", {class: "caret", aria: {hidden: true}}, [text("▾")])])
+    attrs: {type: "button"}}, [text(caption), caret()])
     else el("button", {id: "{id}-button", class: "btn ghost icon", click: toggle,
       aria: {label: caption, haspopup: "menu", expanded: open, controls: if open then "{id}-menu" else missing},
       attrs: {type: "button", title: caption}}, [glyph(icon)])
@@ -398,7 +405,7 @@ export fn dialog(id, open, title, children, close, actions = []) = el("dialog", 
   id: id, class: "dialog mat-overlay", dismiss: close, aria: {labelledby: "{id}-title"},
   attrs: {"data-modal": "true", "data-open": if open then "true" else "false"},
   }, [
-    el("header", {class: "dialog-head"}, [el("h2", {id: "{id}-title"}, [text(title)]), icon_button("✕", "Close", close)]),
+    el("header", {class: "dialog-head"}, [el("h2", {id: "{id}-title"}, [text(title)]), icon_button("close", "Close", close)]),
     el("div", {class: "dialog-body"}, children),
   ].concat(if actions.count() == 0 then [] else [el("footer", {class: "dialog-actions"}, actions)]))
 
@@ -422,7 +429,7 @@ export fn context_menu(id, at, items, close) = if at.is_missing() then el("div",
   do {
     first = range(0, items.count()).filter((i) => not (items[i].get("separator") ?? false) and not (items[i].get("disabled") ?? false)).first() ?? -1
     el("div", {key: "{id}-ctx", id: id, role: "menu", class: "menu-list context-menu mat-overlay", enter: "pop", exit: "fade", dismiss: close, aria: {label: "Actions"},
-      style: {left: "{at.x}px", top: "{at.y}px"}}, range(0, items.count()).map((i) => do {
+      style: {left: "{at.x}px", top: "{at.y}px"}, onscreen: true}, range(0, items.count()).map((i) => do {
         it = items[i]
         if it.get("separator") ?? false then el("div", {class: "menu-sep", role: "separator"}, []) else
           el("button", {role: "menuitem", class: if it.get("danger") ?? false then "menu-item danger" else "menu-item", click: it.msg, value: it.get("value"),
@@ -660,8 +667,8 @@ fn tree_items(id, nodes, open, selected, focus_key, toggle, select, level) = nod
   el("li", {key: "{id}-{n.key}", id: "{id}-{id_part(n.key)}", role: "treeitem", class: "tree-item",
     aria: {level: "{level}", expanded: if can then shown else missing, selected: on},
     attrs: {tabindex: if n.key == focus_key then "0" else "-1"}}, present([
-      el("div", {class: if on then "tree-row on" else "tree-row", click: select, value: "{n.key}", style: {padding_left: "{(level - 1) * 16 + 4}px"}}, [
-        if can then el("span", {class: "tree-twisty", click: toggle, value: "{n.key}", aria: {hidden: true}}, [icon("chevron_right", "xs")]) else el("span", {class: "tree-twisty none", aria: {hidden: true}}, []),
+      el("div", {class: if on then "tree-row on" else "tree-row", click: select, value: "{n.key}", style: {padding_left: "{(level - 1) * 16 + 4}px"}, tree_select: true}, [
+        if can then el("span", {class: "tree-twisty", click: toggle, value: "{n.key}", aria: {hidden: true}, tree_toggle: true}, [icon("chevron_right", "xs")]) else el("span", {class: "tree-twisty none", aria: {hidden: true}}, []),
         icon(n.get("icon") ?? (if can then "folder" else "doc"), "sm"),
         el("span", {class: "tree-label"}, [text(n.label)]),
       ]),
@@ -673,7 +680,7 @@ fn tree_items(id, nodes, open, selected, focus_key, toggle, select, level) = nod
 # anchored to it. Opened, focus goes into it; Escape or a press outside sends `toggle`.
 export fn popover(id, caption, open, toggle, content, icon = missing, align = "start", title = missing) = do {
   trigger = if icon.is_missing() then el("button", {id: "{id}-button", class: "btn default", click: toggle,
-    aria: {haspopup: "dialog", expanded: open, controls: if open then "{id}-pop" else missing}, attrs: {type: "button"}}, [text(caption), el("span", {class: "caret", aria: {hidden: true}}, [text("▾")])])
+    aria: {haspopup: "dialog", expanded: open, controls: if open then "{id}-pop" else missing}, attrs: {type: "button"}}, [text(caption), caret()])
     else el("button", {id: "{id}-button", class: "btn ghost icon", click: toggle,
       aria: {label: caption, haspopup: "dialog", expanded: open, controls: if open then "{id}-pop" else missing}, attrs: {type: "button", title: caption}}, [glyph(icon)])
   panel = if not open then [] else [el("div", {key: "{id}-pop", id: "{id}-pop", role: "dialog", class: "popover mat-overlay {align}", enter: "pop", exit: "fade",
@@ -848,6 +855,62 @@ export fn every(ms, msg) = if not ((type_of(ms) == "Int" or type_of(ms) == "Floa
 # sent; stop listing it and ask again, and it runs again.
 export fn after(ms, msg) = {...every(ms, msg), once: true}
 
+# The environment the app is shown in, as an input: `subscriptions: (m) => [ui.environment("env")]`
+# sends `{msg: "env", value: {safe_area: {top, right, bottom, left}, corner_radius, theme,
+# reduced_motion, reduced_transparency, contrast, pointer, width, height}}` once when the app
+# starts listing it, and again whenever any of it changes. `theme` is the person's preference
+# ("light" or "dark", not the app's `theme:`), `contrast` is "more", "less", "no-preference" or
+# "custom", `pointer` the primary one ("coarse" for a finger, "fine", "none"), and the lengths are
+# CSS px. In a browser the page measures it (media queries, and `env(safe-area-inset-*)`); a
+# browser cannot know a screen's corners, so `corner_radius` is `missing` there, and a native
+# host that can sends the same record with it. A field that is not one of these, or not of its
+# kind, never reaches `update`: what the app can learn of its surroundings is exactly this list.
+# It arrives as an ordinary event, so a recorded session holds it and replays it exactly.
+export fn environment(msg) = if type_of(msg) != "String" then raise("the environment's message is a string, not {type_of(msg)}", "`ui.environment(\"env\")`") else {environment: msg}
+
+# The message the model listens for the environment on, or `missing`.
+fn environment_msg(spec, model) = if spec.get("subscriptions").is_missing() then missing else do {
+  s = try (spec.subscriptions)(model)
+  hits = if s.ok and type_of(s.value) == "Array" then s.value.filter((x) => type_of(x) == "Record" and type_of(x.get("environment")) == "String") else []
+  if hits.count() == 0 then missing else hits[0].environment
+}
+
+# A report of the environment (from the page, or a native host: the event body
+# `{"environment": {…}}`) as the record `update` gets: these fields, in this order, each of its
+# kind or `missing`. Nothing else in the report survives.
+ENV_CONTRAST = ["more", "less", "no-preference", "custom"]
+ENV_POINTER = ["coarse", "fine", "none"]
+fn env_px(v) = if (type_of(v) == "Int" or type_of(v) == "Float") and is_finite(v) and v >= 0 then v else missing
+fn env_word(v, words) = if type_of(v) == "String" and words.contains(v) then v else missing
+fn env_flag(v) = if type_of(v) == "Bool" then v else missing
+fn env_fields(v) = type_of(v) == "Record" or type_of(v) == "Dict"
+fn environment_record(r0) = do {
+  r = if env_fields(r0) then r0 else {}
+  sa = r.get("safe_area")
+  {
+    safe_area: if env_fields(sa) then {top: env_px(sa.get("top")), right: env_px(sa.get("right")), bottom: env_px(sa.get("bottom")), left: env_px(sa.get("left"))} else missing,
+    corner_radius: env_px(r.get("corner_radius")),
+    theme: env_word(r.get("theme"), ["light", "dark"]),
+    reduced_motion: env_flag(r.get("reduced_motion")),
+    reduced_transparency: env_flag(r.get("reduced_transparency")),
+    contrast: env_word(r.get("contrast"), ENV_CONTRAST),
+    pointer: env_word(r.get("pointer"), ENV_POINTER),
+    width: env_px(r.get("width")),
+    height: env_px(r.get("height")),
+  }
+}
+
+# The environment goes to `update` when the model listens for it and has not been given this
+# one on this message: so once when it starts listening (with what the page last reported) and
+# once per change, and never twice for the same thing — a second tab with the same window, or a
+# report that changed nothing, sends nothing.
+fn environment_due(spec, st) = do {
+  env = st.rt.get("env")
+  m = if env.is_missing() then missing else environment_msg(spec, st.model)
+  given = if m.is_missing() then "" else "{m}\n{env.to_json()}"
+  if m.is_missing() or given == (st.rt.get("env_given") ?? "") then st else {...st, model: step(spec, st.model, {msg: m, value: env}), rt: {...st.rt, env_given: given}, changed: true}
+}
+
 # No timer is faster than this, so a period of 0 cannot spin the loop.
 FASTEST_MS = 10
 fn timer_ok(x) = type_of(x) == "Record" and (type_of(x.get("every")) == "Int" or type_of(x.get("every")) == "Float") and is_finite(x.every) and type_of(x.get("msg")) == "String"
@@ -904,10 +967,29 @@ export fn spring_curve(stiffness, damping) = do {
   {ms: round(settle * 1000.0), easing: "linear({pts.join(", ")})"}
 }
 
-# The `transition` for one property, as a spring.
-export fn spring(prop, stiffness, damping) = do {
+# A spring, in either of two forms.
+#
+# `spring(response, damping)` is a spring as a design system states one: `response` is the time,
+# in seconds, one undamped oscillation takes (SwiftUI's `response`), and `damping` its damping
+# ratio (1 settles without overshoot, less overshoots: SwiftUI's `dampingFraction`). It answers
+# `{easing, ms, duration}`: `easing` is a CSS `transition-timing-function` — the spring sampled
+# into `linear(…)`, exactly as the design's own springs are (`spring_curve`) — `ms` the time it
+# takes to settle within 0.1%, and `duration` that as CSS (`"397ms"`): so `transition:
+# transform {s.duration} {s.easing}`. The same numbers give the same text on every engine.
+#
+# `spring(prop, stiffness, damping)` is the `transition` for one property: `"transform 397ms
+# linear(…)"`, from the stiffness and damping coefficient of a unit mass.
+export fn spring(prop, stiffness, damping = missing) = if type_of(prop) == "String" then do {
   c = spring_curve(stiffness, damping)
   "{prop} {c.ms}ms {c.easing}"
+} else do {
+  response = prop
+  ratio = stiffness
+  number = (v) => (type_of(v) == "Int" or type_of(v) == "Float") and is_finite(v) and v > 0
+  checked = if number(response) and number(ratio) and damping.is_missing() then true else raise("`spring(response, damping)` takes a response in seconds and a damping ratio, both positive numbers{if damping.is_missing() then "" else "; for a property's transition write `spring(prop, stiffness, damping)` with the property's name first"}", "`ui.spring(0.4, 0.85)`: a 0.4 s response with a little give; a damping of 1.0 settles with no overshoot.")
+  w = 2.0 * pi / response
+  c = spring_ratio_curve(w * w, ratio)
+  {easing: c.easing, ms: c.ms, duration: "{c.ms}ms"}
 }
 
 # The design system's springs. `snappy` is critically damped at stiffness 420 — the spring
@@ -1049,7 +1131,7 @@ fn line_bands(series, ax, ay) = if series.count() == 0 or series[0].xs.count() >
     vals = range(0, series.count()).filter((k) => i < series[k].ys.count() and drawable(series[k].ys[i]))
     said = vals.map((k) => "{series[k].name} {fmt_tick(series[k].ys[i], ay.step / 10.0)}").join(", ")
     lines = ["{fmt_tick(xs[i], ax.step)}"].concat(vals.map((k) => "{series[k].name}: {fmt_tick(series[k].ys[i], ay.step / 10.0)}"))
-    el("g", {class: "band", role: "img", aria: {label: "{fmt_tick(xs[i], ax.step)}: {said}"}, attrs: {tabindex: if j == 0 then "0" else "-1"}}, [
+    el("g", {class: "band", role: "img", aria: {label: "{fmt_tick(xs[i], ax.step)}: {said}"}, roving: true, attrs: {tabindex: if j == 0 then "0" else "-1"}}, [
       el("rect", {class: "band-hit", attrs: {x: "{lo:.1f}", y: "{MT}", width: "{max(hi - lo, 1.0):.1f}", height: "{CH - MT - MB}"}}, []),
       el("g", {class: "chart-tip", aria: {hidden: true}}, [el("line", {class: "crosshair", attrs: {x1: "{x:.1f}", x2: "{x:.1f}", y1: "{MT}", y2: "{CH - MB}"}}, [])]
           .concat(vals.map((k) => el("circle", {class: "tip-dot s{k % 6 + 1}", attrs: {cx: "{x:.1f}", cy: "{py(ay, series[k].ys[i]):.1f}", r: "4.5"}}, [])))
@@ -1098,7 +1180,7 @@ export fn bar_chart(label, labels, values) = do {
     h = abs(base - top)
     y = min(base, top)
     # Each bar is a band of its own: its value shows above it on hover or focus.
-    el("g", {key: "bar-{labels[i]}", class: "band", role: "img", aria: {label: "{labels[i]}: {values[i]}"}, attrs: {tabindex: if i == 0 then "0" else "-1"}}, [
+    el("g", {key: "bar-{labels[i]}", class: "band", role: "img", aria: {label: "{labels[i]}: {values[i]}"}, roving: true, attrs: {tabindex: if i == 0 then "0" else "-1"}}, [
       el("rect", {class: "bar s1", style: {y: "{y:.1f}px", height: "{h:.1f}px"}, enter: "grow", attrs: {x: "{ML + i * slot + slot * 0.18:.1f}", y: "{y:.1f}", width: "{slot * 0.64:.1f}", height: "{h:.1f}", rx: "4"}}, []),
       el("text", {class: "chart-tip tip-text bar-value", aria: {hidden: true}, attrs: {x: "{ML + (i + 0.5) * slot:.1f}", y: "{max(y - 6.0, MT + 10.0):.1f}", "text-anchor": "middle"}}, [text("{values[i]}")]),
     ])
@@ -1457,17 +1539,23 @@ fn type_tokens(density) = do {
   [["t-xs", "caption"], ["t-sm", "callout"], ["t-md", "body"], ["t-lg", "title-2"], ["t-xl", "title-1"], ["t-2xl", "large-title"]].reduce(styles, (d, p) => d.insert(p[0], "{pick(p[1])}px"))
 }
 
-# The radii and paddings of one shape and density, as numbers — `{ctl, card, in_card, list,
-# row, overlay, item, sheet, in_sheet, window, in_window, seg, ...}`. `ui.geometry` answers it so
-# a test can check the nesting rule itself.
+# The radii and paddings of one shape and density, as numbers — `{ctl, card, in_card,
+# row_in_card, list, row, overlay, item, sheet, in_sheet, window, in_window, seg, ...}`.
+# `ui.geometry` answers it so a test can check the nesting rule itself.
 export fn geometry(shape, density) = do {
   b = SHAPE_BASE.get(shape)
   sp = SPACING.get(density)
   card = b.card ?? b.ctl + sp.card
   sheet = b.sheet ?? b.ctl + sp.sheet
+  # Inside a card the padding is usually bigger than the card's radius, so `card - padding` falls
+  # to the floor, and the rows of a list there (rounded against the list's own radius) came out
+  # rounder than the list holding them. A nested surface is never less round than a control plus
+  # a list's inset — so the rows inside it come out exactly as round as the controls — and never
+  # rounder than the card that holds it.
+  in_card = if card >= CAPSULE then inner(card, sp.card) else max(inner(card, sp.card), min(card, b.ctl + sp.list))
   {
     ctl: b.ctl, field: b.field, chip: b.chip, tip: b.tip,
-    card: card, pad_card: sp.card, in_card: inner(card, sp.card),
+    card: card, pad_card: sp.card, in_card: in_card, row_in_card: inner(in_card, sp.list),
     list: card, pad_list: sp.list, row: inner(card, sp.list),
     overlay: b.overlay, pad_overlay: sp.overlay, item: inner(b.overlay, sp.overlay),
     sheet: sheet, pad_sheet: sp.sheet, in_sheet: inner(sheet, sp.sheet),
@@ -1485,7 +1573,7 @@ fn geometry_tokens(shape, density) = do {
   scale = range(1, 7).reduce({"s-1": "{g.scale[0]}px"}, (d, i) => d.insert("s-{i + 1}", "{g.scale[i]}px"))
   merge(scale, {
     "r-ctl": px_of(g.ctl), "r-btn": px_of(g.ctl), "r-field": px_of(g.field), "r-chip": px_of(g.chip), "r-tip": px_of(g.tip),
-    "r-card": px_of(g.card), "pad-card": px_of(g.pad_card), "r-in-card": px_of(g.in_card),
+    "r-card": px_of(g.card), "pad-card": px_of(g.pad_card), "r-in-card": px_of(g.in_card), "r-row-in-card": px_of(g.row_in_card),
     "r-list": px_of(g.list), "pad-list": px_of(g.pad_list), "r-row": px_of(g.row),
     "r-overlay": px_of(g.overlay), "pad-overlay": px_of(g.pad_overlay), "r-item": px_of(g.item),
     "r-sheet": px_of(g.sheet), "pad-sheet": px_of(g.pad_sheet), "r-in-sheet": px_of(g.in_sheet),
@@ -1571,8 +1659,12 @@ export fn tokens(d, format = "json", mode = "dark") = do {
   }
 }
 
-# The stylesheet a design sets on the page: both modes' tokens.
-fn design_css(d) = ":root {{ {decls(d.light, "")} }} :root[data-theme=\"dark\"] {{ {decls(d.dark, "")} }}"
+# The stylesheet a design sets on the page: both modes' tokens. Where the pointer is a finger,
+# controls are at least 44px tall (WCAG 2.5.5, and both platforms' guidance), whatever the
+# density, and a capsule's resting radius grows with them. The rule names the dark mode's
+# selector too: a rule on `:root` alone loses to it, and would hold only in the light.
+fn design_css(d) = ":root {{ {decls(d.light, "")} }} :root[data-theme=\"dark\"] {{ {decls(d.dark, "")} }} {coarse_css(":root, :root[data-theme=\"dark\"]", d.light.get("ctl-h"), d.light.get("r-ctl"))}"
+fn coarse_css(selectors, ctl_h, r_ctl) = "@media (pointer: coarse) {{ {selectors} {{ --ctl-h: max(44px, {ctl_h}); --r-ctl-px: min({r_ctl}, calc(var(--ctl-h) / 2)); }} }}"
 
 # A part of a view in its own design: both modes' tokens travel on the node (as `--l-*` and
 # `--d-*`) and the stylesheet picks the mode's set, so the scope follows the page's light or
@@ -1584,7 +1676,7 @@ fn scope_css(d) = do {
   names = d.light.keys()
   light = names.map((k) => "--{k}: var(--l-{k});").join(" ")
   dark = names.map((k) => "--{k}: var(--d-{k});").join(" ")
-  ".hx-scope {{ {light} }} :root[data-theme=\"dark\"] .hx-scope {{ {dark} }}"
+  ".hx-scope {{ {light} }} :root[data-theme=\"dark\"] .hx-scope {{ {dark} }} {coarse_css(".hx-scope, :root[data-theme=\"dark\"] .hx-scope", "var(--l-ctl-h)", "var(--l-r-ctl)")}"
 }
 
 # Built when an app starts, not when the module loads: a program that imports `std.ui` only
@@ -1599,25 +1691,35 @@ fn default_design() = design({seed: "#4f46e5", material: "hybrid"})
 # every surface they sit on, in both themes (the gallery is checked with axe-core). Focus is
 # always visible from the keyboard. Under `prefers-reduced-motion` every transition and
 # animation is cut to nothing — inline springs included, by `!important`.
+#
+# The sheet is written in pieces so an app can take only part of it (`stylesheet:` in its
+# spec, see `css_with`): the root's custom properties (`THEME_ROOT_*`, with the motion values
+# `MOTION_VARS`), the look (`THEME_LOOK_*`), and the rules the page's own script needs to work
+# (`MOTION_VARS`, `GESTURE_CSS`, `GHOST_CSS`, `STILL_CSS`). `THEME` joins them in their old
+# order, so the whole sheet is the same bytes it always was — and a recorded screen, whose
+# hash may hold it, is still the same screen.
 
-THEME = """
+THEME_ROOT_OPEN = """
 :root {
   --r-full: 999px;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter var", Inter, system-ui, "Segoe UI Variable Text", "Segoe UI", Roboto, sans-serif;
-  /* The motion system as transition values: duration and curve of each spring. */
+"""
+MOTION_VARS = """  /* The motion system as transition values: duration and curve of each spring. */
   --sp-fast: calc(var(--spring-spatial-fast-ms) * 1ms) var(--spring-spatial-fast);
   --sp: calc(var(--spring-spatial-ms) * 1ms) var(--spring-spatial);
   --sp-slow: calc(var(--spring-spatial-slow-ms) * 1ms) var(--spring-spatial-slow);
   --fx-fast: calc(var(--spring-effects-fast-ms) * 1ms) var(--spring-effects-fast);
   --fx: calc(var(--spring-effects-ms) * 1ms) var(--spring-effects);
   --fx-slow: calc(var(--spring-effects-slow-ms) * 1ms) var(--spring-effects-slow);
-  --mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+"""
+THEME_ROOT_CLOSE = """  --mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
   --dur-1: 120ms; --dur-2: 200ms; --dur-3: 320ms;
   --ease: cubic-bezier(.2, 0, 0, 1);
   color-scheme: light;
 }
 :root[data-theme="dark"] { color-scheme: dark; }
-* { box-sizing: border-box; }
+"""
+THEME_LOOK_1 = """* { box-sizing: border-box; }
 /* The root keeps the browser's own size (the person's setting), so a rem — the unit of the
    utility classes' scale — is theirs; the body carries the type. */
 html { font-size: 100%; }
@@ -1704,6 +1806,9 @@ h2 { font: var(--type-headline); letter-spacing: var(--track-headline); color: v
   box-shadow: var(--e-1), inset 0 1px 0 var(--glass-edge); contain: layout paint; }
 .card > h2 { margin: 0; }
 .card .list, .card .table-wrap, .card .inset { border-radius: var(--r-in-card); }
+/* A list inside a card is the card's nested surface, so its rows (and their leading tiles)
+   nest inside it, not inside a card-radius list. */
+.card .list { --r-row: var(--r-row-in-card); }
 .stat { display: flex; justify-content: space-between; padding: var(--s-2) 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .stat:last-child { border-bottom: 0; }
 .stat-name { color: var(--muted); }
@@ -1736,7 +1841,7 @@ h2 { font: var(--type-headline); letter-spacing: var(--track-headline); color: v
 .btn.icon:hover { color: var(--fg); }
 .btn[disabled] { opacity: var(--state-disabled); cursor: not-allowed; transform: none; border-radius: var(--r-ctl-px); }
 .btn[disabled]::after { opacity: 0; }
-.caret { font-size: var(--t-xs); color: var(--muted); }
+.caret { display: inline-grid; color: var(--muted); }
 .badge, .tip, .kbd, .rail-label, .table th { letter-spacing: var(--track-caption); }
 .meta, .hint, .error, .field-label, .li-trail, .crumbs, .delta, .seg, .chip, .table { letter-spacing: var(--track-footnote); }
 .btn.primary .caret { color: inherit; }
@@ -1760,9 +1865,13 @@ h2 { font: var(--type-headline); letter-spacing: var(--track-headline); color: v
 .input:focus-visible { outline: none; border-color: var(--focus); box-shadow: 0 0 0 4px color-mix(in srgb, var(--focus) 24%, transparent); }
 .field.invalid .input { border-color: var(--danger); }
 textarea.input { resize: vertical; height: auto; padding-top: 8px; padding-bottom: 8px; }
-select.input { appearance: none; padding-right: 32px; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
-  linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 18px) 55%, calc(100% - 13px) 55%;
-  background-size: 5px 5px; background-repeat: no-repeat; }
+/* The chevron the other menus carry, not a filled triangle: two 1.6px diagonal strokes meeting
+   in a V (each stroke is the band across one square's diagonal), so it needs no image and
+   every renderer draws it. */
+select.input { appearance: none; padding-right: 32px;
+  background-image: linear-gradient(45deg, transparent calc(50% - .8px), var(--muted) calc(50% - .8px), var(--muted) calc(50% + .8px), transparent calc(50% + .8px)),
+    linear-gradient(135deg, transparent calc(50% - .8px), var(--muted) calc(50% - .8px), var(--muted) calc(50% + .8px), transparent calc(50% + .8px));
+  background-position: calc(100% - 18px) 50%, calc(100% - 13px) 50%; background-size: 5px 5px; background-repeat: no-repeat; }
 .search { display: flex; align-items: center; gap: 8px; height: var(--ctl-h); padding: 0 6px 0 calc(var(--ctl-h) * .3); min-width: 0;
   border-radius: var(--r-field); background: var(--surface-2); color: var(--muted); border: 1px solid transparent; transition: border-color var(--fx-fast), box-shadow var(--fx); }
 .search:focus-within { border-color: var(--focus); box-shadow: 0 0 0 4px color-mix(in srgb, var(--focus) 24%, transparent); }
@@ -1911,7 +2020,8 @@ select.input { appearance: none; padding-right: 32px; background-image: linear-g
 .palette-opt { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 10px; border-radius: max(4px, calc(var(--r-sheet) - var(--pad-overlay))); cursor: pointer; transition: background-color var(--fx-fast); }
 .palette-opt:hover { background: var(--hover); }
 .palette-opt.on { background: var(--accent); color: var(--accent-fg); }
-.palette-opt.on .meta, .palette-opt.on .palette-ic { color: inherit; opacity: .85; }
+.palette-opt.on .meta { color: inherit; }
+.palette-opt.on .palette-ic { color: inherit; opacity: .85; }
 .palette-ic { color: var(--muted); display: grid; place-items: center; }
 .palette-empty { padding: var(--s-4); margin: 0; text-align: center; }
 
@@ -2009,7 +2119,8 @@ button.li:active { background: var(--press); }
 .chart path.series { fill: none; }
 .chart .legend-item { font-size: 14px; font-family: var(--font); stroke: none; }
 
-/* Gestures. A draggable thing keeps the browser's own pan on the other axis, so a list still
+"""
+GESTURE_CSS = """/* Gestures. A draggable thing keeps the browser's own pan on the other axis, so a list still
    scrolls under a finger; while something is held, nothing on the page selects text. */
 [data-drag-axis="x"], [data-drag-axis="left"], [data-drag-axis="right"] { touch-action: pan-y; }
 [data-drag-axis="y"], [data-drag-axis="up"], [data-drag-axis="down"] { touch-action: pan-x; }
@@ -2021,7 +2132,8 @@ button.li:active { background: var(--press); }
 :root[data-gesture="row"] * { cursor: row-resize !important; }
 .hx-dragged { position: relative; z-index: 5; transition: none !important; }
 .hx-reordering > [data-key]:not(.hx-dragged) { transition: translate var(--sp) !important; }
-[data-reorder] > .hx-dragged > .li, [data-reorder] > .hx-lifted > .li { background: var(--surface); box-shadow: var(--e-3); scale: 1.015; }
+"""
+THEME_LOOK_2 = """[data-reorder] > .hx-dragged > .li, [data-reorder] > .hx-lifted > .li { background: var(--surface); box-shadow: var(--e-3); scale: 1.015; }
 [data-reorder] > [data-key] > .li { transition: background-color var(--fx-fast), box-shadow var(--fx), scale var(--sp-fast); }
 .drag-handle { cursor: grab; color: var(--muted); }
 .drag-handle .ic { stroke-width: 3; }
@@ -2094,8 +2206,10 @@ button.li:active { background: var(--press); }
 .stack-back-label { max-width: 14ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stack-title { margin: 0; font: var(--type-headline); letter-spacing: var(--track-headline); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stack-body { padding: var(--s-2) var(--s-3) var(--s-3); min-width: 0; }
-.hx-ghosts { position: fixed; inset: 0; pointer-events: none; z-index: 100; }
-
+"""
+GHOST_CSS = """.hx-ghosts { position: fixed; inset: 0; pointer-events: none; z-index: 100; }
+"""
+THEME_LOOK_3 = """
 /* Large titles. The shell's scroller names its scroll timeline, so the toolbar (beside it, not
    in it) can follow it too. */
 .shell-main { timeline-scope: --hx-page; }
@@ -2114,7 +2228,11 @@ button.li:active { background: var(--press); }
 .swipe-list { gap: 0; padding: 0; overflow: hidden; }
 .swipe-row { position: relative; overflow: hidden; }
 .swipe-row + .swipe-row { border-top: 1px solid var(--line); }
-.swipe-actions { position: absolute; inset: 0 0 0 auto; display: flex; }
+/* The actions show only while the row is open, dragged, focused on them or springing back
+   closed: otherwise the row's anti-aliased edge lets them through as a coloured fringe.
+   Opacity, not visibility, so Tab still reaches them (and focus on one opens the row). */
+.swipe-actions { position: absolute; inset: 0 0 0 auto; display: flex; opacity: 0; transition: opacity 0s linear .5s; }
+.swipe-row.open > .swipe-actions, .swipe-row:focus-within:not(:has(> .swipe-fg:focus-within)) > .swipe-actions, .swipe-row:has(> .hx-dragged) > .swipe-actions { opacity: 1; transition-delay: 0s; }
 .swipe-act { appearance: none; border: 0; width: 76px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; font: var(--type-caption); font-weight: 600; cursor: pointer; color: #fff; background: var(--muted); }
 .swipe-act.danger { background: var(--danger); color: var(--surface); } .swipe-act.accent { background: var(--accent); color: var(--accent-fg); } .swipe-act.warning { background: var(--warning); color: var(--surface); }
 .swipe-fg { position: relative; background: var(--surface); touch-action: pan-y; }
@@ -2128,6 +2246,9 @@ button.li:active { background: var(--press); }
 .board-cards { display: flex; flex-direction: column; gap: var(--s-2); min-height: 56px; border-radius: max(4px, calc(var(--r-in-card) - var(--s-2))); }
 .board-card { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: max(4px, calc(var(--r-in-card) - var(--s-2))); cursor: grab; outline-offset: 2px;
   transition: box-shadow var(--fx), scale var(--sp-fast); }
+/* A card is raised from its column, and in the dark a raised surface is a lighter one: the
+   card's own surface is darker than the column's. */
+:root[data-theme="dark"] .board-card.mat-card { background: var(--surface-3); }
 .board-card.hx-dragged { box-shadow: var(--e-3); scale: 1.03; rotate: -1.5deg; }
 .board-card-title { font-weight: 550; color: var(--fg); }
 [data-drop] { transition: background-color var(--fx-fast), box-shadow var(--fx-fast), scale var(--sp-fast); }
@@ -2165,17 +2286,31 @@ button.li:active { background: var(--press); }
 @keyframes hx-rise { from { opacity: 0; transform: translateY(6px); } }
 @keyframes hx-pop { from { opacity: 0; transform: scale(.96); } }
 @media (prefers-reduced-motion: reduce) {
-  /* Transitions are switched OFF, not shortened: a 0.01ms duration with the default
+"""
+STILL_CSS = """  /* Transitions are switched OFF, not shortened: a 0.01ms duration with the default
      `transition-property: all` would make every property of every element transition, and
      an inherited change (a button's colour) would move its children. Animations are cut to
      one 0.01ms iteration, so their end events still fire. */
   *, *::before, *::after, ::backdrop { transition-duration: 0s !important; transition-delay: 0s !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
-  /* Scrolling drives these, not time: they are direct manipulation, and stay. */
+"""
+THEME_LOOK_4 = """  /* Scrolling drives these, not time: they are direct manipulation, and stay. */
   .shell .large-title, .tb-title { animation-duration: auto !important; }
   /* Work under way still shows as such: a still bar at half strength, not one swept away. */
   .progress.indeterminate .progress-bar { animation: none !important; width: 100%; opacity: .45; }
 }
 """
+THEME = "{THEME_ROOT_OPEN}{MOTION_VARS}{THEME_ROOT_CLOSE}{THEME_LOOK_1}{GESTURE_CSS}{THEME_LOOK_2}{GHOST_CSS}{THEME_LOOK_3}{STILL_CSS}{THEME_LOOK_4}"
+
+# What the page's script needs from a stylesheet, whatever the app's look: the springs' transition
+# values (rows making room in a reorder glide on `--sp`), a dragged node that follows the pointer
+# with no transition of its own, above its siblings, and keeps the browser's pan on the other
+# axis (`touch-action`) with no text selected while it is held; the layer the old node of a
+# shared-element morph is drawn in; and reduced motion cutting every CSS transition and
+# animation, inline springs included. Nothing here draws anything.
+RUNTIME_CSS = ":root {{\n{MOTION_VARS}}}\n{GESTURE_CSS}{GHOST_CSS}@media (prefers-reduced-motion: reduce) {{\n{STILL_CSS}}}\n"
+# `stylesheet: "tokens"`: the root's custom properties (fonts, the motion values, the light and
+# dark `color-scheme`) and the runtime's rules — no component, reset or page look.
+TOKENS_CSS = "{THEME_ROOT_OPEN}{MOTION_VARS}{THEME_ROOT_CLOSE}{GESTURE_CSS}{GHOST_CSS}@media (prefers-reduced-motion: reduce) {{\n{STILL_CSS}}}\n"
 
 # --- The client. --------------------------------------------------------------------------
 #
@@ -2569,11 +2704,11 @@ CLIENT = """
     if (n && id !== revealed) n.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     revealed = id;
   }
-  // A menu placed where the pointer was stays on the screen: moved left or up by what would
-  // fall off the edge.
+  // A node marked `data-onscreen` (a menu placed where the pointer was) stays on the screen:
+  // moved left or up by what would fall off the edge.
   function place(n) {
-    for (const m of [n, ...n.querySelectorAll('.context-menu')]) {
-      if (!m.classList || !m.classList.contains('context-menu')) continue;
+    for (const m of [n, ...n.querySelectorAll('[data-onscreen]')]) {
+      if (!m.hasAttribute || !m.hasAttribute('data-onscreen')) continue;
       const r = m.getBoundingClientRect();
       const dx = Math.max(0, r.right - innerWidth + 8), dy = Math.max(0, r.bottom - innerHeight + 8);
       if (dx || dy) { m.style.left = Math.max(8, r.left - dx) + 'px'; m.style.top = Math.max(8, r.top - dy) + 'px'; }
@@ -2600,6 +2735,29 @@ CLIENT = """
   // is back within a fraction of a second, and the browser's own retry waits seconds.
   let version = 0, delay = 100, scheduled = false;
   const pending = [];
+  // The frame protocol this page reads (docs/frames.md): its version, and every operation it
+  // knows. A frame from ANOTHER runtime — a hot reload, a new binary — names a different client
+  // and the page reloads, below, before anything else is read. A frame it still cannot read is
+  // a bug, never a screen to guess at: it is not applied, not even in part; the page says so,
+  // stops reading frames and stops sending events, so what it shows is never mistaken for the
+  // app's current screen.
+  const FRAME_V = 1;
+  const OPS = ['replace', 'text', 'attrs', 'insert', 'remove', 'move'];
+  let stopped = null, stream = null;
+  function unreadable(d) {
+    if (d.v !== FRAME_V) return 'a frame of version ' + JSON.stringify(d.v) + ' (this page reads version ' + FRAME_V + ')';
+    if (!Array.isArray(d.ops)) return 'a frame without its operations';
+    if (d.theme !== 'light' && d.theme !== 'dark') return 'a frame whose theme is ' + JSON.stringify(d.theme) + ' (a theme is "light" or "dark")';
+    const o = d.ops.find((o) => !o || !OPS.includes(o.op));
+    return o ? 'an operation this page does not know, ' + JSON.stringify(o && o.op) : null;
+  }
+  function stop(why) {
+    stopped = why;
+    console.error('Helix: the app sent ' + why + '. This page has stopped applying frames; reload it to continue.');
+    document.documentElement.dataset.stopped = why;
+    root.inert = true;
+    if (stream) stream.close();
+  }
   // The newest field edit a frame has acknowledged; edits are numbered in the order they are
   // sent, and the app takes them in that order, so one number covers every field. Another
   // tab's edits are named for that tab and do not count.
@@ -2607,9 +2765,16 @@ CLIENT = """
   function drain() {
     scheduled = false;
     for (const d of pending.splice(0)) {
+      if (stopped) return;
       if (d.client && d.client !== built) { location.reload(); return; }
-      if (d.css != null) { const st = document.getElementById('hx-style'); if (st && st.textContent !== d.css) st.textContent = d.css; }
-      if (d.util != null) { const su = document.getElementById('hx-util'); if (su && su.textContent !== d.util) su.textContent = d.util; }
+      const why = unreadable(d);
+      if (why) { stop(why); return; }
+      // A sheet is replaced only when it is not the one the page has: told by its hash, which
+      // the page's own <style> carries (`data-hash`, from the page load or the last frame).
+      for (const [id, text, hash] of [['hx-style', d.css, d.css_hash], ['hx-util', d.util, d.util_hash]]) {
+        const el = text == null ? null : document.getElementById(id);
+        if (el && (hash ? el.dataset.hash !== hash : el.textContent !== text)) { el.textContent = text; if (hash) el.dataset.hash = hash; }
+      }
       if (d.effects != null) { if (d.effects === 'auto') delete document.documentElement.dataset.effects; else document.documentElement.dataset.effects = d.effects; }
       if (d.title != null && document.title !== d.title) document.title = d.title;
       // A gesture this frame answers lands where the frame puts it, from where it was let go.
@@ -2618,7 +2783,7 @@ CLIENT = """
       const seen = due.map(boxes);
       apply(d.ops);
       due.forEach((s, i) => settle(s, seen[i]));
-      document.documentElement.dataset.theme = d.theme || 'light';
+      document.documentElement.dataset.theme = d.theme;
       version += 1;
       document.documentElement.dataset.version = version;
     }
@@ -2632,13 +2797,15 @@ CLIENT = """
   // together: a burst of frames (a slider dragged, a list filling) is one layout and one
   // paint per display refresh, never several per refresh.
   function receive(text) {
+    if (stopped) return;
     pending.push(JSON.parse(text));
     if (document.hidden) drain();
     else if (!scheduled) { scheduled = true; requestAnimationFrame(drain); }
   }
   function connect() {
     if (LOCAL) { window.__hx_frame = receive; window.ipc.postMessage(JSON.stringify({ path: '/events' })); return; }
-    const es = new EventSource('/events');
+    if (stopped) return;
+    const es = stream = new EventSource('/events');
     es.onopen = () => { delay = 100; };
     es.onmessage = (e) => receive(e.data);
     es.onerror = () => { es.close(); setTimeout(connect, delay); delay = Math.min(delay * 2, 2000); };
@@ -2661,6 +2828,7 @@ CLIENT = """
     fetch('/event', { method: 'POST', body: JSON.stringify(ev) }).finally(() => { inflight = null; flush(); });
   }
   function post(ev, continuous) {
+    if (stopped) return;
     const last = queue[queue.length - 1];
     if (continuous && last && last.continuous && last.ev.msg === ev.msg) { last.ev = ev; return; }
     queue.push({ ev, continuous });
@@ -3054,12 +3222,14 @@ CLIENT = """
 
   // A tree's keys (WAI-ARIA's tree view): ↑ ↓ move between the rows that are showing, → opens
   // a closed row or goes to its first child, ← closes an open row or goes to its parent, Home
-  // and End, and Enter or Space selects. Opening and closing are the row's own chevron.
+  // and End, and Enter or Space selects. A treeitem's own row is its child marked
+  // `data-tree-select` (clicked to select it), and what opens and closes it is the node marked
+  // `data-tree-toggle` in that row (a leaf has none).
   function treeKey(e, tree, t) {
     const rows = Array.from(tree.querySelectorAll('[role="treeitem"]')).filter((x) => !x.__gone && x.getClientRects().length);
     const i = rows.indexOf(t);
     if (i < 0) return false;
-    const twisty = t.querySelector(':scope > .tree-row > .tree-twisty:not(.none)');
+    const twisty = t.querySelector(':scope > [data-tree-select] [data-tree-toggle]');
     const open = t.getAttribute('aria-expanded');
     let to = null;
     if (e.key === 'ArrowDown') to = rows[i + 1];
@@ -3068,7 +3238,7 @@ CLIENT = """
     else if (e.key === 'End') to = rows[rows.length - 1];
     else if (e.key === 'ArrowRight') { if (open === 'false' && twisty) twisty.click(); else if (open === 'true') to = t.querySelector(':scope > [role="group"] > [role="treeitem"]'); }
     else if (e.key === 'ArrowLeft') { if (open === 'true' && twisty) twisty.click(); else to = t.parentElement && t.parentElement.closest('[role="treeitem"]'); }
-    else if (e.key === 'Enter' || e.key === ' ') { const r = t.querySelector(':scope > .tree-row'); if (r) r.click(); }
+    else if (e.key === 'Enter' || e.key === ' ') { const r = t.querySelector(':scope > [data-tree-select]'); if (r) r.click(); }
     else return false;
     e.preventDefault();
     if (to) to.focus();
@@ -3206,9 +3376,10 @@ CLIENT = """
     // comes before the app's shortcuts.
     if (gestureKey(e)) return;
     if (!e.isComposing && shortcut(e)) return;
-    // A chart's bands: ← → Home End move between them.
-    if (t.classList && t.classList.contains('band') && /^(ArrowLeft|ArrowRight|Home|End)$/.test(e.key)) {
-      const bands = Array.from(t.parentNode.querySelectorAll(':scope > .band'));
+    // Siblings marked `data-roving` (a chart's bands) are one roving tab stop: ← → Home End
+    // move the focus, and the one tab stop with it, between them.
+    if (t.hasAttribute && t.hasAttribute('data-roving') && /^(ArrowLeft|ArrowRight|Home|End)$/.test(e.key)) {
+      const bands = Array.from(t.parentNode.querySelectorAll(':scope > [data-roving]'));
       const i = bands.indexOf(t);
       const j = e.key === 'Home' ? 0 : e.key === 'End' ? bands.length - 1 : Math.max(0, Math.min(bands.length - 1, i + (e.key === 'ArrowRight' ? 1 : -1)));
       e.preventDefault();
@@ -3242,6 +3413,39 @@ CLIENT = """
     items[j].focus();
     if (tablist || radios) items[j].click();
   });
+
+  // --- The environment (`ui.environment`): what this page can measure about where it is shown,
+  // reported once now and again whenever it changes. Only these fields ever leave the page this
+  // way, and only to its own app, which passes them to `update` only if it listens. A browser
+  // cannot know a screen's corner radius, so that one is null (`missing`); a native host sends
+  // the same record with it.
+  (() => {
+    const probe = document.createElement('div');
+    probe.setAttribute('aria-hidden', 'true');
+    probe.style.cssText = 'position: fixed; left: 0; top: 0; width: 0; height: 0; visibility: hidden; pointer-events: none; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px)';
+    document.body.appendChild(probe);
+    const Q = {};
+    for (const [k, q] of Object.entries({ dark: 'prefers-color-scheme: dark', motion: 'prefers-reduced-motion: reduce', clear: 'prefers-reduced-transparency: reduce',
+      more: 'prefers-contrast: more', less: 'prefers-contrast: less', custom: 'prefers-contrast: custom', coarse: 'pointer: coarse', fine: 'pointer: fine' })) Q[k] = matchMedia('(' + q + ')');
+    const px = (v) => { const n = parseFloat(v); return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : 0; };
+    function measure() {
+      const s = getComputedStyle(probe);
+      return { safe_area: { top: px(s.paddingTop), right: px(s.paddingRight), bottom: px(s.paddingBottom), left: px(s.paddingLeft) },
+        corner_radius: null, theme: Q.dark.matches ? 'dark' : 'light', reduced_motion: Q.motion.matches, reduced_transparency: Q.clear.matches,
+        contrast: Q.more.matches ? 'more' : Q.less.matches ? 'less' : Q.custom.matches ? 'custom' : 'no-preference',
+        pointer: Q.coarse.matches ? 'coarse' : Q.fine.matches ? 'fine' : 'none', width: innerWidth, height: innerHeight };
+    }
+    let sent = '', soon = false;
+    function report() {
+      soon = false;
+      const e = measure(), t = JSON.stringify(e);
+      if (t !== sent) { sent = t; post({ environment: e }, true); }
+    }
+    const later = () => { if (!soon) { soon = true; requestAnimationFrame(report); } };
+    for (const m of Object.values(Q)) m.addEventListener('change', later);
+    addEventListener('resize', later);
+    report();
+  })();
 })();
 """
 
@@ -3261,7 +3465,23 @@ fn design_of(spec, model, last) = do {
   } else if is_design(d) then d else raise("`design:` is a `ui.design(…)`, or a function of the model that returns one", "`design: ui.design({{seed: \"#0f766e\"}})`")
 }
 fn is_design(d) = type_of(d) == "Record" and ["light", "dark", "effects", "material"].filter((k) => d.get(k).is_missing()).count() == 0
-fn css_with(spec, d) = "@layer hx-components, hx-utilities; :root {{ {motion_tokens()} }}{design_css(d)}{scope_css(d)}@layer hx-components {{ {THEME} }}{spec.get("style") ?? ""}"
+# How much of std.ui's stylesheet an app takes (`stylesheet:` in its spec). "full" (the default)
+# is all of it. A design system built on Helix brings its own look and takes "tokens" (std.ui's
+# custom properties: the design's colours, radii, type, spacing and springs, and nothing that
+# draws) or "none" (only what the page's script needs to work, `RUNTIME_CSS`). In every mode the
+# cascade is the same: the layer order first, the springs (`--spring-*`, which the page's motion
+# reads), what the mode keeps in `hx-components`, the utilities in `hx-utilities` (their own
+# `<style>`), and the app's `style` last and unlayered, so it beats both.
+STYLESHEETS = ["full", "tokens", "none"]
+fn stylesheet_of(spec) = do {
+  s = spec.get("stylesheet")
+  if s.is_missing() then "full" else if type_of(s) == "String" and STYLESHEETS.contains(s) then s else raise("`stylesheet:` is \"full\", \"tokens\" or \"none\", not {if type_of(s) == "String" then s.to_json() else type_of(s)}", "\"full\" is std.ui's whole look (the default); \"tokens\" its custom properties only; \"none\" only what the page's script needs, for a design system that brings its own CSS in `style:`.")
+}
+fn css_with(spec, d) = match stylesheet_of(spec) {
+  "tokens" => "@layer hx-components, hx-utilities; :root {{ {motion_tokens()} }}{design_css(d)}{scope_css(d)}@layer hx-components {{ {TOKENS_CSS} }}{spec.get("style") ?? ""}",
+  "none" => "@layer hx-components, hx-utilities; :root {{ {motion_tokens()} }}@layer hx-components {{ {RUNTIME_CSS} }}{spec.get("style") ?? ""}",
+  _ => "@layer hx-components, hx-utilities; :root {{ {motion_tokens()} }}{design_css(d)}{scope_css(d)}@layer hx-components {{ {THEME} }}{spec.get("style") ?? ""}",
+}
 fn css_of(spec, model) = css_with(spec, design_of(spec, model, missing))
 
 fn page(spec, rt, model) = do {
@@ -3276,11 +3496,35 @@ fn page(spec, rt, model) = do {
   fx = if (rt.get("transport") ?? "") == "window" then "{fx0} data-transport=\"window\"" else fx0
   # The page's main landmark — unless the app's view is one itself, when two would nest.
   shell = if type_of(tree) == "Record" and (tree.get("tag") ?? "") == "main" then "div" else "main"
-  "<!doctype html><html lang=\"en\" data-theme=\"{theme}\"{fx} data-client=\"{rt.client}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title><style id=\"hx-style\">{rt.css}</style><style id=\"hx-util\">{util}</style></head><body><{shell} id=\"root\">{body}</{shell}><script>{CLIENT}</script></body></html>"
+  "<!doctype html><html lang=\"en\" data-theme=\"{theme}\"{fx} data-client=\"{rt.client}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title><style id=\"hx-style\" data-hash=\"{sheet_hash(rt.css)}\">{rt.css}</style><style id=\"hx-util\" data-hash=\"{sheet_hash(util)}\">{util}</style></head><body><{shell} id=\"root\">{body}</{shell}><script>{CLIENT}</script></body></html>"
 }
-fn theme_of(spec, model) = if spec.get("theme").is_missing() then "light" else do {
+# An app's theme for a model: "light" or "dark", which is all a page (`data-theme`, and the
+# frame's `theme`) can be given. Anything else the app's `theme` returns — another string, a
+# number, `missing` — or a `theme` that raises is an error naming it, handled where it is met
+# as a failing view is: at startup the app does not start, and in the loop the round's events
+# are undone and no frame is sent. Before, the value went to the page as it was: into the
+# frame, and unescaped into the page's `<html data-theme="…">`.
+fn theme_got(spec, model) = if spec.get("theme").is_missing() then {ok: true, value: "light"} else do {
   t = try (spec.theme)(model)
+  v = if t.ok then t.value else missing
+  if not t.ok then {ok: false, error: "the app's `theme` raised: {t.error}"}
+    else if type_of(v) == "String" and ["light", "dark"].contains(v) then {ok: true, value: v}
+    else {ok: false, error: "the app's `theme` returned {if type_of(v) == "String" then v.to_json() else "{v}"}, and a theme is \"light\" or \"dark\""}
+}
+# The theme of a model the loop has already accepted (a page load, a screen's hash). A model
+# whose theme fails never becomes the one on screen, so the fallback is never what is shown.
+fn theme_of(spec, model) = do {
+  t = theme_got(spec, model)
   if t.ok then t.value else "light"
+}
+# One screen of a model — its view and its theme — or why there is none, in the words a
+# recording keeps: the live loop and a replay both judge a screen with this.
+fn drawn_of(spec, model) = do {
+  v = try (spec.view)(model)
+  if not v.ok then {ok: false, error: "view failed: {v.error}"} else do {
+    t = theme_got(spec, model)
+    if t.ok then {ok: true, value: v.value} else {ok: false, error: t.error}
+  }
 }
 
 # --- The loop. ----------------------------------------------------------------------------
@@ -3324,9 +3568,13 @@ fn route(spec, st, c, req) = match "{req.method} {req.path}" {
     # an extension, a proxy — must not end the app for everyone using it.
     parsed = try req.body.parse_json()
     ev = if parsed.ok then parsed.value else missing
-    if type_of(ev) != "Record" then refuse(st, c, 400, "an event is a JSON record {{msg, value}}") else do {
+    if type_of(ev) != "Record" then refuse(st, c, 400, "an event is a JSON record {{msg, value}}") else if not ev.get("environment").is_missing() then do {
+      # A report of the environment (`ui.environment`): kept, and given to `update` if it listens.
       sent = c.respond({status: 204, text: ""})
-      {...st, model: step(spec, st.model, ev), keep: st.keep.concat([c]), changed: true, acks: st.acks.concat(ack_of(ev))}
+      environment_due(spec, {...st, rt: {...st.rt, env: environment_record(ev.environment)}, keep: st.keep.concat([c])})
+    } else do {
+      sent = c.respond({status: 204, text: ""})
+      environment_due(spec, {...st, model: step(spec, st.model, ev), keep: st.keep.concat([c]), changed: true, acks: st.acks.concat(ack_of(ev))})
     }
   },
   _ => refuse(st, c, 404, "not found"),
@@ -3354,6 +3602,160 @@ fn step(spec, model, ev) = do {
   }
 }
 
+# The session viewer's page: its look, and the script that draws the steps from the data.
+VIEWER_CSS = """
+:root { color-scheme: light dark; --bg: #f6f6f4; --panel: #fff; --ink: #1b1b1a; --muted: #6b6b66; --line: #e3e3de; --ok: #1f7a44; --ok-bg: #e5f4ea; --bad: #b4232c; --bad-bg: #fbe9ea; --warn: #8a5a00; --warn-bg: #fdf1d8; --ev: #3b5bdb; --focus: #3b5bdb; }
+@media (prefers-color-scheme: dark) { :root { --bg: #121211; --panel: #1c1c1b; --ink: #ececea; --muted: #9a9a94; --line: #2e2e2c; --ok: #5cc98a; --ok-bg: #16301f; --bad: #f2777d; --bad-bg: #3a1a1c; --warn: #f0c060; --warn-bg: #33280f; --ev: #8ea4ff; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--ink); height: 100vh; display: grid; grid-template-rows: auto 1fr auto; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; padding: 14px 20px 10px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 17px; margin: 0; font-weight: 650; }
+.pill { font-size: 12.5px; font-weight: 600; padding: 2px 10px; border-radius: 999px; }
+.pill.ok { color: var(--ok); background: var(--ok-bg); } .pill.bad { color: var(--bad); background: var(--bad-bg); } .pill.warn { color: var(--warn); background: var(--warn-bg); }
+.meta { color: var(--muted); font-size: 12.5px; }
+.body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 380px); min-height: 0; }
+.stage { display: grid; place-items: center; padding: 18px; min-height: 0; }
+.phone { height: 100%; max-height: 900px; aspect-ratio: 412 / 892; border: 10px solid #111; border-radius: 34px; overflow: hidden; background: #fff; box-shadow: 0 10px 30px rgb(0 0 0 / .18); box-sizing: content-box; }
+.phone iframe { width: 412px; height: 892px; border: 0; display: block; background: #fff; transform-origin: 0 0; }
+aside { border-left: 1px solid var(--line); background: var(--panel); padding: 16px 18px; overflow: auto; }
+h2 { font-size: 15px; margin: 0 0 10px; } h3 { font-size: 11.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 18px 0 6px; font-weight: 600; }
+.verdict { padding: 8px 10px; border-radius: 8px; font-size: 13px; }
+.verdict.ok { color: var(--ok); background: var(--ok-bg); } .verdict.bad { color: var(--bad); background: var(--bad-bg); } .verdict.warn { color: var(--warn); background: var(--warn-bg); }
+ul { list-style: none; margin: 0; padding: 0; } li { padding: 4px 0; border-bottom: 1px solid var(--line); } li:last-child { border-bottom: 0; }
+code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.none { color: var(--muted); font-style: italic; }
+.call { color: var(--muted); font-size: 12px; } .err { color: var(--bad); }
+footer { border-top: 1px solid var(--line); padding: 10px 20px 14px; display: grid; gap: 8px; background: var(--panel); }
+.controls { display: flex; gap: 6px; align-items: center; }
+button { font: inherit; font-size: 13px; padding: 5px 11px; border-radius: 7px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); cursor: pointer; }
+button:hover { border-color: var(--muted); } button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, .ticks button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.where { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12.5px; }
+.ticks { display: flex; height: 26px; gap: 1px; align-items: stretch; }
+.ticks button { flex: 1 1 0; min-width: 0; padding: 0; border: 0; border-radius: 2px; background: var(--line); }
+.ticks button.ev { background: color-mix(in srgb, var(--ev) 45%, var(--line)); }
+.ticks button.bad { background: var(--bad); }
+.ticks button.warn { background: var(--warn); }
+.ticks button.here { background: var(--ink); }
+@media (max-width: 760px) { .body { grid-template-columns: 1fr; grid-template-rows: 60vh auto; } aside { border-left: 0; border-top: 1px solid var(--line); } }
+"""
+
+VIEWER_JS = """
+(() => {
+  const D = JSON.parse(document.getElementById('session').textContent);
+  const R = D.rounds;
+  const el = (tag, attrs = {}, ...kids) => {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) if (k === 'class') e.className = v; else if (k === 'text') e.textContent = v; else e.setAttribute(k, v);
+    e.append(...kids);
+    return e;
+  };
+  const short = (v) => { const s = JSON.stringify(v); return s === undefined ? '' : s.length > 120 ? s.slice(0, 117) + '…' : s; };
+
+  // Header: what this is, and whether it matched.
+  const bad = R.filter((r) => r.problem || r.restyled).length;
+  const prog = D.same === true ? 'the same program as recorded' : D.same === false ? 'a different program from the recording: this replay tests the change' : '';
+  const args = D.recorded && D.recorded.args && D.recorded.args.length ? 'arguments: ' + D.recorded.args.join(' ') : '';
+  const helix = D.recorded ? 'recorded with Helix ' + D.recorded.helix : '';
+  document.body.append(
+    el('header', {}, el('h1', {text: D.app}), el('span', {class: 'pill ' + (D.ok ? 'ok' : D.restyled ? 'warn' : 'bad'), text: D.summary}),
+      el('span', {class: 'meta', text: [prog, args, helix].filter(Boolean).join(' · ')})));
+
+  const frame = el('iframe', {sandbox: '', title: 'This screen'});
+  const side = el('aside', {'aria-live': 'polite'});
+  const phone = el('div', {class: 'phone'}, frame);
+  document.body.append(el('div', {class: 'body'}, el('section', {class: 'stage'}, phone), side));
+  // The screen is laid out at a phone's width (412 CSS px, a typical Android phone) and
+  // scaled to fit, so it wraps as it did on the device instead of at the viewer's size.
+  const fit = () => { frame.style.transform = 'scale(' + (phone.clientWidth / 412) + ')'; };
+  new ResizeObserver(fit).observe(phone);
+
+  const prev = el('button', {text: '← Prev', title: 'Previous screen (←)'});
+  const play = el('button', {text: 'Play', title: 'Play (space)'});
+  const next = el('button', {text: 'Next →', title: 'Next screen (→)'});
+  const nextEv = el('button', {text: 'Next event', title: 'Next screen after an event (E)'});
+  const nextBad = el('button', {text: 'Next difference', title: 'Next screen that differs (D)'});
+  const where = el('span', {class: 'where'});
+  const ticks = el('div', {class: 'ticks', role: 'group', 'aria-label': 'Screens'});
+  const tick = R.map((r, n) => {
+    const b = el('button', {class: (r.problem ? 'bad' : r.restyled ? 'warn' : r.events.length ? 'ev' : ''), title: label(n), 'aria-label': label(n)});
+    b.onclick = () => go(n);
+    ticks.append(b);
+    return b;
+  });
+  if (!bad) nextBad.disabled = true;
+  document.body.append(el('footer', {}, el('div', {class: 'controls'}, prev, play, next, nextEv, nextBad, where), ticks));
+
+  function label(n) {
+    const r = R[n];
+    const what = r.events.length ? r.events.map((e) => e.msg ?? '?').join(', ') : 'no events before it';
+    return 'Screen ' + (n + 1) + (what ? ': ' + what : '') + (r.problem ? ' (differs)' : r.restyled ? ' (another stylesheet)' : '');
+  }
+  function doc(r) {
+    const theme = String(r.theme).replace(/[^a-z-]/gi, '');
+    return '<!doctype html><html data-theme="' + theme + '"><head><meta charset="utf-8"><style>' + D.styles[r.style] + '</style></head><body><main id="root">' + r.html + '</main></body></html>';
+  }
+  function list(items, empty) {
+    return items.length ? el('ul', {}, ...items) : el('p', {class: 'none', text: empty});
+  }
+  let i = 0, timer = null, shown = -1;
+  function go(n) {
+    i = Math.max(0, Math.min(R.length - 1, n));
+    const r = R[i];
+    if (shown < 0 || R[shown].html !== r.html || R[shown].style !== r.style || R[shown].theme !== r.theme) frame.srcdoc = doc(r);
+    if (shown >= 0) tick[shown].classList.remove('here');
+    tick[i].classList.add('here');
+    shown = i;
+    const verdict = r.problem ? el('div', {class: 'verdict bad', text: r.problem})
+      : r.restyled ? el('div', {class: 'verdict warn', text: 'The same screen as recorded, drawn with another stylesheet.'})
+      : r.undone ? el('div', {class: 'verdict warn', text: 'The view failed here, so the events before it were undone (as when recorded).'})
+      : el('div', {class: 'verdict ok', text: 'Matches the recording.'});
+    const events = r.events.map((e) => el('li', {}, el('code', {text: (e.msg ?? '?') + (e.value === undefined || e.value === null ? '' : ' ' + short(e.value))})));
+    const reads = r.calls.flatMap((c) => c.reads.map((t) => el('li', {}, el('code', {class: t.ok ? '' : 'err', text: t.fn + (t.ok ? '' : ' (failed)')}), ' ', el('span', {class: 'call', text: 'in ' + c.call}))));
+    side.replaceChildren(
+      el('h2', {text: 'Screen ' + (i + 1) + ' of ' + R.length}), verdict,
+      el('h3', {text: 'Events'}), list(events, 'None since the screen before.'),
+      el('h3', {text: 'Read from the world'}), list(reads, 'Nothing: these steps used no clock, file, network or process.'),
+      ...(i === 0 && D.startup.length ? [el('h3', {text: 'Before the app started'}), el('div', {class: 'verdict bad', text: D.startup.join('; ')})] : []));
+    where.textContent = (i + 1) + ' / ' + R.length;
+    prev.disabled = i === 0;
+    next.disabled = i === R.length - 1;
+    history.replaceState(null, '', '#screen=' + (i + 1));
+  }
+  const seek = (from, test) => { for (let n = from + 1; n < R.length; n++) if (test(R[n])) return go(n); };
+  const stop = () => { clearInterval(timer); timer = null; play.textContent = 'Play'; };
+  const toggle = () => {
+    if (timer) return stop();
+    if (i === R.length - 1) go(0);
+    play.textContent = 'Pause';
+    timer = setInterval(() => (i === R.length - 1 ? stop() : go(i + 1)), 250);
+  };
+  prev.onclick = () => { stop(); go(i - 1); };
+  next.onclick = () => { stop(); go(i + 1); };
+  nextEv.onclick = () => { stop(); seek(i, (r) => r.events.length > 0); };
+  nextBad.onclick = () => { stop(); seek(i, (r) => r.problem || r.restyled); };
+  play.onclick = toggle;
+  addEventListener('keydown', (e) => {
+    if (e.target.closest && e.target.closest('input, textarea')) return;
+    const k = e.key;
+    if (k === 'ArrowLeft') { stop(); go(i - 1); }
+    else if (k === 'ArrowRight') { stop(); go(i + 1); }
+    else if (k === 'Home') { stop(); go(0); }
+    else if (k === 'End') { stop(); go(R.length - 1); }
+    else if (k === ' ' && e.target === document.body) toggle();
+    else if (k === 'e' || k === 'E') { stop(); seek(i, (r) => r.events.length > 0); }
+    else if (k === 'd' || k === 'D') { stop(); seek(i, (r) => r.problem || r.restyled); }
+    else return;
+    e.preventDefault();
+  });
+  // A link can point at a screen, numbered as the replay names it (`#screen=40` is "screen #40");
+  // otherwise the page opens at the first difference, if any.
+  const m = /screen=(\d+)/.exec(location.hash);
+  const first = R.findIndex((r) => r.problem || r.restyled);
+  go(m ? Number(m[1]) - 1 : first >= 0 ? first : 0);
+})();
+"""
+
 # --- The black box (ADR 0063 D2). ------------------------------------------------------------
 #
 # `HELIX_RECORD=session.jsonl helix run app.helix` records the session: every event that reaches
@@ -3363,17 +3765,64 @@ fn step(spec, model, ev) = do {
 # the tape answers instead — so the session reproduces exactly, on any machine and engine, and
 # the replay says whether every screen came out the same.
 
-# One screen as a hash, the way it is recorded and compared.
-fn screen_hash(tree) = sha256(render(tree))
+# One screen as the black box records it: `tree`, the hash of what the view drew and its theme,
+# which is the screen's identity; `style`, the hash of the stylesheet it was drawn with, recorded
+# and compared on its own; and `screen`, the hash of all three, which is what Helix wrote before
+# the two were split and what an older Helix compares, so a session recorded here still replays
+# there. A replay of a session that has `tree` compares the screens by it and reports a changed
+# stylesheet as just that; one recorded before (only `screen`) is compared as it always was.
+# The hash of a stylesheet, wherever one is named by it: a frame's `css_hash`/`util_hash`, the
+# page's `<style data-hash>`, and the black box's `style`. One function, so a recorded screen's
+# `style` is the `css_hash` of the frame that showed it (docs/frames.md, "Stylesheets").
+fn sheet_hash(css) = sha256(css)
+
+fn screen_of(spec, tree, model, last_design) = do {
+  html = render(tree)
+  theme = theme_of(spec, model)
+  css = css_with(spec, design_of(spec, model, last_design))
+  {screen: sha256("{html}\n{theme}\n{css}"), tree: sha256("{html}\n{theme}"), style: sheet_hash(css)}
+}
+
+# Whether a replayed screen `h` (a `screen_of`, or the text of a view that failed) is the
+# recorded one `e`: by its tree and theme when the session recorded them apart, else (a session
+# from before) by the hash of everything, as it always was compared.
+fn same_screen(h, e) = if type_of(h) != "Record" then h == e.get("screen") else if e.get("tree").is_missing() then h.screen == e.get("screen") else h.tree == e.tree
+# Whether it was drawn with another stylesheet than the recorded one — known only for a session
+# that recorded the stylesheet apart.
+fn restyled(h, e) = type_of(h) == "Record" and not e.get("tree").is_missing() and h.style != (e.get("style") ?? "")
+
+# Whether this run is the program that was recorded: the same sources (std.ui included) and
+# command line. The same program is a reproduction, and every screen must match. Another one
+# is a test of that change against a real session; both are legitimate, and the replay says
+# which it is.
+fn same_program(recorded, now) = if recorded.is_missing() or now.is_missing() then "" else if recorded.get("sha256") == now.get("sha256") and recorded.get("args") == now.get("args") then "this is the program that was recorded" else do {
+  helix = if recorded.get("helix") == now.get("helix") then "" else "; Helix {recorded.get("helix")} recorded it and this is Helix {now.get("helix")}"
+  args = if recorded.get("args") == now.get("args") then "" else "; it was recorded with the arguments {recorded.get("args").to_json()}"
+  "this is not the program that was recorded, so the session tests the change{helix}{args}"
+}
 
 # Play a recorded session through this app's `update` and `view`, and report.
+#
+# `helix replay … --view page.html` also writes the session viewer: one self-contained file
+# with every screen as replayed, the events before it, what they read, and whether it matched.
+# `helix replay … --accept` makes this program's screens the recorded ones (see `accepted`).
 fn replay_session(spec) = do {
+  # The app's startup (its `main`, before `ui.app`) was answered from the tape; end it here.
+  started = session_tape("started")
+  options = session_tape("options")
   entries = session_tape("entries")
   starts = entries.filter((e) => e.kind == "start")
   first = if starts.count() == 0 then missing else starts[0]
   recorded_init = if first.is_missing() then missing else first.get("init")
   init = recorded_init ?? spec.init
-  out = range(0, entries.count()).reduce({model: init, events: 0, screens: 0, same: 0, diverged: missing, errors: 0, reproduced: 0}, (st, i) => do {
+  recorded_program = if first.is_missing() then missing else first.get("program")
+  replayed_program = session_tape("program")
+  which = same_program(recorded_program, replayed_program)
+  noted = if which == "" then false else print("note: {which}")
+  before = if started then missing else "the app's startup, before `ui.app` ({session_tape("diverged")})"
+  viewing = options.view
+  blank = {model: init, design: missing, events: 0, screens: 0, same: 0, restyled: 0, restyled_at: missing, diverged: before, fits: before.is_missing(), errors: 0, reproduced: 0, pending: [], reads: [], shots: [], styles: [], hashes: []}
+  out = range(0, entries.count()).reduce(blank, (st, i) => do {
     e = entries[i]
     match e.kind {
       "event" => do {
@@ -3383,30 +3832,99 @@ fn replay_session(spec) = do {
         n = st.events + 1
         was = e.get("error")
         logged = if r.ok then false else elog("event #{n} {e.event.to_json()}: update raised: {r.error}")
-        {...st, model: if r.ok then r.value else st.model, events: n, errors: st.errors + (if r.ok then 0 else 1), reproduced: st.reproduced + (if not r.ok and not was.is_missing() then 1 else 0), diverged: if st.diverged.is_missing() and (r.ok != was.is_missing() or not clean) then "event #{n} {e.event.to_json()}" else st.diverged}
+        {...st, model: if r.ok then r.value else st.model, events: n, errors: st.errors + (if r.ok then 0 else 1), reproduced: st.reproduced + (if not r.ok and not was.is_missing() then 1 else 0), diverged: if st.diverged.is_missing() and (r.ok != was.is_missing() or not clean) then "event #{n} {e.event.to_json()}" else st.diverged, fits: st.fits and clean and r.ok == was.is_missing(), pending: st.pending.concat([e.event]), reads: st.reads.concat([{call: "update", reads: e.reads}])}
       },
       "view" => do {
         played = session_tape("play", i)
-        t = try (spec.view)(st.model)
+        t = drawn_of(spec, st.model)
         clean = session_tape("done")
-        h = if t.ok then screen_hash(t.value) else "view failed: {t.error}"
-        same = h == e.screen and clean
+        h = if t.ok then screen_of(spec, t.value, st.model, st.design) else t.error
+        same = same_screen(h, e) and clean
+        styled = restyled(h, e)
         k = st.screens + 1
-        {...st, screens: k, same: st.same + (if same then 1 else 0), diverged: if st.diverged.is_missing() and not same then "screen #{k} (after event #{st.events})" else st.diverged}
+        problem = if not clean then "it read something it did not read when recorded" else if same then "" else "this screen differs from the recorded one"
+        shot = if viewing and t.ok then shot_of(spec, t.value, st, e, problem, styled) else {shots: st.shots, styles: st.styles}
+        {...st, design: design_of(spec, st.model, st.design), screens: k, same: st.same + (if same then 1 else 0), restyled: st.restyled + (if styled then 1 else 0), restyled_at: if st.restyled_at.is_missing() and styled then "screen #{k} (after event #{st.events})" else st.restyled_at, diverged: if st.diverged.is_missing() and not same then "screen #{k} (after event #{st.events})" else st.diverged, fits: st.fits and clean, hashes: st.hashes.concat([h]), pending: [], reads: [], shots: shot.shots, styles: shot.styles}
       },
       _ => st,
     }
   })
   errors = if out.errors == 0 then "" else ", update raised {out.errors} time{if out.errors == 1 then "" else "s"} ({out.reproduced} as recorded)"
-  print("replayed {out.events} event{if out.events == 1 then "" else "s"}: {out.same} of {out.screens} screens identical{errors}")
-  if out.diverged.is_missing() then out else raise("the replay differs from the recording, first at {out.diverged}", "the app's code changed since the session was recorded, or it reads something the tape does not hold: a method on a handle (`db.query`), or a value computed at the top level from a file.")
+  # A stylesheet that changed is its own outcome: the screens are the same screens, drawn
+  # with other CSS (std.ui's, the design's or the app's `style`).
+  styles = if out.restyled == 0 then "" else "; the stylesheet changed"
+  summary = "replayed {out.events} event{if out.events == 1 then "" else "s"}: {out.same} of {out.screens} screens identical{errors}{styles}"
+  print(summary)
+  # The first call the tape could not answer, when that is why: the app read something
+  # (another file, another URL) that was never read when it was recorded.
+  why = session_tape("diverged")
+  cause = if why.is_missing() then "" else ": {why}"
+  # The page is handed to the black box, which writes it where `--view` said: std.ui never
+  # writes a file, so no app is inferred to need permission to (ADR 0063 D3).
+  wrote = if viewing then do {
+    page = viewer_page(spec, which, recorded_program, replayed_program, summary, out, if before.is_missing() then [] else [before])
+    path = session_tape("viewer", page)
+    print("wrote the session viewer: {path}")
+  } else false
+  # A changed stylesheet fails the replay as a changed screen does, because it is a visible
+  # change: a gate that let it through would ship a restyle nobody looked at (a Helix upgrade
+  # changing std.ui's sheet, a design system's new tokens). It is named as what it is, and
+  # `--accept` takes it in one step.
+  if options.accept then accepted(out, why) else if not out.diverged.is_missing() then raise("the replay differs from the recording, first at {out.diverged}{cause}", "the app's code changed since the session was recorded, or it reads something the tape does not hold. If the new screens are intended, `helix replay … --accept` records them.") else if out.restyled > 0 then raise("the replay differs from the recording, first at {out.restyled_at}: only the stylesheet changed — all {out.screens} screens are otherwise identical", "the page's CSS (std.ui's, the design's or the app's `style`) is not what it was when the session was recorded. If the new look is intended, `helix replay … --accept` records it.") else out
 }
+
+# `helix replay … --accept`: the screens changed ON PURPOSE, so make this program's screens the
+# recorded ones, as a snapshot test is updated. Only the screens (and which program drew them):
+# the events are what the person did and the tape is what the world answered, and neither is
+# this program's to rewrite. So a session whose inputs went another way, or whose `update` now
+# fails where it did not (or the reverse), cannot be accepted: it has to be recorded again.
+fn accepted(out, why) = if not out.fits or not why.is_missing() then raise("cannot accept this session: the app no longer reads what it read when recorded, or `update` now fails differently{if why.is_missing() then "" else " ({why})"}", "record the session again with HELIX_RECORD") else if out.same == out.screens and out.restyled == 0 then do {
+  said = print("accept: nothing to change, every screen already matches ({out.screens} screens)")
+  out
+} else do {
+  written = session_tape("accept", out.hashes)
+  said = if out.same == out.screens then print("accepted: the stylesheet changed; all {out.screens} screens are otherwise identical and now record this program's stylesheet") else print("accepted: {out.screens - out.same} of {out.screens} screens now record this program's")
+  out
+}
+
+# --- The session viewer ----------------------------------------------------------------------
+#
+# ONE self-contained file: every screen as replayed, the events before it, what they read from
+# the world, and whether it matched. It is what a bug report links to: open it anywhere, with
+# no Helix, server or network. Screens are shown in sandboxed frames (no scripts run), so an
+# app's content cannot act; stylesheets are stored once each and referenced by index.
+
+fn shot_of(spec, tree, st, e, problem, restyled = false) = do {
+  css = "{css_with(spec, design_of(spec, st.model, st.design))}{utility_css(view_classes(tree))}"
+  at = st.styles.index_of(css)
+  styles = if at.is_missing() then st.styles.concat([css]) else st.styles
+  reads = st.reads.concat([{call: "view", reads: e.reads}])
+  shot = {events: st.pending, calls: reads, problem: problem, restyled: restyled, undone: false, drew: true, html: render(tree), style: at ?? (styles.count() - 1), theme: theme_of(spec, st.model)}
+  {shots: st.shots.concat([shot]), styles: styles}
+}
+
+fn viewer_page(spec, which, recorded, replayed, summary, out, startup) = do {
+  same = if recorded.is_missing() or replayed.is_missing() then missing else recorded.get("sha256") == replayed.get("sha256")
+  data = {app: "{spec.title}", summary: summary, ok: out.diverged.is_missing() and out.restyled == 0, restyled: out.diverged.is_missing() and out.restyled > 0, startup: startup, same: same, recorded: recorded, replayed: replayed, styles: out.styles, rounds: out.shots}
+  # `<` never appears raw inside the script, so no string in the data can close it.
+  json = data.to_json().replace("<", "\\u003c")
+  title = html_escape("{spec.title} · session")
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title><style>{VIEWER_CSS}</style></head><body><script id=\"session\" type=\"application/json\">{json}</script><script>{VIEWER_JS}</script></body></html>"
+}
+
+# The version of the frame protocol (docs/frames.md, ADR 0069 D1), on every frame. A new top-
+# level field keeps it; a new operation, a field that changes meaning or one that goes is the
+# next version — and the page script's `FRAME_V`, and the checker in `tests/frames/check.rs`,
+# move with it.
+FRAME_VERSION = 1
 
 # A frame is the patch operations that bring a client's page up to date, and the theme.
 # JSON, because an SSE `data:` line cannot carry raw newlines.
+# A stylesheet rides with its SHA-256 (`css_hash`, `util_hash`), so a renderer that already has
+# that sheet — the page loaded with it, or an earlier frame sent it — skips re-reading it.
 fn frame(ops, theme, rt, restyled, acks = [], util = missing) = do {
-  f0 = if restyled then {ops: ops, theme: theme, css: rt.css, effects: rt.design.effects} else {ops: ops, theme: theme}
-  f = if util.is_missing() then f0 else {...f0, util: util}
+  f0 = if restyled then {v: FRAME_VERSION, ops: ops, theme: theme, css: rt.css, css_hash: sheet_hash(rt.css), effects: rt.design.effects} else {v: FRAME_VERSION, ops: ops, theme: theme}
+  f = if util.is_missing() then f0 else {...f0, util: util, util_hash: sheet_hash(util)}
   (if acks.count() == 0 then f else {...f, acks: acks}).to_json()
 }
 
@@ -3419,20 +3937,50 @@ fn with_classes(rt, tree) = do {
     known = fresh.reduce(rt.known, (d, c) => d.insert(c, true))
     css = utility_css(known.keys())
     # New names that are not utilities change nothing, and nothing is sent.
-    {rt: {...rt, known: known, util: css}, util: if css == rt.util then missing else css}
+    {rt: unset_tokens({...rt, known: known, util: css}, css), util: if css == rt.util then missing else css}
   }
 }
+
+# Under `stylesheet: "none"` the design's tokens are not on the page, but the utilities that
+# name them still read them: `bg-accent` is `var(--accent)`, and the app (or the design system
+# it is built on) defines `--accent`. One that nothing defines draws nothing, silently, so the
+# runtime says so once per name, the first time a page's utilities read it. Checked here and
+# not by `helix check --lint`: the definitions are usually in another module's string (the
+# library's CSS, passed as `style:`), and only the running app has the stylesheet in hand.
+fn unset_tokens(rt, util) = if (rt.get("sheet") ?? "full") != "none" then rt else do {
+  said = rt.get("unset") ?? []
+  read = util.re_find_all("""var\(--[a-z0-9-]+\)""").map((v) => v.replace("var(", "").replace(")", ""))
+  fresh = read.reduce([], (acc, n) => if acc.contains(n) or said.contains(n) or rt.css.contains("{n}:") or util.contains("{n}:") then acc else acc.concat([n]))
+  # The first page's are said after the app's link (`unset_said`), which a supervisor reads first.
+  logged = if fresh.count() == 0 or (rt.get("quiet") ?? false) then false else elog(unset_note(fresh))
+  {...rt, unset: said.concat(fresh)}
+}
+fn unset_note(names) = "stylesheet: \"none\": this page's utilities read {names.map((n) => "`{n}`").join(", ")}, which no stylesheet on it defines; define {if names.count() == 1 then "it" else "them"} in `style:`, or take std.ui's tokens with stylesheet: \"tokens\""
+fn unset_said(rt) = if (rt.get("unset") ?? []).count() == 0 then false else elog(unset_note(rt.unset))
 
 # A subscriber's FIRST frame carries the whole page around the view too — the stylesheet, the
 # title, and which client built it — because after a hot reload all three may have changed
 # and the page was loaded by the program before. A client older than this runtime reloads.
-fn first_frame(ops, theme, rt) = {ops: ops, theme: theme, css: rt.css, util: rt.util, effects: rt.design.effects, title: rt.title, client: rt.client}.to_json()
+# It also acknowledges the events of the round it was made in, as every other subscriber's
+# frame of that round does: "the first frame after `update` took an event lists its `seq`"
+# holds for a page that subscribed in the same round (a reconnect, a second tab) too.
+fn first_frame(ops, theme, rt, acks = []) = do {
+  # Both sheets are SENT on every first frame, hashes and all, though the subscriber may hold
+  # them already: a first frame is the whole of what a renderer needs, whatever it kept or lost
+  # (a page loaded by the previous run of a hot reload, a native renderer started again), and
+  # the hash is what spares it the work of reading a sheet it has (docs/frames.md).
+  f = {v: FRAME_VERSION, ops: ops, theme: theme, css: rt.css, css_hash: sheet_hash(rt.css), util: rt.util, util_hash: sheet_hash(rt.util), effects: rt.design.effects, title: rt.title, client: rt.client}
+  (if acks.count() == 0 then f else {...f, acks: acks}).to_json()
+}
 
 # `tree` is the view every current subscriber is showing. A change sends them its diff — and
 # nothing at all when the diff is empty, as a timer whose `update` changed nothing leaves it; a
 # client that has just subscribed gets the whole tree instead (`view_diff(missing, tree)`).
 fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
-  ready = l.wait(conns, sleep_ms(timers, clock_monotonic()))
+  # The streams are waited on too: one whose reader was slower than a frame keeps the rest of
+  # it in a backlog, which `wait` writes as soon as the reader makes room — without it, an idle
+  # app's last frame stayed half-delivered until it sent another.
+  ready = l.wait(conns.concat(streams), sleep_ms(timers, clock_monotonic()))
   fresh = l.accept_poll()
   live = if fresh.is_missing() then conns else conns.concat([fresh])
   st = live.reduce({model: model, rt: rt, keep: [], streams: [], changed: false, acks: []}, (s, c) => handle(spec, s, c))
@@ -3444,9 +3992,9 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
   # model goes back to what the screen shows — and the error is logged; the screen stays
   # consistent with the model, and the next event starts from there.
   began = if changed_now and TAPE == "record" then session_tape("begin") else ()
-  drawn = if changed_now then try (spec.view)(ticked) else {ok: true, value: tree}
-  taped = if changed_now and TAPE == "record" then session_tape("view", if drawn.ok then screen_hash(drawn.value) else "view failed: {drawn.error}") else ()
-  logged_view = if drawn.ok then false else elog("view failed: {drawn.error}; the events that led to it were undone")
+  drawn = if changed_now then drawn_of(spec, ticked) else {ok: true, value: tree}
+  taped = if changed_now and TAPE == "record" then session_tape("view", if drawn.ok then screen_of(spec, drawn.value, ticked, st.rt.design) else drawn.error) else ()
+  logged_view = if drawn.ok then false else elog("{drawn.error}; the events that led to it were undone")
   ticked = if drawn.ok then ticked else model
   changed = changed_now and drawn.ok
   next = if changed then drawn.value else tree
@@ -3463,7 +4011,7 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
     streams.filter((s) => s.send(f))
   }
   first = if st.streams.count() == 0 then [] else do {
-    f = first_frame(view_diff(missing, next), theme, rt2)
+    f = first_frame(view_diff(missing, next), theme, rt2, st.acks)
     st.streams.filter((s) => s.send(f))
   }
   later = schedule(timers.map((x) => if x.due <= t then advance(x, t) else x), subs_of(spec, ticked), t)
@@ -3522,10 +4070,14 @@ fn adopt(spec, kept) = if kept.is_missing() then spec.init else do {
 # Run an app: `spec` is a record — `title`, `init` (the first model), `update: (model, event) =>
 # model`, `view: (model) => tree`, and optionally `theme: (m) => "dark" | "light"`, `design:` (a
 # `ui.design(…)`, or a function of the model returning one), `subscriptions: (m) => [ui.every(ms,
-# msg), ui.after(ms, msg)]`, `style:` (extra CSS), `port` (8080; the next free one if taken),
-# `open: true` (open the browser), `window: true` (a native window where the build has one). It
-# prints its link and serves until stopped. Test it with `ui.replay(spec, events)`.
-export fn app(spec) = if TAPE == "replay" then replay_session(spec) else do {
+# msg), ui.after(ms, msg), ui.environment(msg)]`, `style:` (extra CSS, unlayered, after std.ui's),
+# `stylesheet: "full" | "tokens" | "none"` (how much of std.ui's own CSS the page gets: all of it,
+# its custom properties only, or only what the page's script needs — for a design system that
+# brings its own look), `port` (8080; the next free one if taken), `open: true` (open the
+# browser), `window: true` (a native window where the build has one). It prints its link and
+# serves until stopped. Test it with `ui.replay(spec, events)`. An unknown `stylesheet:` is
+# refused here, before a port opens or a session replays.
+export fn app(spec) = if stylesheet_of(spec) != "" and TAPE == "replay" then replay_session(spec) else do {
   recording = if TAPE == "record" then session_tape("start", {app: "{spec.title}", init: spec.init}) else false
   generation = dev_generation()
   win = spec.get("window")
@@ -3542,6 +4094,7 @@ export fn app(spec) = if TAPE == "replay" then replay_session(spec) else do {
   if local.is_missing() and built_app() then raise("{spec.title} needs a display to open its window", "a built app runs in its own window; run it in a desktop session.") else if local.is_missing() then serve_tcp(spec, windowed, generation) else do {
     logged = elog("{spec.title} is open in its own window (no port)")
     rt = runtime(spec, 0, generation)
+    noted = unset_said(rt)
     serve(local, spec, {...rt, transport: "window"}, spec.init, (spec.view)(spec.init), [], [], schedule([], subs_of(spec, spec.init), clock_monotonic()))
   }
 }
@@ -3549,8 +4102,10 @@ export fn app(spec) = if TAPE == "replay" then replay_session(spec) else do {
 # What every page of this run shares: the session, the design and its stylesheet, the client.
 fn runtime(spec, port, generation) = do {
   d0 = design_of(spec, spec.init, missing)
-  rt0 = {...session(port), dev: not generation.is_missing(), design: d0, css: css_with(spec, d0), title: "{spec.title}", client: sha256(CLIENT), known: {"": true}, util: ""}
-  with_classes(rt0, (spec.view)(spec.init)).rt
+  rt0 = {...session(port), dev: not generation.is_missing(), design: d0, css: css_with(spec, d0), title: "{spec.title}", client: sha256(CLIENT), known: {"": true}, util: "", sheet: stylesheet_of(spec), quiet: true}
+  t = theme_got(spec, spec.init)
+  checked = if t.ok then true else raise(t.error, "`theme: (m) => if m.dark then \"dark\" else \"light\"`")
+  {...with_classes(rt0, (spec.view)(spec.init)).rt, quiet: false}
 }
 
 # Served on 127.0.0.1 to a browser, behind the session (see "The session").
@@ -3565,6 +4120,7 @@ fn serve_tcp(spec, windowed, generation) = do {
   url = "http://127.0.0.1:{port}/?token={rt.token}"
   # Under `--watch` the supervisor reads this line and shows the link once, on the first start.
   logged = elog("{spec.title} on {url}")
+  noted = unset_said(rt)
   # A window that could not open (no `desktop` build, no display) leaves the browser: `window:
   # true` opens it there, as `open: true` does. Under `--watch` it opens once, not per reload.
   wants_open = if spec.get("open").is_missing() then false else spec.open

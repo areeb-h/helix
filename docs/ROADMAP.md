@@ -1,5 +1,8 @@
 # Helix Roadmap
 
+> **Historical record — written 2026-08-23, last revised 2026-09-07.** Kept for its reasoning; it is not
+> kept current. See [docs/STATE.md](STATE.md) and the [ADRs](adr/README.md) for the current state.
+
 Objective: provide a scientific programming language purpose-built for research
 workflows.
 
@@ -175,7 +178,7 @@ Lexer → parser → AST → tree-walking interpreter.
 - [ ] `Maybe`/`Int?` nullable tracking (deferred from ADR-0001 — checker uses a
       bottom `Missing` type for now).
 - [x] **Module system + imports** — see [Phase 7](#phase-7--adoption--ecosystem).
-- [ ] Package manager — see [Phase 7](#phase-7--adoption--ecosystem).
+- [x] Package manager — see [Phase 7](#phase-7--adoption--ecosystem). *(2026-11-28: done: `helix.toml`, `helix add`/`sync`/`verify`, a hash-pinned `helix.lock`, path and https dependencies, workspaces; no registry.)*
 
 ## Phase 3 — DataFrame engine (lazy core shipped)
 - [x] Back DataFrames with **latest Polars (0.54)** on **Rust 1.96 / edition
@@ -209,7 +212,7 @@ Lexer → parser → AST → tree-walking interpreter.
 - [ ] Streaming engine toggle for true out-of-core reads on large files.
 - [ ] `head`-preview on print so printing a large frame does not materialize it fully.
 - [ ] **Cross-statement caching** — reusing a DataFrame binding re-scans the file.
-- [ ] Additional IO: Arrow IPC, JSON, FASTA. (`write_csv` shipped, both backends.)
+- [~] Additional IO: Arrow IPC, JSON, FASTA. (`write_csv` shipped, both backends.) *(2026-11-28: JSON (`read_json`/`write_json`) and FASTA/FASTQ (`read_fasta`/`write_fasta`, `read_fastq`/`write_fastq`) ship; Arrow IPC does not.)*
 - [ ] DataFrame `missing` as the Arrow validity bitmap (unified with ADR 0001).
 - [x] Derived columns (`df.with({bmi: @weight / @height})`) and joins
       (`df.join(other, @key)`, inner/left/right/outer; keys validated eagerly).
@@ -236,7 +239,7 @@ Lexer → parser → AST → tree-walking interpreter.
 - [x] `**` power operator (right-assoc, Int-preserving), constants pi/e/inf.
 - [x] Interpreter perf: `rustc-hash` env, edition-2024, deps optimized in dev.
 - [ ] Complex numbers as a first-class type (`2 + 3i`), if demand warrants.
-- [ ] Parallel array combinators (rayon `map`/`filter`/`reduce`) for large arrays.
+- [x] Parallel array combinators (rayon `map`/`filter`/`reduce`) for large arrays. *(2026-11-28: done — `map` and `filter` over large arrays run on rayon, capped by `HELIX_THREADS`; float reductions stay sequential so the answer never depends on the thread count.)*
 
 ## Phase 3.6 — Statistics core (descriptive, bivariate, inferential shipped)
 The "R-for-statistics" surface (`src/stats.rs`). Descriptive statistics are
@@ -404,7 +407,7 @@ path for scalar and control-flow code (single-threaded, AST re-traversal,
       - first-class lambdas (stored and passed as values) via closures, the final
         and rarest piece.
       Each step removes tree-walker fallback for more programs and is parity-tested.
-- [ ] Stage 2 — **rayon-parallel** array combinators for large in-memory arrays.
+- [x] Stage 2 — **rayon-parallel** array combinators for large in-memory arrays. *(2026-11-28: done; see Phase 3.5's entry above.)*
 - [x] **Stage 3 — Cranelift JIT, first iteration** (`src/jit.rs`). Compiles the
       integer-recursion core (`+`/`-`/`*`, `if` with comparison, `let`, calls to
       other eligible functions, ≤4 params) to **native machine code**; the VM calls
@@ -1243,25 +1246,26 @@ motivates this phase.
       one-liner: downloads a prebuilt binary, falls back to a source build) plus
       **`.github/workflows/release.yml`** (cross-builds the self-contained core for
       Linux/macOS/Windows on a tag). Prepared; prebuilt downloads activate once the
-      repo is on GitHub.
+      repo is on GitHub. *(2026-11-28: active since v0.1.1: both installers download a release and verify its `SHA256SUMS`.)*
 - [x] **Appliance profile** ([ADR 0032](adr/0032-appliance-profile.md); steps 1, 2
       and 4 implemented in v0.4.0) — `dataframes`, `bio` and `jit` are cargo
       features (default-on; bytecode is identical with the JIT gate on or off), so
       the `appliance` profile (http, mimalloc, native-df) builds a ~9.3 MB stripped
       gate binary against ~76 MB full. The tensor gate is deliberately not taken.
 - [x] **glibc floor 2.35 with musl auto-fallback** in `install.sh` (v0.4.0).
-- [ ] Package-manager presence (Homebrew, Scoop/winget, `cargo binstall`); a
-      Windows `install.ps1`. The differentiator: **managed Python for interop**
+- [~] Package-manager presence (Homebrew, Scoop/winget, `cargo binstall`); a
+      Windows `install.ps1`. *(2026-11-28: `install.ps1` ships; no Homebrew, Scoop, winget or binstall presence yet.)* The differentiator: **managed Python for interop**
       (uv-style) so interop operates reliably and reproducibly.
 
 ### Packaging, tooling, trust
-- [ ] **Package manager and lockfile** — the distribution half of modules (path/git
+- [x] **Package manager and lockfile** *(2026-11-28: done, see Phase 2/5's entry; no registry)* — the distribution half of modules (path/git
       dependencies buildable locally; a registry requires hosting). The Python
       environment should be pinned here as well (related to the bundled-CPython work).
 - [ ] **Jupyter kernel** — to support scientists in their existing environment.
 - [~] **Error handling.** `try EXPR` -> `{ok, value, error, help}` is implemented (runs on
       the tree-walker). Remaining: a `Result` + `?` form
       ([ADR 0004](adr/0004-functions-errors-mutability.md)), VM support, and
+      *(2026-11-28: VM support is done — `Op::TryBegin`/`TryOk`/`TryErr`; the rest stands.)*
       catching it across the Python-interop boundary (recoverable Python errors).
 - [ ] **Semantics freeze and compatibility policy**, and a reproducible CI benchmark.
 
@@ -1673,7 +1677,7 @@ motivates this phase.
       no capture, the function compiles by the ordinary path, and the case proved nothing.
       A decline case must READ the global it names.
 
-- [ ] **What the loop findings mean for `for`/`while` SYNTAX.** Recorded because the
+- [~] **What the loop findings mean for `for`/`while` SYNTAX.** *(2026-11-28: `for` and `+=` ship as notation for a fold, [ADR 0066](adr/0066-for-loops.md) phase 1; `while` is still a design.)* Recorded because the
       question will come up again. The capability exists and is fast: 5e8 iterations in
       0.11s (0.22 ns/iter, ~1 cycle), and Collatz — nested, data-dependent exit, the
       archetypal `while` — runs 70x faster than the VM. `mut` already ships (ADR 0004);

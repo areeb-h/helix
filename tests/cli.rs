@@ -450,6 +450,90 @@ fn event_loop_server_serves_keepalive() {
 }
 
 #[test]
+fn event_loop_server_closes_when_the_client_asks() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    // The event-loop server used to keep EVERY connection open after replying. HTTP/1.0
+    // closes after each reply unless the client sends `Connection: keep-alive`, and any
+    // version may send `Connection: close`; a client reading to end-of-stream (1.0's
+    // framing) then waited for its own timeout. Each case below reads to end-of-stream,
+    // which only returns promptly if the server closed.
+    let dir = std::env::temp_dir();
+    let src = dir.join("helix_evclose.helix");
+    std::fs::write(
+        &src,
+        "fn evloop(l, conns) = do {\n\
+           ready = l.wait(conns, 50)\n\
+           fresh = l.accept_poll()\n\
+           live = if fresh.is_missing() then conns else conns.concat([fresh])\n\
+           active = live.filter(c => do {\n\
+             req = c.poll_request()\n\
+             if req.is_missing() then c.is_open() else do {\n\
+               sent = c.respond({ status: 200, text: req.path })\n\
+               c.is_open()\n\
+             }\n\
+           })\n\
+           evloop(l, active)\n\
+         }\n\
+         evloop(listen(18234), [])\n",
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_helix"))
+        .arg(&src)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn the event-loop server");
+    let connect = || {
+        for _ in 0..100 {
+            if let Ok(s) = TcpStream::connect("127.0.0.1:18234") {
+                s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("event-loop server never started listening on 18234");
+    };
+    // Send one request and read until the server closes; how long that took, and the reply.
+    let until_closed = |req: &[u8]| {
+        let mut s = connect();
+        s.write_all(req).unwrap();
+        let t = Instant::now();
+        let mut out = String::new();
+        let closed = s.read_to_string(&mut out).is_ok();
+        (closed, t.elapsed(), out)
+    };
+
+    let plain_10 = until_closed(b"GET /a HTTP/1.0\r\nHost: x\r\n\r\n");
+    let close_11 = until_closed(b"GET /b HTTP/1.1\r\nHost: x\r\nConnection: Close\r\n\r\n");
+    let listed = until_closed(b"GET /c HTTP/1.1\r\nHost: x\r\nConnection: TE, close\r\n\r\n");
+
+    // HTTP/1.0 that ASKS for keep-alive gets it: two requests on one connection.
+    let mut s = connect();
+    s.write_all(b"GET /d HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /e HTTP/1.0\r\n\r\n").unwrap();
+    let mut both = String::new();
+    let ka_closed = s.read_to_string(&mut both).is_ok();
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&src);
+
+    for (name, (closed, took, out), path) in
+        [("HTTP/1.0", plain_10, "/a"), ("Connection: Close", close_11, "/b"), ("TE, close", listed, "/c")]
+    {
+        assert!(closed && took < Duration::from_secs(2), "{name}: not closed promptly ({took:?}):\n{out}");
+        assert!(out.contains("200 OK") && out.ends_with(path), "{name}: reply:\n{out}");
+        assert!(out.contains("Connection: close"), "{name}: should announce the close:\n{out}");
+    }
+    // The first reply is keep-alive, the second (a plain 1.0 request) closes.
+    assert!(ka_closed, "the 1.0 keep-alive connection should close after its plain 1.0 request");
+    assert!(both.contains("Connection: keep-alive") && both.contains("/d"), "{both}");
+    assert!(both.ends_with("/e") && both.matches("200 OK").count() == 2, "{both}");
+}
+
+#[test]
 fn http_server_sends_custom_headers_and_redirects() {
     use std::io::Read;
     use std::net::TcpStream;
@@ -1119,7 +1203,7 @@ fn count_cannot_answer_for_a_csv_it_cannot_read() {
 fn foreign_syntax_gets_the_hint_it_actually_needs() {
     // (program, a phrase the help must contain)
     let cases = [
-        ("xs = [1, 2, 3]\nfor x in xs:\n    print(x)", "no `for` loop"),
+        ("xs = [1, 2, 3]\nfor x in xs:\n    print(x)", "goes in braces, not after a colon"),
         ("i = 0\nwhile i < 3:\n    print(i)", "no `while`"),
         ("def f(x):\n    return x + 1", "fn name(a, b) = expression"),
         ("f = lambda x: x + 1", "a lambda is `x => x + 1`"),
@@ -4809,6 +4893,10 @@ fn the_file_manager_asks_the_disk_again_before_it_acts() {
         let body = format!("{{\"msg\":\"{msg}\",\"value\":{value}}}");
         let r = ask(format!("POST /event HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\n{cookie}Content-Length: {}\r\n\r\n{body}", body.len()));
         assert!(r.starts_with("HTTP/1.1 204"), "{body}: {r}");
+        // 204 means the event was ACCEPTED; it is applied when the round ends. A request on a
+        // new connection is served in a later round, so this page is drawn after the event
+        // took effect: a sync point, before the test looks at the disk.
+        let _ = ask(format!("GET / HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\n{cookie}\r\n"));
     };
     let page = || ask(format!("GET / HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\n{cookie}\r\n"));
     let names = |d: &std::path::Path| {
@@ -5005,6 +5093,983 @@ fn the_component_gallery_replays_identically_on_every_engine() {
     has(13, "<tr data-key=\"r994\" aria-rowindex=\"996\">");
     assert!(s[13].matches("<tr data-key=\"r").count() < 40);
     has(15, "<input id=\"dark\" role=\"switch\" data-change=\"theme\" type=\"checkbox\" name=\"dark\" checked=\"\">");
+}
+
+// --- The frame protocol (docs/frames.md, ADR 0069 D1). ------------------------------------------
+
+#[path = "frames/check.rs"]
+mod frames_check;
+
+/// An app served over its real wire and driven the way its page drives it: the link it printed
+/// traded for the session cookie, the page loaded, `/events` subscribed, and every event POSTed
+/// from the page's own origin. Nothing in the session is relaxed for the test.
+struct AppWire {
+    child: std::process::Child,
+    port: u16,
+    cookie: String,
+    page: String,
+    events: std::net::TcpStream,
+    buf: SseBuf,
+    log: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl Drop for AppWire {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A subscription's bytes as they arrive, read the way a renderer reads them: the response head,
+/// then SSE events. Each byte is searched once, so a frame of n bytes costs O(n) to read. (The
+/// first version searched the whole buffer again after every read — and for the head after the
+/// head was gone — which is O(n²): an unoptimised test binary took over a minute of its own CPU
+/// to read a 12 MB frame the app had long since delivered, and reported it as a stall.)
+struct SseBuf {
+    buf: Vec<u8>,
+    /// Whether the response head is still to come.
+    head: bool,
+    /// How much of `buf` is known to hold no separator.
+    seen: usize,
+}
+
+impl SseBuf {
+    fn new(head: bool) -> SseBuf {
+        SseBuf { buf: Vec::new(), head, seen: 0 }
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// The first `sep` in `buf` not yet searched, if any.
+    fn find(&mut self, sep: &[u8]) -> Option<usize> {
+        let from = self.seen.saturating_sub(sep.len() - 1);
+        match self.buf[from..].windows(sep.len()).position(|w| w == sep) {
+            Some(i) => Some(from + i),
+            None => {
+                self.seen = self.buf.len();
+                None
+            }
+        }
+    }
+
+    /// The response head, once it is whole.
+    fn head(&mut self) -> Option<String> {
+        if !self.head {
+            return None;
+        }
+        let h = self.find(b"\r\n\r\n")?;
+        let text = String::from_utf8_lossy(&self.buf[..h]).into_owned();
+        self.buf.drain(..h + 4);
+        self.seen = 0;
+        self.head = false;
+        Some(text)
+    }
+
+    /// The next complete SSE event (its `data:` lines joined), taken out.
+    fn event(&mut self) -> Option<String> {
+        if self.head {
+            return None;
+        }
+        let end = self.find(b"\n\n")?;
+        let event: Vec<u8> = self.buf.drain(..end + 2).collect();
+        self.seen = 0;
+        let text = String::from_utf8(event).expect("a frame is UTF-8");
+        let data: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+        Some(data.join("\n"))
+    }
+}
+
+/// What an app said on stderr, for a failure's message.
+fn said(log: &std::sync::Mutex<String>) -> String {
+    log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A request on a connection of its own, and the whole answer.
+fn wire_ask(port: u16, raw: &str) -> String {
+    use std::io::Read;
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the app has stopped");
+    s.set_read_timeout(Some(std::time::Duration::from_secs(120))).ok();
+    std::io::Write::write_all(&mut s, raw.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl AppWire {
+    fn start(args: &[&str], env: &[(&str, &str)]) -> AppWire {
+        use std::io::{BufRead, BufReader};
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_helix"));
+        cmd.current_dir(env!("CARGO_MANIFEST_DIR")).arg("run").args(args).stdout(Stdio::null()).stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("failed to spawn the app");
+        let mut lines = BufReader::new(child.stderr.take().unwrap());
+        let mut said = String::new();
+        let url = loop {
+            let mut line = String::new();
+            if lines.read_line(&mut line).unwrap_or(0) == 0 {
+                let _ = child.kill();
+                panic!("{args:?} {env:?} stopped before printing its link:\n{said}");
+            }
+            said.push_str(&line);
+            if let Some(u) = line.split_whitespace().find(|w| w.starts_with("http://127.0.0.1:") && w.contains("?token=")) {
+                break u.to_string();
+            }
+        };
+        // Whatever the app says after its link is kept for a failure's message, and read so a
+        // full pipe can never stall it.
+        let log = std::sync::Arc::new(std::sync::Mutex::new(said));
+        let sink = log.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while lines.read_line(&mut line).unwrap_or(0) > 0 {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push_str(&line);
+                line.clear();
+            }
+        });
+        let port: u16 = url["http://127.0.0.1:".len()..].split('/').next().unwrap().parse().unwrap();
+        let token = url.split("token=").nth(1).unwrap().to_string();
+        // The link trades its token for the cookie, and the page loads with it.
+        let traded = wire_ask(port, &format!("GET /?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        assert!(traded.starts_with("HTTP/1.1 303"), "{traded}");
+        let set = traded.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).expect("the session cookie");
+        let cookie = set.split(';').next().unwrap().to_string();
+        let page = wire_ask(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"));
+        assert!(page.starts_with("HTTP/1.1 200"), "{}", &page[..page.len().min(300)]);
+        let mut events = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the app has stopped");
+        let sub = format!("GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\n\r\n");
+        std::io::Write::write_all(&mut events, sub.as_bytes()).unwrap();
+        AppWire { child, port, cookie, page, events, buf: SseBuf::new(true), log }
+    }
+
+    fn ask(&self, raw: &str) -> String {
+        wire_ask(self.port, raw)
+    }
+
+    /// One event, as the page's `fetch('/event', …)` sends it. The 204 means it was taken; it is
+    /// applied, and its frame sent, in the same round of the app's loop.
+    fn post(&self, body: &str) {
+        let p = self.port;
+        let r = self.ask(&format!(
+            "POST /event HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\nOrigin: http://127.0.0.1:{p}\r\nSec-Fetch-Site: same-origin\r\n\
+             Content-Type: text/plain;charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.cookie,
+            body.len()
+        ));
+        assert!(r.starts_with("HTTP/1.1 204"), "{body}: {r}\n{}", said(&self.log));
+    }
+
+    /// Read `s` into `buf` until it holds a whole SSE event after the response head.
+    fn first_event(s: &mut std::net::TcpStream, buf: &mut SseBuf, log: &std::sync::Mutex<String>) -> String {
+        use std::io::Read;
+        s.set_read_timeout(Some(std::time::Duration::from_millis(200))).ok();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut chunk = [0u8; 65536];
+        loop {
+            if let Some(text) = buf.head() {
+                assert!(text.starts_with("HTTP/1.1 200") && text.contains("Content-Type: text/event-stream"), "{text}");
+            }
+            if let Some(first) = buf.event() {
+                return first;
+            }
+            assert!(std::time::Instant::now() < end, "no frame within two minutes\n{}", said(log));
+            match s.read(&mut chunk) {
+                Ok(0) => panic!("the subscription closed\n{}", said(log)),
+                Ok(n) => buf.extend(&chunk[..n]),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// The subscription's first frame: the whole screen.
+    fn subscribed(&mut self) -> String {
+        Self::first_event(&mut self.events, &mut self.buf, &self.log)
+    }
+
+    /// A NEW subscription's first frame — the app's screen as it now is — read and dropped. It
+    /// is sent in a later round of the loop than the event posted before it, so once it is here
+    /// every frame of that event is already on the main subscription's socket.
+    fn probe(&self) -> String {
+        let p = self.port;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", p)).expect("the app has stopped");
+        let sub = format!("GET /events HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\nAccept: text/event-stream\r\n\r\n", self.cookie);
+        std::io::Write::write_all(&mut s, sub.as_bytes()).unwrap();
+        Self::first_event(&mut s, &mut SseBuf::new(true), &self.log)
+    }
+
+    /// The frames waiting on the main subscription.
+    fn frames(&mut self) -> Vec<String> {
+        use std::io::Read;
+        self.events.set_nonblocking(true).unwrap();
+        let mut chunk = [0u8; 65536];
+        loop {
+            match self.events.read(&mut chunk) {
+                Ok(0) => panic!("the subscription closed\n{}", said(&self.log)),
+                Ok(n) => self.buf.extend(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        self.events.set_nonblocking(false).unwrap();
+        std::iter::from_fn(|| self.buf.event()).collect()
+    }
+}
+
+/// Everything the wire carried in one driven session.
+#[derive(PartialEq)]
+struct FrameSession {
+    /// The main subscription's frames, in order, from its first.
+    frames: Vec<String>,
+    /// How many of `frames` each event produced.
+    per_event: Vec<usize>,
+    /// After each event, a new subscriber's first frame: the screen the frames must have built.
+    probes: Vec<String>,
+    /// The `data-client` the page was served with.
+    client: String,
+}
+
+fn frame_session(args: &[&str], env: &[(&str, &str)], events: &[String]) -> FrameSession {
+    let mut w = AppWire::start(args, env);
+    let client = w.page.split("data-client=\"").nth(1).and_then(|s| s.split('"').next()).expect("the page names its client").to_string();
+    let mut frames = vec![w.subscribed()];
+    let (mut per_event, mut probes) = (Vec::new(), Vec::new());
+    for e in events {
+        w.post(e);
+        probes.push(w.probe());
+        let got = w.frames();
+        per_event.push(got.len());
+        frames.extend(got);
+    }
+    FrameSession { frames, per_event, probes, client }
+}
+
+/// Check a session against the spec: every frame in order through one mirror of the tree, and
+/// after each event the mirror must BE the app's screen (a new subscriber's whole tree).
+fn check_frame_session(app: &str, events: &[String], s: &FrameSession) {
+    use frames_check::Stream;
+    let mut main = Stream::new();
+    main.take(&s.frames[0]).unwrap_or_else(|e| panic!("{app}: {e}\n{}", s.frames[0]));
+    let first: serde_json::Value = serde_json::from_str(&s.frames[0]).unwrap();
+    assert_eq!(first["client"].as_str(), Some(s.client.as_str()), "{app}: the first frame names the client that served the page");
+    let mut at = 1;
+    for (i, e) in events.iter().enumerate() {
+        for f in &s.frames[at..at + s.per_event[i]] {
+            main.take(f).unwrap_or_else(|err| panic!("{app}, after event #{i} {e}: {err}"));
+        }
+        at += s.per_event[i];
+        let mut fresh = Stream::new();
+        fresh.take(&s.probes[i]).unwrap_or_else(|err| panic!("{app}, a subscriber after event #{i} {e}: {err}"));
+        let (built, shown) = (main.tree().unwrap(), fresh.tree().unwrap());
+        assert!(built.same(shown), "{app}: after event #{i} {e}, the frames built a tree that is not the app's screen\nbuilt: {built:?}\nshown: {shown:?}");
+    }
+}
+
+/// The same session on the three engines, byte for byte; returns the JIT's.
+fn frames_on_every_engine(app: &str, run: impl Fn(&[(&str, &str)]) -> FrameSession) -> FrameSession {
+    let jit = run(&[]);
+    for env in [&[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+        let other = run(env);
+        if other != jit {
+            let first = jit.frames.iter().zip(&other.frames).position(|(a, b)| a != b);
+            panic!(
+                "{app}: {env:?} sent other frames than the JIT: {} and {} frames, per event {:?} and {:?}; the first that differs is #{first:?}{}",
+                jit.frames.len(),
+                other.frames.len(),
+                jit.per_event,
+                other.per_event,
+                if jit.probes != other.probes { "; the screens differ too" } else { "" },
+            );
+        }
+    }
+    jit
+}
+
+fn event(v: serde_json::Value) -> String {
+    v.to_string()
+}
+
+/// What `the_frame_protocol_is_pinned_per_version` holds each version's accepted set to. A
+/// version, once pinned, is never re-pinned except to ADD a top-level field (see that test).
+const FRAME_PROTOCOL_PINS: &[(i64, &str)] = &[(1, "f9154cfc7525713ee131011a2f253e6f9539e0ffd02010924267fbf007ce2692")];
+
+/// The protocol's accepted set is one source (`tests/frames/check.rs`), pinned per version. A
+/// change to what a version accepts that does not come with a new version fails here, saying
+/// which change needs which step; and the runtime, the page script and `docs/frames.md` must
+/// all be at the newest version, with exactly its operations.
+#[test]
+fn the_frame_protocol_is_pinned_per_version() {
+    use frames_check::{VERSIONS, canonical, current, digest};
+    assert_eq!(FRAME_PROTOCOL_PINS.len(), VERSIONS.len(), "every version of the frame protocol is pinned, and only those");
+    for (spec, &(v, pin)) in VERSIONS.iter().zip(FRAME_PROTOCOL_PINS) {
+        assert_eq!(spec.v, v, "pins are in the order of VERSIONS");
+        let now = digest(spec);
+        assert!(
+            now == pin,
+            "what version {v} of the frame protocol accepts has changed, and its version has not.\n\
+             - If the change only ADDS a top-level frame field or a runtime hook, it is compatible (a consumer ignores fields \
+             it does not know, and leaves a hook it does not know inert): document it in docs/frames.md and re-pin version {v} \
+             to \"{now}\".\n\
+             - Anything else (a new kind of operation, an operation's fields, a field's type, presence or meaning, a removal) \
+             is version {next}: keep version {v} as it was, add version {next} to VERSIONS in tests/frames/check.rs, send it \
+             (FRAME_VERSION and the page script's FRAME_V in std/ui.helix), document it in docs/frames.md, and pin it.\n\
+             What version {v} accepts now:\n{}",
+            canonical(spec),
+            next = v + 1,
+        );
+    }
+    let v = current().v;
+    let ui = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/std/ui.helix")).unwrap();
+    assert!(ui.contains(&format!("\nFRAME_VERSION = {v}\n")), "the runtime sends version {v}");
+    assert!(ui.contains(&format!("const FRAME_V = {v};")), "the page script reads version {v}");
+    let ops = ui.split("const OPS = [").nth(1).and_then(|s| s.split("];").next()).expect("the page script lists the operations it knows");
+    let mut page: Vec<&str> = ops.split(',').map(|o| o.trim().trim_matches('\'')).collect();
+    let mut spec: Vec<&str> = current().ops.iter().map(|o| o.kind).collect();
+    page.sort();
+    spec.sort();
+    assert_eq!(page, spec, "the page script knows exactly the operations of version {v}");
+    let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/frames.md")).unwrap();
+    assert!(doc.contains(&format!("## Version {v}")), "docs/frames.md specifies version {v}");
+    for name in current().fields.iter().map(|f| f.name).chain(current().ops.iter().map(|o| o.kind)).chain(current().hooks.iter().copied()) {
+        assert!(doc.contains(&format!("`{name}`")), "docs/frames.md does not specify `{name}`");
+    }
+    // The runtime hooks are the whole of what the page script gives behaviour to: it honours
+    // every hook of the version, reads no other attribute but its own document's, and finds
+    // nothing by a class name but its own `hx-` ones — std.ui's classes are styling, and a view
+    // that is not std.ui's gets the same behaviour from the same documented attributes.
+    let client = ui.split("CLIENT = \"\"\"").nth(1).and_then(|c| c.split("\n\"\"\"").next()).expect("the page script");
+    let (read, classes) = page_script_reads(client);
+    for h in &read {
+        assert!(
+            current().hooks.contains(&h.as_str()) || frames_check::PAGE_OWN.contains(&h.as_str()),
+            "the page script reads `{h}`, which is not a runtime hook of version {v}: list it in VERSIONS' hooks \
+             (tests/frames/check.rs) and in docs/frames.md, and re-pin (a new hook is compatible within a version)"
+        );
+    }
+    for h in current().hooks {
+        assert!(read.contains(*h) || client.contains(&format!("[{h}]")), "the page script does not honour the hook `{h}`");
+    }
+    // Every attribute the page reads is RESERVED in src/view.rs's RUNTIME_DATA, so a view's
+    // `data:` (and markup's `data-…`) can never set one: a design system's variant never becomes
+    // behaviour.
+    let view = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs")).unwrap();
+    let reserved = view.split("const RUNTIME_DATA").nth(1).and_then(|r| r.split("];").next()).expect("RUNTIME_DATA in src/view.rs");
+    for h in read.iter().map(String::as_str).chain(current().hooks.iter().copied()).filter(|h| h.starts_with("data-")) {
+        assert!(reserved.contains(&format!("(\"{}\",", &h[5..])), "`{h}` is read by the page script but not reserved in RUNTIME_DATA (src/view.rs)");
+    }
+    let foreign: Vec<&String> = classes.iter().filter(|c| !c.starts_with("hx-")).collect();
+    assert!(foreign.is_empty(), "the page script finds nodes by std.ui's class names {foreign:?}: behaviour must hang on a documented hook");
+}
+
+/// The data attributes the page script reads (from `data-…` in its selectors and strings, and
+/// `dataset.…`), and the class names it looks nodes up by (`.name` in a selector, and
+/// `classList.contains`).
+fn page_script_reads(client: &str) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
+    let mut read = std::collections::BTreeSet::new();
+    let b = client.as_bytes();
+    let word = |i: usize| -> String { client[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect() };
+    for (i, _) in client.match_indices("data-") {
+        if i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'-') {
+            let w = word(i);
+            if w.len() > 5 && !w.ends_with('-') {
+                read.insert(w);
+            }
+        }
+    }
+    for (i, _) in client.match_indices("dataset.") {
+        let name: String = client[i + 8..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        let kebab: String = name.chars().flat_map(|c| if c.is_ascii_uppercase() { vec!['-', c.to_ascii_lowercase()] } else { vec![c] }).collect();
+        read.insert(format!("data-{kebab}"));
+    }
+    let mut classes = std::collections::BTreeSet::new();
+    for call in ["querySelector(", "querySelectorAll(", "closest(", "matches(", "classList.contains("] {
+        for (i, _) in client.match_indices(call) {
+            let rest = &client[i + call.len()..];
+            let Some(q) = rest.chars().next().filter(|c| matches!(c, '\'' | '"' | '`')) else { continue };
+            let lit: String = rest[1..].chars().take_while(|c| *c != q).collect();
+            if call == "classList.contains(" {
+                classes.insert(lit);
+                continue;
+            }
+            // Outside `[…]` and `"…"`, a `.` followed by a name is a class.
+            let (mut depth, lb) = (0, lit.as_bytes());
+            for (j, &c) in lb.iter().enumerate() {
+                match c {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    b'.' if depth == 0 && lb.get(j + 1).is_some_and(|n| n.is_ascii_alphabetic()) && (j == 0 || !lb[j - 1].is_ascii_alphanumeric()) => {
+                        classes.insert(lit[j + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (read, classes)
+}
+
+/// The checker refuses what a renderer could not apply, and names it.
+#[test]
+fn the_frame_checker_refuses_what_a_renderer_could_not_apply() {
+    use frames_check::Stream;
+    let hash = "0".repeat(64);
+    // The SHA-256 of "".
+    const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let first = format!(
+        r#"{{"v":1,"ops":[{{"op":"replace","path":[],"node":["ul",[["class","a"]],[["li",[],["x"]],["li",[],["y"]]]]}}],"theme":"light","css":"","css_hash":"{EMPTY}","util":"","util_hash":"{EMPTY}","effects":"auto","title":"T","client":"{hash}"}}"#
+    );
+    let after = |next: &str| -> Result<(), String> {
+        let mut s = Stream::new();
+        s.take(&first).expect("a good first frame");
+        s.take(next)
+    };
+    let fails = |next: &str, why: &str| match after(next) {
+        Ok(()) => panic!("accepted {next}"),
+        Err(e) => assert!(e.contains(why), "{next}: {e}"),
+    };
+    // Good: a move, an insert at the end, attributes, text — applied in order, each against the
+    // children as they stand after the one before.
+    after(r#"{"v":1,"theme":"dark","ops":[{"op":"move","path":[],"from":1,"to":0},{"op":"insert","path":[],"at":2,"node":"z"},{"op":"text","path":[0,0],"text":"Y"},{"op":"attrs","path":[],"set":[["id","u"]],"remove":["class"]},{"op":"remove","path":[],"at":2}],"acks":["f1:1"]}"#).unwrap();
+    fails(r#"{"ops":[],"theme":"light"}"#, "no `v`");
+    fails(r#"{"v":2,"ops":[],"theme":"light"}"#, "version 2 is not one this checker knows");
+    fails(r#"{"v":1,"ops":[{"op":"swap","path":[]}],"theme":"light"}"#, "`swap` is not an operation of version 1");
+    fails(r#"{"v":1,"ops":[],"theme":"light","layout":{}}"#, "`layout` is not a field of version 1");
+    fails(r#"{"v":1,"ops":[]}"#, "no `theme`");
+    fails(r#"{"v":1,"ops":[{"op":"text","path":[5,0],"text":"q"}],"theme":"light"}"#, "names no node");
+    fails(r#"{"v":1,"ops":[{"op":"text","path":[0],"text":"q"}],"theme":"light"}"#, "`text` on <li>");
+    fails(r#"{"v":1,"ops":[{"op":"insert","path":[],"at":3,"node":"q"}],"theme":"light"}"#, "past the end");
+    fails(r#"{"v":1,"ops":[{"op":"remove","path":[],"at":0},{"op":"remove","path":[],"at":1}],"theme":"light"}"#, "no child 1 to remove");
+    fails(r#"{"v":1,"ops":[{"op":"move","path":[],"from":0,"to":2}],"theme":"light"}"#, "past the end");
+    fails(r#"{"v":1,"ops":[{"op":"attrs","path":[],"set":[],"remove":["id"]}],"theme":"light"}"#, "no `id` to remove");
+    fails(r#"{"v":1,"ops":[{"op":"remove","path":[],"at":0,"node":"x"}],"theme":"light"}"#, "`node` is not a field of `remove`");
+    fails(r#"{"v":1,"ops":[{"op":"insert","path":[],"at":0,"node":["script",[],[]]}],"theme":"light"}"#, "not a tag a view may hold");
+    fails(r#"{"v":1,"ops":[{"op":"attrs","path":[],"set":[["onclick","x"]],"remove":[]}],"theme":"light"}"#, "not an attribute a view may hold");
+    fails(r#"{"v":1,"ops":[{"op":"insert","path":[],"at":0,"node":["a",[["href","JavaScript:x"]],[]]}],"theme":"light"}"#, "runs script");
+    fails(r#"{"v":1,"ops":[],"theme":"light","acks":["x"],"util":5}"#, "`util` is not Str");
+    fails(r#"{"v":1,"ops":[],"theme":"sepia"}"#, "`theme` is not OneOf");
+    // A stylesheet comes with its hash, and the hash is the sheet's.
+    fails(r#"{"v":1,"ops":[],"theme":"light","css":"p {}"}"#, "`css` and `css_hash` come together");
+    fails(&format!(r#"{{"v":1,"ops":[],"theme":"light","util":"p {{}}","util_hash":"{EMPTY}"}}"#), "`util_hash` is not the SHA-256 of `util`");
+    fails(r#"{"v":1,"ops":[{"op":"insert","path":[],"at":0,"node":["p",[["id","a"],["ID","b"]],[]]}],"theme":"light"}"#, "the attribute `ID` twice");
+    fails(r#"{"v":1,"ops":[{"op":"attrs","path":[],"set":[["CLASS","b"]],"remove":[]}],"theme":"light"}"#, "a second `class`");
+    // A subscriber's first frame may acknowledge the round it was made in.
+    let mut s = Stream::new();
+    s.take(&first.replace(r#""theme":"light""#, r#""theme":"light","acks":["f1:1"]"#)).unwrap();
+    // A subscription begins with its whole screen and the page around it.
+    let mut s = Stream::new();
+    let e = s.take(r#"{"v":1,"ops":[{"op":"replace","path":[],"node":"x"}],"theme":"light"}"#).unwrap_err();
+    assert!(e.contains("frame #0") && e.contains("no `css`, which a first frame carries"), "{e}");
+    let mut s = Stream::new();
+    let e = s.take(&format!(r#"{{"v":1,"ops":[],"theme":"light","css":"","css_hash":"{EMPTY}","util":"","util_hash":"{EMPTY}","effects":"auto","title":"T","client":"x"}}"#)).unwrap_err();
+    assert!(e.contains("`client` is not Hash"), "{e}");
+}
+
+/// The stopwatch over its real wire, on every engine: every frame passes the checker and builds
+/// the app's screen, and the stream is the published fixture `tests/frames/stopwatch.frames.jsonl`
+/// byte for byte — what a native renderer's tests read, so both sides test against the same
+/// bytes. A change to what the stopwatch's frames carry shows in that file's diff; after an
+/// intentional one, rewrite it with `UPDATE_FRAMES=1 cargo test stopwatch_frames`.
+///
+/// Time is an event: the session posts its ticks itself. Its one real timer runs between
+/// `start` and `stop`, and its first tick only sets the clock, so a frame no posted tick
+/// explains means the loop was slow enough for a second tick: the session is run again (and
+/// fails if it never once runs clean).
+#[test]
+fn stopwatch_frames_conform_on_every_engine_and_match_the_fixture() {
+    use serde_json::json;
+    let click = |msg: &str| event(json!({"msg": msg, "value": null, "mods": ""}));
+    let tick = |t: f64| event(json!({"msg": "tick", "value": t}));
+    let events = vec![
+        click("start"),
+        click("stop"),
+        click("reset"),
+        tick(1000.0),
+        tick(1001.25),
+        click("lap"),
+        tick(1062.5),
+        click("lap"),
+        click("reset"),
+    ];
+    let clocks = ["00:00.00", "00:01.25", "01:02.50"];
+    // Every `mm:ss.cc` a session's frames show.
+    let shown = |s: &FrameSession| -> Vec<String> {
+        let all = s.frames.concat();
+        let b = all.as_bytes();
+        (0..b.len().saturating_sub(7))
+            .filter(|&i| {
+                let w = &b[i..i + 8];
+                w[2] == b':' && w[5] == b'.' && [0, 1, 3, 4, 6, 7].iter().all(|&j| w[j].is_ascii_digit())
+            })
+            .map(|i| all[i..i + 8].to_string())
+            .collect()
+    };
+    let s = frames_on_every_engine("the stopwatch", |env| {
+        for _ in 0..6 {
+            let s = frame_session(&["examples/apps/stopwatch.helix", "--port", "18961"], env, &events);
+            if shown(&s).iter().all(|c| clocks.contains(&c.as_str())) {
+                return s;
+            }
+        }
+        panic!("{env:?}: the stopwatch's real timer ticked twice before `stop` in six runs");
+    });
+    check_frame_session("the stopwatch", &events, &s);
+    // What the session shows: a start and a stop, laps inserted one at a time at the top, and a
+    // reset that removes them. `reset` after `stop` and the first tick change nothing on the
+    // screen, so they send nothing.
+    assert_eq!(s.per_event, [1, 1, 0, 0, 1, 1, 1, 1, 1], "frames per event");
+    let ops = |i: usize| -> Vec<String> {
+        let f: serde_json::Value = serde_json::from_str(&s.frames[i]).unwrap();
+        f["ops"].as_array().unwrap().iter().map(|o| o["op"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(ops(0), ["replace"]);
+    assert!(ops(1).contains(&"attrs".to_string()) && ops(1).contains(&"text".to_string()), "{:?}", ops(1));
+    assert_eq!(ops(4), ["insert"], "a lap is one insert");
+    assert_eq!(ops(6), ["insert"]);
+    assert!(ops(7).iter().filter(|o| *o == "remove").count() == 2, "{:?}", ops(7));
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames/stopwatch.frames.jsonl");
+    let jsonl = s.frames.iter().map(|f| format!("{f}\n")).collect::<String>();
+    if std::env::var("UPDATE_FRAMES").is_ok() {
+        std::fs::write(&fixture, &jsonl).unwrap();
+    }
+    let published = std::fs::read_to_string(&fixture).expect("tests/frames/stopwatch.frames.jsonl (UPDATE_FRAMES=1 writes it)");
+    if published != jsonl {
+        let line = published.lines().zip(jsonl.lines()).position(|(a, b)| a != b);
+        panic!(
+            "the stopwatch's frames are not the published fixture (first different line: {line:?}; {} lines published, {} sent). \
+             A native renderer's tests read that file: if the change is intended, rewrite it with UPDATE_FRAMES=1 and say so; \
+             a change that breaks a renderer is a new version of the protocol (docs/frames.md)",
+            published.lines().count(),
+            jsonl.lines().count()
+        );
+    }
+}
+
+/// The component gallery over its real wire, on every engine, with the events its page sends —
+/// fields with their `seq`, gestures with theirs, a resize, a drag, a drop, a design change that
+/// restyles the page: every frame passes the checker, builds the app's screen, and is the same
+/// on the three engines. Each toast is dismissed as soon as it shows, so its real one-second
+/// timer only ever stamps it, which changes nothing on the screen.
+#[test]
+fn gallery_frames_conform_on_every_engine() {
+    use serde_json::json;
+    let click = |msg: &str, value: serde_json::Value| event(json!({"msg": msg, "value": value, "mods": ""}));
+    let field = |msg: &str, value: serde_json::Value, n: u32| event(json!({"msg": msg, "value": value, "seq": format!("ftab0001:{n}")}));
+    let gesture = |mut ev: serde_json::Value, n: u32| {
+        ev["seq"] = json!(format!("tab0001:{n}"));
+        event(ev)
+    };
+    let events = vec![
+        event(json!({"msg": "submit", "value": {"name": "", "email": ""}})),
+        field("name", json!("A"), 1),
+        field("name", json!("Ada"), 2),
+        field("email", json!("ada@example.com"), 3),
+        field("agree", json!(true), 4),
+        event(json!({"msg": "submit", "value": {"name": "Ada", "email": "ada@example.com", "agree": "on"}})),
+        click("dismiss", json!("1")),
+        click("menu", json!(null)),
+        click("pick", json!("Archive")),
+        click("dismiss", json!("2")),
+        click("open-dialog", json!(null)),
+        click("confirm", json!(null)),
+        click("dismiss", json!("3")),
+        click("tab", json!("preferences")),
+        field("volume", json!(75), 5),
+        event(json!({"msg": "scroll", "value": 36000})),
+        click("reshuffle", json!(null)),
+        click("material", json!("glass")),
+        click("shape", json!("round")),
+        field("theme", json!(true), 6),
+        event(json!({"msg": "split", "value": 300, "done": true})),
+        gesture(json!({"msg": "order", "value": {"key": "test", "from": 2, "to": 0}}), 1),
+        gesture(json!({"msg": "order", "value": {"key": "nope", "from": 0, "to": 3}}), 2),
+        click("tree-toggle", json!("docs")),
+        click("tree-select", json!("docs/guide.md")),
+        click("section", json!("gestures")),
+        click("pop", json!(null)),
+        click("open-mail", json!("1")),
+        click("album", json!("2")),
+        gesture(json!({"msg": "mail-back", "value": null, "drag": {"dx": 140, "dy": 0, "vx": 900, "vy": 0}}), 3),
+        click("album-close", json!(null)),
+        gesture(json!({"msg": "swipe", "value": "n2", "drag": {"dx": -120, "dy": 0, "vx": -400, "vy": 0}}), 4),
+        gesture(json!({"msg": "card", "value": {"key": "c1", "from": 0, "to": 1, "from_list": "todo", "to_list": "doing"}}), 5),
+        gesture(json!({"msg": "bin", "value": "bin", "dropped": "c4"}), 6),
+        click("bell", json!(null)),
+        click("pick-item", json!(2)),
+        click("remove", json!(null)),
+        click("restore", json!("2")),
+        click("material", json!("tonal")),
+        field("theme", json!(false), 7),
+    ];
+    let s = frames_on_every_engine("the gallery", |env| frame_session(&["examples/apps/gallery.helix", "--port", "18962"], env, &events));
+    check_frame_session("the gallery", &events, &s);
+    let frames: Vec<serde_json::Value> = s.frames.iter().map(|f| serde_json::from_str(f).unwrap()).collect();
+    let kinds: std::collections::BTreeSet<&str> = frames.iter().flat_map(|f| f["ops"].as_array().unwrap()).map(|o| o["op"].as_str().unwrap()).collect();
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), ["attrs", "insert", "move", "remove", "replace", "text"], "the session uses every operation");
+    // Each edit and each gesture is acknowledged by the first frame after it — the stale reorder,
+    // which changes nothing, by a frame with no operations at all.
+    let acks: Vec<&str> = frames.iter().filter_map(|f| f.get("acks")).flat_map(|a| a.as_array().unwrap()).map(|a| a.as_str().unwrap()).collect();
+    let mut sent: Vec<String> = (1..=7).map(|n| format!("ftab0001:{n}")).chain((1..=6).map(|n| format!("tab0001:{n}"))).collect();
+    sent.sort();
+    let mut got: Vec<String> = acks.iter().map(|a| a.to_string()).collect();
+    got.sort();
+    assert_eq!(got, sent, "every seq is acknowledged once");
+    assert!(frames.iter().any(|f| f.get("acks").is_some() && f["ops"].as_array().unwrap().is_empty()), "an answer that changes nothing is still sent");
+    // A design that changes restyles the page: its stylesheet and effects ride on the frame.
+    assert!(frames[1..].iter().any(|f| f.get("css").is_some() && f.get("effects").is_some()), "a restyle carries the stylesheet");
+    assert!(frames[1..].iter().any(|f| f["theme"] == "dark"), "the theme follows the model");
+}
+
+/// The file manager over its real wire, on every engine, confined to a folder of its own (read-
+/// only, every time on it fixed and old so the screen does not depend on the day): browsing,
+/// previews, search with its `seq`s, the grid, the palette, a context menu, hidden files and the
+/// sidebar tree. Every frame passes the checker, builds the app's screen, and is the same on the
+/// three engines.
+#[test]
+fn file_manager_frames_conform_on_every_engine() {
+    use serde_json::json;
+    use std::fs;
+    let base = std::env::temp_dir().join(format!("helix_frames_files_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = base.join("root");
+    for d in ["Notes", "Photos", "Reports"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    fs::write(root.join("Notes/plan.md"), "# Plan\n\n- ship it\n").unwrap();
+    fs::write(root.join("Notes/ideas.txt"), "a\nb\n").unwrap();
+    fs::write(root.join("Reports/revenue.csv"), "region,revenue\nNorth,1200\nSouth,980\n").unwrap();
+    fs::write(root.join("readme.txt"), "hello").unwrap();
+    fs::write(root.join(".hidden-note"), "hidden").unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_923_200);
+    for p in ["Notes/plan.md", "Notes/ideas.txt", "Reports/revenue.csv", "readme.txt", ".hidden-note", "Notes", "Photos", "Reports", ""] {
+        fs::File::open(root.join(p)).unwrap().set_modified(old).unwrap();
+    }
+    let click = |msg: &str, value: serde_json::Value| event(json!({"msg": msg, "value": value, "mods": ""}));
+    let key = |chord: &str| event(json!({"msg": "key", "value": chord}));
+    let field = |msg: &str, value: &str, n: u32| event(json!({"msg": msg, "value": value, "seq": format!("ftab0002:{n}")}));
+    let events = vec![
+        click("sel", json!("readme.txt")),
+        event(json!({"msg": "open", "value": "Notes", "mods": ""})),
+        click("sel", json!("plan.md")),
+        key("ArrowDown"),
+        key("Backspace"),
+        field("query", "re", 1),
+        field("query", "", 2),
+        click("view", json!("grid")),
+        click("sel", json!("Reports")),
+        click("view", json!("list")),
+        key("Ctrl+K"),
+        field("palette-query", "no", 3),
+        event(json!({"msg": "palette-key", "value": "ArrowDown"})),
+        click("palette-close", json!(null)),
+        event(json!({"msg": "ctx", "value": {"value": "readme.txt", "x": 120, "y": 200}, "mods": ""})),
+        click("close-ctx", json!(null)),
+        key("Ctrl+H"),
+        click("tree-toggle", json!("Notes")),
+        click("tree-select", json!("Reports")),
+        click("sel", json!("revenue.csv")),
+        click("crumb", json!("0")),
+        event(json!({"msg": "side", "value": 300, "done": true})),
+        click("menu", json!(null)),
+        click("menu", json!(null)),
+        click("open", json!("../outside")),
+        key("End"),
+        key("Home"),
+    ];
+    let r = root.to_str().unwrap();
+    let s = frames_on_every_engine("the file manager", |env| frame_session(&["examples/apps/files.helix", "--root", r, "--port", "18963"], env, &events));
+    check_frame_session("the file manager", &events, &s);
+    assert!(s.per_event.iter().filter(|&&n| n > 0).count() >= 20, "the session changes the screen: {:?}", s.per_event);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 5, "a read-only session changed the folder");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// An app of its own for a wire test: `body` after `import std.ui`, in a fresh folder.
+fn wire_app(tag: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("helix_wire_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.helix");
+    std::fs::write(&app, format!("import std.ui\n{body}")).unwrap();
+    (dir, app)
+}
+
+const WIRE_ENGINES: [&[(&str, &str)]; 3] = [&[], &[("HELIX_NOJIT", "1")], &[("HELIX_NOVM", "1")]];
+
+/// A frame larger than its reader's socket buffers arrives WHOLE, with nothing sent after it.
+/// `send` writes what the kernel takes and keeps the rest; only the next `send` used to write
+/// that rest, and the loop's `wait` never woke for it, so an idle app's last frame stayed
+/// half-delivered for as long as the app had nothing new to say. Here the reader does not read
+/// at first and then reads slowly, and the screen must arrive in full though the app never
+/// sends again: 6 MB, where the rest used to wait for a frame that never came, and 12 MB, which
+/// used to be refused outright (the backlog was judged with the frame in it, so one frame past
+/// 4 MiB dropped a reader that was keeping up).
+#[test]
+fn a_frame_larger_than_its_readers_buffers_arrives_whole_without_another() {
+    use std::io::Read;
+    let (dir, app) = wire_app(
+        "big",
+        "fn main(size: Int = 6000000) = do {\n\
+           big = \"x\".repeat(size)\n\
+           ui.app({title: \"Big\", init: 0, update: (m, e) => m + 1, view: (m) => <div><p>{m}</p><pre>{big}</pre></div>, port: 18966})\n\
+         }\n",
+    );
+    for (env, size) in WIRE_ENGINES.iter().flat_map(|e| [(*e, 6_000_000usize), (*e, 12_000_000)]) {
+        let n = size.to_string();
+        let mut w = AppWire::start(&[app.to_str().unwrap(), "--size", &n], env);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        w.events.set_read_timeout(Some(std::time::Duration::from_millis(200))).ok();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut chunk = [0u8; 16384];
+        let frame = loop {
+            let _ = w.buf.head();
+            if let Some(f) = w.buf.event() {
+                break f;
+            }
+            assert!(std::time::Instant::now() < end, "{env:?} {size}: {} bytes of the first frame arrived, and no more\n{}", w.buf.len(), said(&w.log));
+            match w.events.read(&mut chunk) {
+                Ok(0) => panic!("{env:?} {size}: the subscription was closed after {} bytes\n{}", w.buf.len(), said(&w.log)),
+                Ok(n) => {
+                    w.buf.extend(&chunk[..n]);
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                }
+                Err(_) => {}
+            }
+        };
+        assert!(frame.len() > size, "{env:?} {size}: {}", frame.len());
+        let mut s = frames_check::Stream::new();
+        s.take(&frame).unwrap_or_else(|e| panic!("{env:?}: {e}"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A subscriber that does not read is not kept forever at the app's expense: once more than
+/// 4 MiB of earlier frames are waiting for it when the next is sent, its socket is closed — so
+/// what it is owed never grows past that, plus the frame being written and what the kernel's
+/// buffers hold — and the app goes on serving; the page reconnects and is sent the whole screen.
+#[test]
+fn a_subscriber_too_far_behind_is_dropped_and_comes_back() {
+    use std::io::Read;
+    // A 1 MB text that changes every 50 ms.
+    let (dir, app) = wire_app(
+        "behind",
+        "fn view(m) = <div><p>{m}</p><pre>{\"x{m % 10}\".repeat(500000)}</pre></div>\n\
+         ui.app({title: \"Behind\", init: 0, update: (m, e) => m + 1, view: view, subscriptions: (m) => [ui.every(50, \"tick\")], port: 18967})\n",
+    );
+    let wmem: usize = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_wmem").ok().and_then(|t| t.split_whitespace().nth(2)?.parse().ok()).unwrap_or(4 << 20);
+    let rmem: usize = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_rmem").ok().and_then(|t| t.split_whitespace().nth(1)?.parse().ok()).unwrap_or(128 << 10);
+    // The cap, the frame being written (1 MB and its framing), and the two sockets' buffers.
+    let most = (4 << 20) + (1 << 20) + 4096 + wmem + 2 * rmem;
+    for env in WIRE_ENGINES {
+        let mut w = AppWire::start(&[app.to_str().unwrap()], env);
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        w.events.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
+        let mut got = w.buf.len();
+        let mut chunk = [0u8; 65536];
+        loop {
+            match w.events.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                Err(e) => panic!("{env:?}: after {got} bytes the subscription was neither sending nor closed: {e}"),
+            }
+            assert!(got <= most, "{env:?}: {got} bytes, and still sending to a reader that never read (at most {most} were owed)");
+        }
+        // Still serving, and the page that comes back is sent the whole screen.
+        let back = w.probe();
+        frames_check::Stream::new().take(&back).unwrap_or_else(|e| panic!("{env:?}: {e}"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A theme is "light" or "dark" — what the page's stylesheet and `data-theme` know. Anything
+/// else an app's `theme` gives, or a `theme` that raises, is refused where it is met, as a
+/// failing view is: in the loop the round's events are undone, the error is logged naming
+/// `theme` and the value, and no frame is sent; at startup the app does not start. Before, the
+/// value went to the page as it was — into every frame, and unescaped into the page's `<html
+/// data-theme="…">`, where a string from the model could close the attribute.
+#[test]
+fn a_theme_that_is_not_light_or_dark_is_refused_like_a_failing_view() {
+    use serde_json::json;
+    let body = |init: &str, port: u16| {
+        format!(
+            "fn update(m, e) = match e.msg {{ \"set\" => {{...m, t: e.value}}, _ => m }}\n\
+             fn theme(m) = if m.t == \"raise\" then raise(\"no theme today\") else if m.t == \"num\" then 5 else m.t\n\
+             fn view(m) = <p>{{m.t}}</p>\n\
+             ui.app({{title: \"Themes\", init: {{t: \"{init}\"}}, update: update, view: view, theme: theme, port: {port}}})\n"
+        )
+    };
+    let (dir, app) = wire_app("theme", &body("light", 18968));
+    let set = |v: &str| event(json!({"msg": "set", "value": v}));
+    let events = [set("dark"), set("sepia"), set("num"), set("raise"), set("\"><img src=x>"), set("light")];
+    let mut first: Option<FrameSession> = None;
+    for env in WIRE_ENGINES {
+        let mut w = AppWire::start(&[app.to_str().unwrap()], env);
+        let mut s = FrameSession { frames: vec![w.subscribed()], per_event: vec![], probes: vec![], client: String::new() };
+        for e in &events {
+            w.post(e);
+            s.probes.push(w.probe());
+            let got = w.frames();
+            s.per_event.push(got.len());
+            s.frames.extend(got);
+        }
+        let page = w.ask(&format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {}\r\nConnection: close\r\n\r\n", w.port, w.cookie));
+        // What the app logged reaches the test through a pipe and a thread: wait for it.
+        let wanted = [r#"the app's `theme` returned "sepia""#, "the app's `theme` returned 5,", "the app's `theme` raised: no theme today"];
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !wanted.iter().all(|x| said(&w.log).contains(x)) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let log = said(&w.log);
+        assert_eq!(s.per_event, [1, 0, 0, 0, 0, 1], "{env:?}: a bad theme sends no frame\n{log}");
+        for f in s.frames.iter().chain(&s.probes) {
+            let v: serde_json::Value = serde_json::from_str(f).unwrap();
+            assert!(v["theme"] == "light" || v["theme"] == "dark", "{env:?}: {f}");
+        }
+        assert!(log.contains(r#"the app's `theme` returned "sepia", and a theme is "light" or "dark"; the events that led to it were undone"#), "{env:?}: {log}");
+        assert!(log.contains("the app's `theme` returned 5,") && log.contains("the app's `theme` raised: no theme today"), "{env:?}: {log}");
+        assert!(page.contains("data-theme=\"light\"") && !page.contains("<img src=x>"), "{env:?}");
+        s.client = page.split("data-client=\"").nth(1).and_then(|c| c.split('"').next()).unwrap_or("").to_string();
+        check_frame_session("the theme app", &events, &s);
+        match &first {
+            None => first = Some(s),
+            Some(f) => assert!(f == &s, "{env:?}: other frames than the JIT"),
+        }
+    }
+    // At startup a bad theme stops the app, as a view that fails on `init` does.
+    let (dir2, bad) = wire_app("theme_init", &body("sepia", 18969));
+    for env in WIRE_ENGINES {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_helix"));
+        cmd.args(["run", bad.to_str().unwrap()]).stdout(Stdio::null()).stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let code = loop {
+            if let Some(c) = child.try_wait().unwrap() {
+                break c.code();
+            }
+            if std::time::Instant::now() > end {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{env:?}: an app whose theme is \"sepia\" started");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let mut err = String::new();
+        std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+        assert_eq!(code, Some(1), "{env:?}: {err}");
+        assert!(err.contains(r#"the app's `theme` returned "sepia""#), "{env:?}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// An element's attribute names are unique (compared without case): a renderer keeps one value
+/// per name, and with two it was the order of application that decided which showed — an HTML
+/// parser keeps the first, `setAttribute` the last — while the diff compared only the first.
+/// `class` and `style` given both as props and in `attrs` are one attribute, joined (props
+/// first); any other name given twice is an error where the view is built.
+#[test]
+fn an_attribute_is_given_once() {
+    let src = "import std.ui\n\
+               print(ui.render(ui.el(\"div\", {class: \"a\", style: {color: \"red\"}, attrs: {class: \"b\", style: \"margin: 0\", title: \"t\"}}, [])))\n\
+               print(ui.render(ui.el(\"div\", {attrs: {class: \"b\"}}, [])))\n\
+               print(view_diff(ui.el(\"div\", {class: \"a\", attrs: {class: \"b\"}}, []), ui.el(\"div\", {class: \"a\", attrs: {class: \"c\"}}, [])))\n\
+               fn tried(what, node) = do {\n\
+                 r = try ui.render(node)\n\
+                 \"{what} {r.ok} {r.error}\"\n\
+               }\n\
+               print(tried(\"id\", ui.el(\"div\", {id: \"x\", attrs: {id: \"y\"}}, [])))\n\
+               print(tried(\"case\", ui.el(\"button\", {click: \"go\", attrs: {\"DATA-CLICK\": \"no\"}}, [])))\n\
+               print(tried(\"aria\", ui.el(\"div\", {aria: {label: \"a\"}, attrs: {\"aria-label\": \"b\"}}, [])))\n\
+               print(tried(\"data\", ui.el(\"div\", {data: {x: 1}, attrs: {\"data-x\": \"2\"}}, [])))\n\
+               print(tried(\"hook\", ui.el(\"div\", {data: {onscreen: \"true\"}}, [])))\n\
+               print(ui.render(ui.el(\"div\", {onscreen: true, roving: true}, [])))\n";
+    let mut seen: Option<String> = None;
+    for env in WIRE_ENGINES {
+        let (out, err, code) = run_source(src, env, "attr_once");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], r#"<div class="a b" style="color: red; margin: 0" title="t"></div>"#, "{env:?}");
+        assert_eq!(lines[1], r#"<div class="b"></div>"#);
+        assert_eq!(lines[2], r#"[{op: "attrs", path: [], remove: [], set: [["class", "a c"]]}]"#, "{env:?}");
+        assert!(lines[3].starts_with("id false") && lines[3].contains("<div> is given the attribute `id` twice"), "{env:?}: {}", lines[3]);
+        assert!(lines[4].starts_with("case false") && lines[4].contains("`DATA-CLICK` twice"), "{env:?}: {}", lines[4]);
+        assert!(lines[5].starts_with("aria false") && lines[5].contains("`aria-label` twice"), "{env:?}: {}", lines[5]);
+        // A design system's `data:` is checked by the same rule, and can never forge a hook.
+        assert!(lines[6].starts_with("data false") && lines[6].contains("`data-x` twice"), "{env:?}: {}", lines[6]);
+        assert!(lines[7].starts_with("hook false") && lines[7].contains("`data-onscreen` is one of the runtime's own attributes (set by the `onscreen` prop)"), "{env:?}: {}", lines[7]);
+        assert_eq!(lines[8], r#"<div data-onscreen="true" data-roving="true"></div>"#, "{env:?}");
+        match &seen {
+            None => seen = Some(out),
+            Some(s) => assert_eq!(s, &out, "{env:?} disagrees"),
+        }
+    }
+}
+
+/// "The first frame after `update` took an event lists its `seq`" holds for EVERY subscriber,
+/// including one whose subscription is served in the same round as the event — a page that
+/// reconnects, a second tab. Its first frame acknowledges that round's events; before, only
+/// the subscribers already there were told, and the new one could wait forever for an answer
+/// to an edit it had sent.
+#[test]
+fn a_subscriber_of_the_same_round_is_sent_its_acks() {
+    use std::io::Write;
+    let (dir, app) = wire_app(
+        "acks",
+        "fn update(m, e) = if e.msg == \"slow\" then do {\n  s = sleep(400)\n  m + 1\n} else m\n\
+         fn view(m) = <p>{m}</p>\n\
+         ui.app({title: \"Acks\", init: 0, update: update, view: view, port: 18970})\n",
+    );
+    let mut first: Option<Vec<String>> = None;
+    for env in WIRE_ENGINES {
+        let mut w = AppWire::start(&[app.to_str().unwrap()], env);
+        let main0 = w.subscribed();
+        let sync = |w: &AppWire| w.ask(&format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {}\r\nConnection: close\r\n\r\n", w.port, w.cookie));
+        // Two connections, accepted in this order before either says anything: the event's,
+        // then the subscription's. (A connection is accepted one per round, in order, so a page
+        // load answered after each one means it is held.)
+        let mut post = std::net::TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+        sync(&w);
+        let mut sub = std::net::TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+        sync(&w);
+        // The event first; its `update` takes 400 ms, and the subscription arrives meanwhile, so
+        // both are served in the same round.
+        let body = r#"{"msg":"slow","value":null,"seq":"ftab0003:1"}"#;
+        let p = w.port;
+        post.write_all(format!("POST /event HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\nOrigin: http://127.0.0.1:{p}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", w.cookie, body.len()).as_bytes()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        sub.write_all(format!("GET /events HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\n\r\n", w.cookie).as_bytes()).unwrap();
+        let joined = AppWire::first_event(&mut sub, &mut SseBuf::new(true), &w.log);
+        let probe = w.probe();
+        let later = w.frames();
+        let v: serde_json::Value = serde_json::from_str(&joined).unwrap();
+        assert_eq!(v["acks"], serde_json::json!(["ftab0003:1"]), "{env:?}: the new subscriber's first frame: {joined}");
+        assert_eq!(later.len(), 1, "{env:?}");
+        let old: serde_json::Value = serde_json::from_str(&later[0]).unwrap();
+        assert_eq!(old["acks"], serde_json::json!(["ftab0003:1"]), "{env:?}: and the subscriber that was there");
+        let mut s = frames_check::Stream::new();
+        s.take(&joined).unwrap_or_else(|e| panic!("{env:?}: {e}"));
+        let mut m = frames_check::Stream::new();
+        for f in [&main0, &later[0]] {
+            m.take(f).unwrap_or_else(|e| panic!("{env:?}: {e}"));
+        }
+        assert!(m.tree().unwrap().same(s.tree().unwrap()), "{env:?}: both subscribers show the same screen");
+        frames_check::Stream::new().take(&probe).unwrap();
+        let all = vec![main0, joined, later[0].clone()];
+        match &first {
+            None => first = Some(all),
+            Some(f) => assert_eq!(f, &all, "{env:?}: other frames than the JIT"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Hot reload (ADR 0055): `helix run --watch` restarts an app when a file it loads changes
@@ -5254,6 +6319,725 @@ fn a_recorded_session_replays_exactly() {
     assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
     assert!(err.contains("the replay differs from the recording, first at screen #1"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The black box tapes the WHOLE program: what `main` reads before `ui.app` (a top-level
+/// read), and what a write method returned, so a replay reads and writes nothing. Each call is
+/// fingerprinted with its arguments: an app that reads ANOTHER file is stopped at that read,
+/// named, instead of being handed the answer to a different question. A screen is what the
+/// person saw, so a change of stylesheet is a different screen.
+#[test]
+fn the_black_box_tapes_startup_writes_and_arguments() {
+    const PORT: u16 = 18479;
+    let dir = std::env::temp_dir().join(format!("helix_blackbox_whole_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.helix");
+    let source = format!(
+        "import std.ui\n\
+         NOTE = read_text(source_path(\"note.txt\")).trim()\n\
+         fn update(m, e) = match e.msg {{\n\
+           \"save\" => do {{\n\
+             w = \"{{m.n}}\".write_to(source_path(\"out.txt\"))\n\
+             {{...m, saved: true}}\n\
+           }},\n\
+           \"inc\" => {{...m, n: m.n + 1}},\n\
+           _ => m,\n\
+         }}\n\
+         fn view(m) = <div><p>{{NOTE}}</p><p>{{m.n}}</p><p>{{if m.saved then \"saved\" else \"-\"}}</p></div>\n\
+         ui.app({{title: \"BB2\", init: {{n: 0, saved: false}}, update: update, view: view, port: {PORT}}})\n"
+    );
+    std::fs::write(&app, &source).unwrap();
+    std::fs::write(dir.join("note.txt"), "from the device\n").unwrap();
+    let session = dir.join("session.jsonl");
+
+    record_app_session(&app, PORT, &["inc", "save", "inc"], &session);
+    let tape = std::fs::read_to_string(&session).unwrap();
+    let start: serde_json::Value = serde_json::from_str(tape.lines().next().unwrap()).unwrap();
+    assert_eq!(start["effects"][0]["fn"], "read_text", "main's read is on the start entry:\n{tape}");
+    assert!(start["program"]["sha256"].as_str().is_some_and(|h| h.len() == 64), "{start}");
+    assert!(tape.contains(r#""fn":".write_to""#), "the write is on the tape:\n{tape}");
+    assert_eq!(std::fs::read_to_string(dir.join("out.txt")).unwrap(), "1");
+
+    // The world is gone: the file `main` read, and the file `update` wrote.
+    std::fs::remove_file(dir.join("note.txt")).unwrap();
+    std::fs::remove_file(dir.join("out.txt")).unwrap();
+    let (out, err, code) = run_cmd(&["replay", app.to_str().unwrap(), session.to_str().unwrap(), "--engines"]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("note: this is the program that was recorded"), "{out}");
+    assert!(out.contains("replayed 3 events: 3 of 3 screens identical"), "{out}");
+    assert!(out.contains("(3 engines agree)"), "{out}");
+    assert!(!dir.join("out.txt").exists() && !dir.join("note.txt").exists(), "the replay wrote nothing and read nothing");
+
+    // Another file read at startup: the replay stops AT that read and names it.
+    std::fs::write(&app, source.replace("source_path(\"note.txt\")", "source_path(\"other.txt\")")).unwrap();
+    let (out, err, code) = run_cmd(&["replay", app.to_str().unwrap(), session.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(
+        err.contains("the replay went another way before the app started: the app called `read_text(")
+            && err.contains("other.txt)`, but when recorded `read_text` was called with other arguments"),
+        "{err}"
+    );
+
+    // A new stylesheet: every screen looks different, and the replay says so at the first.
+    std::fs::write(&app, source.replace("port: ", "style: \"p {{ color: red }}\", port: ")).unwrap();
+    let (out, err, code) = run_cmd(&["replay", app.to_str().unwrap(), session.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("note: this is not the program that was recorded, so the session tests the change"), "{out}");
+    assert!(err.contains("the replay differs from the recording, first at screen #1"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Record a session of `app` (which serves on `port`) by posting `msgs` as events over real
+/// HTTP, with `HELIX_RECORD=session`. Returns once the app has stopped.
+fn record_app_session(app: &std::path::Path, port: u16, msgs: &[&str], session: &std::path::Path) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut run = Running(
+        Command::new(env!("CARGO_BIN_EXE_helix"))
+            .args(["run", app.to_str().unwrap()])
+            .env("HELIX_RECORD", session)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(run.0.stderr.take().unwrap()).lines();
+    let banner = lines.next().unwrap().unwrap();
+    let token = banner.split("token=").nth(1).unwrap().trim().to_string();
+    let cookie = format!("Cookie: helix_app_{port}={token}\r\n");
+    for m in msgs {
+        let body = format!(r#"{{"msg":"{m}"}}"#);
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("the app has stopped");
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        s.write_all(format!("POST /event HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n{cookie}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+            .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+/// An app running on `port` for a test, with its session: the page, events posted as the page
+/// posts them, and everything it said on stderr after its link. Killed when dropped.
+struct LiveApp {
+    child: std::process::Child,
+    port: u16,
+    cookie: String,
+    said: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl LiveApp {
+    fn start(app: &std::path::Path, port: u16, env: &[(&str, &str)]) -> LiveApp {
+        use std::io::{BufRead, BufReader};
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_helix"));
+        cmd.args(["run", app.to_str().unwrap()]).stdout(Stdio::null()).stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let banner = lines.next().unwrap().unwrap();
+        let token = banner.split("token=").nth(1).unwrap_or_else(|| panic!("no link: {banner}")).trim().to_string();
+        let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let into = said.clone();
+        std::thread::spawn(move || {
+            for l in lines.map_while(Result::ok) {
+                let mut s = into.lock().unwrap();
+                s.push_str(&l);
+                s.push('\n');
+            }
+        });
+        LiveApp { child, port, cookie: format!("Cookie: helix_app_{port}={token}\r\n"), said }
+    }
+
+    fn ask(&self, raw: String) -> String {
+        use std::io::Read;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", self.port)).expect("the app has stopped");
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    fn page(&self) -> String {
+        self.ask(format!("GET / HTTP/1.0\r\nHost: 127.0.0.1:{}\r\n{}\r\n", self.port, self.cookie))
+    }
+
+    /// The page's stylesheet (`<style id="hx-style">`).
+    fn css(&self) -> String {
+        let page = self.page();
+        page.split("<style id=\"hx-style\"").nth(1).and_then(|s| s.split_once('>')).and_then(|(_, s)| s.split("</style>").next()).unwrap_or_else(|| panic!("no stylesheet in {page}")).to_string()
+    }
+
+    fn post(&self, body: &str) -> String {
+        let r = self.ask(format!("POST /event HTTP/1.0\r\nHost: 127.0.0.1:{}\r\n{}Content-Length: {}\r\n\r\n{body}", self.port, self.cookie, body.len()));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        r
+    }
+
+    fn said(&self) -> String {
+        self.said.lock().unwrap().clone()
+    }
+}
+
+impl Drop for LiveApp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `stylesheet:` lets a design system built on Helix bring its own look. "full" (the default) is
+/// std.ui's whole sheet; "tokens" its custom properties only; "none" only what the page's script
+/// needs. Every mode keeps the layer order, the springs, the gesture and morph rules and the
+/// reduced-motion cut, and puts the app's `style` last; a token utility under "none" still reads
+/// its token, and the runtime names one that nothing on the page defines. Anything else is
+/// refused at `ui.app`, before a port opens.
+#[test]
+fn an_app_takes_std_uis_stylesheet_whole_its_tokens_only_or_none_of_it() {
+    const PORT: u16 = 18530;
+    let dir = std::env::temp_dir().join(format!("helix_stylesheet_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.helix");
+    let write = |sheet: &str| {
+        std::fs::write(
+            &app,
+            format!(
+                "import std.ui\n\
+                 STYLE = \"\"\":root {{ --line: #ccc; }} @layer hx-components {{ .rm-button {{ padding: 8px; }} }}\"\"\"\n\
+                 fn view(m) = <div class=\"bg-accent border p-4\"><button class=\"rm-button\" data-variant=\"primary\">Go</button></div>\n\
+                 ui.app({{title: \"S\", init: {{}}, update: (m, e) => m, view: view, style: STYLE, {sheet} port: {PORT}}})\n"
+            ),
+        )
+        .unwrap()
+    };
+    let mut sizes = Vec::new();
+    for sheet in ["", "stylesheet: \"full\",", "stylesheet: \"tokens\",", "stylesheet: \"none\","] {
+        write(sheet);
+        let live = LiveApp::start(&app, PORT, &[]);
+        let css = live.css();
+        let page = live.page();
+        sizes.push((sheet, css.len(), page.len()));
+        // Every mode: the layer order first, the springs, the page script's own rules, the app's
+        // style last (and unlayered), and the utilities in their own sheet.
+        assert!(css.starts_with("@layer hx-components, hx-utilities; :root { --spring-snappy: linear("), "{sheet}: {}", &css[..80]);
+        assert!(css.contains("--sp: calc(var(--spring-spatial-ms) * 1ms) var(--spring-spatial);"), "{sheet}");
+        assert!(css.contains("[data-drag-axis=\"x\"], [data-drag-axis=\"left\"], [data-drag-axis=\"right\"] { touch-action: pan-y; }"), "{sheet}");
+        assert!(css.contains(".hx-dragged { position: relative; z-index: 5; transition: none !important; }"), "{sheet}");
+        assert!(css.contains(".hx-ghosts { position: fixed; inset: 0; pointer-events: none; z-index: 100; }"), "{sheet}");
+        assert!(css.contains("*, *::before, *::after, ::backdrop { transition-duration: 0s !important;"), "{sheet}");
+        assert!(css.ends_with(":root { --line: #ccc; } @layer hx-components { .rm-button { padding: 8px; } }"), "{sheet}");
+        assert!(page.contains(".bg-accent { background-color: var(--accent); }"), "{sheet}: the utilities are generated in every mode");
+        assert!(page.contains("data-variant=\"primary\""), "{sheet}");
+        let full = sheet.is_empty() || sheet.contains("full");
+        let tokens = full || sheet.contains("tokens");
+        assert_eq!(css.contains(".btn {"), full, "{sheet}: std.ui's components");
+        assert_eq!(css.contains("* { box-sizing: border-box; }"), full, "{sheet}: std.ui's reset");
+        assert_eq!(css.contains("--accent: #"), tokens, "{sheet}: the design's tokens");
+        assert_eq!(css.contains("--font: -apple-system"), tokens, "{sheet}: std.ui's own custom properties");
+        // Under "none" the token a utility reads is named once, unless the app defines it.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let said = live.said();
+        if sheet.contains("none") {
+            assert!(said.contains("stylesheet: \"none\": this page's utilities read `--accent`, which no stylesheet on it defines"), "{said}");
+            assert!(!said.contains("`--line`"), "the app's style defines `--line`: {said}");
+            assert_eq!(said.matches("--accent").count(), 1, "once: {said}");
+        } else {
+            assert!(!said.contains("no stylesheet on it defines"), "{sheet}: {said}");
+        }
+    }
+    // The default is "full", byte for byte.
+    assert_eq!(sizes[0].1, sizes[1].1);
+    eprintln!("stylesheet sizes (mode, stylesheet bytes, first page bytes): {sizes:?}");
+
+    write("stylesheet: \"minimal\",");
+    let (out, err, code) = run_cmd(&["run", app.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(err.contains("`stylesheet:` is \"full\", \"tokens\" or \"none\", not \"minimal\""), "{err}");
+    assert!(!err.contains("127.0.0.1"), "refused before a port opened: {err}");
+    write("stylesheet: false,");
+    let (_, err, code) = run_cmd(&["run", app.to_str().unwrap()]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("`stylesheet:` is \"full\", \"tokens\" or \"none\", not Bool"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A screen's identity is its tree and theme; the stylesheet is recorded beside it and compared
+/// on its own. A replay of a restyled app says "every screen identical; the stylesheet changed"
+/// and fails — it is a visible change — and so does the corpus gate, which names it; `--accept`
+/// takes it in one step. A session recorded before the split (only `screen`) is compared as it
+/// always was, and an accept brings it up to date.
+#[test]
+fn a_changed_stylesheet_is_its_own_outcome_of_a_replay() {
+    const PORT: u16 = 18531;
+    let dir = std::env::temp_dir().join(format!("helix_restyled_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("corpus")).unwrap();
+    let app = dir.join("app.helix");
+    let source = format!(
+        "import std.ui\n\
+         fn update(m, e) = match e.msg {{ \"inc\" => {{...m, n: m.n + 1}}, _ => m }}\n\
+         fn view(m) = <div><h1>Count</h1><p>{{m.n}}</p></div>\n\
+         ui.app({{title: \"R\", init: {{n: 0}}, update: update, view: view, style: \"p {{{{ color: red }}}}\", port: {PORT}}})\n"
+    );
+    std::fs::write(&app, &source).unwrap();
+    let session = dir.join("corpus/s.jsonl");
+    record_app_session(&app, PORT, &["inc", "inc", "inc"], &session);
+    let recorded = std::fs::read_to_string(&session).unwrap();
+    let views: Vec<serde_json::Value> = recorded.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|j: &serde_json::Value| j["kind"] == "view").collect();
+    assert_eq!(views.len(), 3);
+    for v in &views {
+        for f in ["screen", "tree", "style"] {
+            assert!(v[f].as_str().is_some_and(|h| h.len() == 64), "a view records `{f}`: {v}");
+        }
+    }
+    let s = session.to_str().unwrap();
+    let a = app.to_str().unwrap();
+    let corpus = dir.join("corpus");
+    let (out, err, code) = run_cmd(&["replay", a, s, "--engines"]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 3 events: 3 of 3 screens identical\n"), "{out}");
+
+    // Restyled: the screens are the same screens, and the replay says exactly that — and fails.
+    std::fs::write(&app, source.replace("color: red", "color: blue")).unwrap();
+    let viewer = dir.join("v.html");
+    let (out, err, code) = run_cmd(&["replay", a, s, "--engines", "--view", viewer.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 3 events: 3 of 3 screens identical; the stylesheet changed"), "{out}");
+    assert!(err.contains("first at screen #1 (after event #1): only the stylesheet changed — all 3 screens are otherwise identical"), "{err}");
+    assert!(err.contains("`helix replay … --accept` records it"), "{err}");
+    let page = std::fs::read_to_string(&viewer).unwrap();
+    assert!(page.contains(r#""ok":false"#) && page.matches(r#""restyled":true"#).count() == 4, "the viewer marks the session and its 3 screens as restyled");
+    let (out, _, code) = run_cmd(&["replay", a, corpus.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("STYLE ") && out.contains("(every screen identical; the stylesheet changed)") && !out.contains("FAIL "), "{out}");
+    assert!(out.contains("1 of 1 sessions differ from their recording — only in their stylesheet, every screen otherwise identical (`--accept` takes it)"), "{out}");
+
+    // Taken in one step: only the stylesheet's hashes change, and then it passes.
+    let (out, err, code) = run_cmd(&["replay", a, s, "--accept"]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("accepted: the stylesheet changed; all 3 screens are otherwise identical and now record this program's stylesheet"), "{out}");
+    let accepted = std::fs::read_to_string(&session).unwrap();
+    let field = |t: &str, f: &str| t.lines().filter(|l| l.contains(r#""kind":"view""#)).map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()[f].clone()).collect::<Vec<_>>();
+    assert_eq!(field(&recorded, "tree"), field(&accepted, "tree"), "the screens' identity is untouched");
+    assert_ne!(field(&recorded, "style"), field(&accepted, "style"));
+    let (out, err, code) = run_cmd(&["replay", a, s]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+
+    // A changed screen is still a changed screen, whatever its stylesheet did.
+    std::fs::write(&app, source.replace("color: red", "color: green").replace("<h1>Count</h1>", "<h1>Total</h1>")).unwrap();
+    let (out, err, code) = run_cmd(&["replay", a, s]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 3 events: 0 of 3 screens identical; the stylesheet changed"), "{out}");
+    assert!(err.contains("the replay differs from the recording, first at screen #1") && !err.lines().any(|l| l.starts_with("error: ") && l.contains("only the stylesheet")), "{err}");
+
+    // A session from before the split has only `screen`: a restyle is a different screen, as it
+    // always was. An accept records the split from then on.
+    let old: String = recorded
+        .lines()
+        .map(|l| {
+            let mut j: serde_json::Value = serde_json::from_str(l).unwrap();
+            if let Some(o) = j.as_object_mut() {
+                o.remove("tree");
+                o.remove("style");
+            }
+            format!("{j}\n")
+        })
+        .collect();
+    std::fs::write(&session, &old).unwrap();
+    std::fs::write(&app, &source).unwrap();
+    let (out, err, code) = run_cmd(&["replay", a, s]);
+    assert_eq!(code, Some(0), "an old session of the same program still replays:\nout:\n{out}\nerr:\n{err}");
+    std::fs::write(&app, source.replace("color: red", "color: blue")).unwrap();
+    let (out, err, code) = run_cmd(&["replay", a, s]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 3 events: 0 of 3 screens identical\n"), "{out}");
+    assert!(err.contains("the replay differs from the recording, first at screen #1") && !err.lines().any(|l| l.starts_with("error: ") && l.contains("only the stylesheet")), "{err}");
+    let (out, _, code) = run_cmd(&["replay", a, s, "--accept"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("accepted: 3 of 3 screens now record this program's"), "{out}");
+    let upgraded = std::fs::read_to_string(&session).unwrap();
+    assert!(field(&upgraded, "tree").iter().all(|h| h.as_str().is_some_and(|h| h.len() == 64)), "{upgraded}");
+    std::fs::write(&app, source.replace("color: red", "color: purple")).unwrap();
+    let (out, _, code) = run_cmd(&["replay", a, s]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("3 of 3 screens identical; the stylesheet changed"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ui.environment(msg)` is the window's environment as an input: delivered once when the model
+/// listens and on every change, never twice for the same record, with exactly the nine fields
+/// (anything else a report carries is dropped; a wrong kind is `missing`). It is an ordinary
+/// event, so the black box records it and replays it exactly, on three engines. An app that does
+/// not listen hears nothing, and nothing is recorded.
+#[test]
+fn the_environment_is_an_input_the_black_box_records() {
+    const PORT: u16 = 18532;
+    let dir = std::env::temp_dir().join(format!("helix_environment_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.helix");
+    let source = format!(
+        "import std.ui\n\
+         fn update(m, e) = match e.msg {{ \"env\" => {{...m, env: e.value, heard: m.heard + 1}}, \"listen\" => {{...m, on: true}}, _ => m }}\n\
+         fn view(m) = <div><p>{{m.heard}}</p><p>{{if m.env.is_missing() then \"-\" else m.env.to_json()}}</p></div>\n\
+         ui.app({{title: \"E\", init: {{env: missing, heard: 0, on: false}}, update: update, view: view, subscriptions: (m) => if m.on then [ui.environment(\"env\")] else [], port: {PORT}}})\n"
+    );
+    std::fs::write(&app, &source).unwrap();
+    let session = dir.join("s.jsonl");
+    let report = r#"{"environment":{"safe_area":{"top":47,"right":0,"bottom":34.5,"left":0},"corner_radius":null,"theme":"dark","reduced_motion":true,"reduced_transparency":false,"contrast":"more","pointer":"coarse","width":393,"height":852,"user_agent":"secret","fingerprint":[1,2,3]}}"#;
+    {
+        let live = LiveApp::start(&app, PORT, &[("HELIX_RECORD", session.to_str().unwrap())]);
+        // Reported before the model listens: kept, not delivered.
+        assert!(live.post(report).starts_with("HTTP/1.1 204"));
+        // It starts listening: the last report arrives at once.
+        live.post(r#"{"msg":"listen"}"#);
+        // The same again, from another tab: nothing.
+        live.post(report);
+        // A change, with junk where words and lengths belong.
+        live.post(&report.replace(r#""theme":"dark""#, r#""theme":"sepia""#).replace(r#""width":393"#, r#""width":-5"#));
+        let page = live.page();
+        assert!(page.contains("<p>2</p>"), "{page}");
+        // The record `update` was given: the nine fields, a wrong kind `missing`.
+        let q = |s: &str| s.replace('"', "&quot;");
+        assert!(
+            page.contains(&q(r#"{"contrast":"more","corner_radius":null,"height":852,"pointer":"coarse","reduced_motion":true,"reduced_transparency":false,"safe_area":{"bottom":34.5,"left":0,"right":0,"top":47},"theme":null,"width":null}"#)),
+            "{page}"
+        );
+        assert!(!page.contains("secret") && !page.contains("fingerprint"), "{page}");
+    }
+    let tape = std::fs::read_to_string(&session).unwrap();
+    let events: Vec<serde_json::Value> = tape.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|j: &serde_json::Value| j["kind"] == "event").collect();
+    assert_eq!(events.len(), 3, "listen, then the environment twice:\n{tape}");
+    assert!(!tape.contains("secret") && !tape.contains("fingerprint") && !tape.contains("user_agent"), "only the nine fields are kept:\n{tape}");
+    let (out, err, code) = run_cmd(&["replay", app.to_str().unwrap(), session.to_str().unwrap(), "--engines"]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    // `listen` and the environment it brought arrived in one round: one screen for both.
+    assert!(out.contains("replayed 3 events: 2 of 2 screens identical"), "{out}");
+    assert!(out.contains("(3 engines agree)"), "{out}");
+    assert!(events[1]["event"].to_string().contains("coarse") && !events[1]["event"].to_string().contains("secret"), "{tape}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // An app that does not listen: the reports are kept by the runtime and nothing is recorded.
+    let quiet = dir.with_extension("quiet.helix");
+    std::fs::write(&quiet, source.replace("if m.on then [ui.environment(\"env\")] else []", "[]")).unwrap();
+    let qs = dir.with_extension("quiet.jsonl");
+    {
+        let live = LiveApp::start(&quiet, PORT, &[("HELIX_RECORD", qs.to_str().unwrap())]);
+        live.post(report);
+        live.post(r#"{"msg":"listen"}"#);
+        live.post(report);
+    }
+    let tape = std::fs::read_to_string(&qs).unwrap();
+    assert_eq!(tape.lines().filter(|l| l.contains(r#""kind":"event""#)).count(), 1, "{tape}");
+    assert!(!tape.contains("coarse"), "{tape}");
+    let _ = std::fs::remove_file(&quiet);
+    let _ = std::fs::remove_file(&qs);
+}
+
+/// Markup's `data-…` attributes are the `data` prop, checked by the same rule when the program
+/// is parsed: a runtime hook is refused with the prop that sets it (`data-click` is an event
+/// wire), and so is a name that is not plain.
+#[test]
+fn markup_data_attributes_are_checked_as_the_data_prop_is() {
+    for (src, want) in [
+        ("print(view_html(<div data-click=\"wipe\">x</div>))", "`data-click` is one of the runtime's own attributes (set by the `click` prop), so a view's `data` cannot set it"),
+        ("print(view_html(<div data-drag-axis=\"x\">x</div>))", "(set by the `drag_axis` prop)"),
+        ("print(view_html(<div data-rowId=\"x\">x</div>))", "a data attribute's name is lower case: `row_id` in a record, `data-row-id` in markup"),
+        ("print(view_html(<div data-row_id=\"x\">x</div>))", "`row_id` cannot name a data attribute: a data attribute's name is lower-case letters, digits and `-`"),
+        ("print(view_html(<div data-=\"x\">x</div>))", "cannot name a data attribute"),
+    ] {
+        let (out, err, code) = run(&["eval", src], &[], "");
+        assert_eq!(code, Some(1), "{src}\nout:\n{out}\nerr:\n{err}");
+        assert!(err.contains(want), "{src}\n{err}");
+    }
+    let (out, err, code) = run(&["eval", "print(view_html(<div data-variant=\"primary\" data-n={2}>x</div>))"], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "<div data-variant=\"primary\" data-n=\"2\">x</div>\n");
+}
+
+/// A CORPUS of real sessions is a CI gate: `helix replay app folder/` replays every session in
+/// it (at any depth), one line each. A change fails it and, with `--view`, leaves a viewer for
+/// each failing session. A change made on purpose is taken with `--accept`, which rewrites only
+/// the screens: every event and everything the world answered stays byte for byte. A session
+/// whose app now reads something else cannot be accepted.
+#[test]
+fn a_corpus_of_sessions_gates_a_change_and_takes_it_on_purpose() {
+    const PORT: u16 = 18480;
+    let dir = std::env::temp_dir().join(format!("helix_corpus_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("corpus/sub")).unwrap();
+    let app = dir.join("app.helix");
+    let source = format!(
+        "import std.ui\n\
+         fn update(m, e) = match e.msg {{\n\
+           \"inc\" => {{...m, n: m.n + 1}},\n\
+           \"note\" => {{...m, note: read_text(source_path(\"note.txt\")).trim()}},\n\
+           _ => m,\n\
+         }}\n\
+         fn view(m) = <div><h1>Count</h1><p>{{m.n}}</p><p>{{m.note ?? \"-\"}}</p></div>\n\
+         ui.app({{title: \"Corpus\", init: {{n: 0, note: missing}}, update: update, view: view, port: {PORT}}})\n"
+    );
+    std::fs::write(&app, &source).unwrap();
+    std::fs::write(dir.join("note.txt"), "<script>alert(1)</script>\n").unwrap();
+    let (a, b) = (dir.join("corpus/a.jsonl"), dir.join("corpus/sub/b.jsonl"));
+    record_app_session(&app, PORT, &["inc", "inc"], &a);
+    record_app_session(&app, PORT, &["inc", "note", "inc"], &b);
+    std::fs::remove_file(dir.join("note.txt")).unwrap();
+    let corpus = dir.join("corpus");
+    let replay = |extra: &[&str]| {
+        let mut args = vec!["replay", app.to_str().unwrap(), corpus.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        run_cmd(&args)
+    };
+
+    let (out, err, code) = replay(&["--engines"]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("ok    ") && out.contains("a.jsonl") && out.contains("sub/b.jsonl"), "{out}");
+    assert!(out.contains("2 sessions replayed: every screen identical"), "{out}");
+
+    // A change to what the app shows: both sessions fail, each with a viewer.
+    std::fs::write(&app, source.replace("<h1>Count</h1>", "<h1>Total</h1>")).unwrap();
+    let views = dir.join("views");
+    let (out, err, code) = replay(&["--view", views.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("FAIL  ") && out.contains("2 of 2 sessions differ from their recording"), "{out}");
+    assert!(out.contains("note: this is not the program that was recorded"), "{out}");
+    let page = std::fs::read_to_string(views.join("b.html")).unwrap();
+    assert!(page.starts_with("<!doctype html>") && page.contains(r#""ok":false"#), "{page}");
+    // What the app read and showed is data in the page, never markup: its text is rendered as
+    // text (`&lt;script&gt;`), and in the page's data even the markup's own `<` is `<`, so
+    // no recorded string can end the script it sits in.
+    let escaped_lt = concat!("\\", "u003c"); // the six characters a JSON `<` is written as
+    assert!(!page.contains("<script>alert(1)") && page.contains(&format!("{escaped_lt}p>&lt;script&gt;alert(1)")), "the recorded text stays inert");
+
+    // Taken on purpose: only the screens change, and then the corpus passes.
+    let before_b = std::fs::read_to_string(&b).unwrap();
+    let (out, err, code) = replay(&["--accept"]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("(accepted: 2 of 2 screens now record this program's)") && out.contains("(accepted: 3 of 3 screens now record this program's)"), "{out}");
+    let after_b = std::fs::read_to_string(&b).unwrap();
+    let kinds = |t: &str, kind: &str| t.lines().filter(|l| l.contains(&format!(r#""kind":"{kind}""#))).map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(kinds(&before_b, "event"), kinds(&after_b, "event"), "events and what they read are kept byte for byte");
+    assert_ne!(kinds(&before_b, "view"), kinds(&after_b, "view"));
+    let (out, err, code) = replay(&[]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    let (out, _, _) = replay(&["--accept"]);
+    assert!(out.contains("accept: nothing to change"), "{out}");
+
+    // An app that now reads another file cannot be accepted: record it again.
+    std::fs::write(&app, source.replace("<h1>Count</h1>", "<h1>Total</h1>").replace("note.txt", "other.txt")).unwrap();
+    let (out, err, code) = run_cmd(&["replay", app.to_str().unwrap(), b.to_str().unwrap(), "--accept"]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(err.contains("cannot accept this session") && err.contains("read_text("), "{err}");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), after_b, "a refused accept leaves the session as it was");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Replaying must not cost an app a permission. `helix build --app` infers what an app needs
+/// from everything `ui.app` can reach, std.ui's replay included; the replay hands the viewer
+/// page and the accepted session to the black box, which writes only where the person running
+/// `helix replay` said. So an app that writes nothing is inferred to write nothing.
+#[test]
+fn replaying_costs_an_app_no_permission() {
+    let (out, err, code) = run_cmd(&["effects", "tests/ui/window_app.helix"]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    let app = out.lines().skip_while(|l| !l.starts_with("app:")).take(2).collect::<Vec<_>>().join("\n");
+    assert!(app.starts_with("app:"), "no `app` in:\n{out}");
+    assert!(!app.contains("fs-write") && !app.contains("fs-read"), "std.ui's `app` reaches the file system:\n{app}");
+}
+
+/// Recording must never be what kills a program. Every taped call is fingerprinted by its
+/// arguments, and a write method's receiver is an argument: writing it down to hash it turned
+/// a value that holds one part many times (2^60 leaves as a tree) into an abort for lack of
+/// memory, and a value nested a million deep into a stack overflow — both only with
+/// `HELIX_RECORD` set, for programs that run cleanly without it.
+#[test]
+fn recording_a_value_that_shares_its_parts_or_nests_deep_is_never_a_dead_process() {
+    let dir = std::env::temp_dir().join(format!("helix_tape_big_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = dir.join("s.jsonl");
+    let shared = dir.join("shared.helix");
+    std::fs::write(
+        &shared,
+        "fn dup(n, acc) = if n == 0 then acc else dup(n - 1, [acc, acc])\n\
+         v = dup(60, 1)\n\
+         r = try v.write_json(source_path(\"shared.json\"))\n\
+         print(\"refused: {r.error}\")\n",
+    )
+    .unwrap();
+    let deep = dir.join("deep.helix");
+    std::fs::write(
+        &deep,
+        "fn build(n, acc) = if n == 0 then acc else build(n - 1, [acc])\n\
+         v = build(1000000, 1)\n\
+         w = v.write_json(source_path(\"deep.json\"))\n\
+         print(\"wrote\")\n",
+    )
+    .unwrap();
+    for (prog, want) in [(&shared, "refused: `write_json` would exceed"), (&deep, "wrote")] {
+        let started = std::time::Instant::now();
+        let (out, err, code) = run(&["run", prog.to_str().unwrap()], &[("HELIX_RECORD", session.to_str().unwrap())], "");
+        assert_eq!(code, Some(0), "{} under HELIX_RECORD\nout:\n{out}\nerr:\n{err}", prog.display());
+        assert!(out.contains(want), "out:\n{out}\nerr:\n{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "took {:?}", started.elapsed());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A replay that compared nothing must not say everything matched: a corpus is a CI gate, and
+/// an empty or truncated session, a file that is not a session, or an app file that never
+/// starts an app all passed it — "replayed 0 events: 0 of 0 screens identical", exit 0.
+#[test]
+fn a_replay_that_compares_nothing_fails_and_says_why() {
+    let dir = std::env::temp_dir().join(format!("helix_replay_nothing_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.helix");
+    std::fs::write(
+        &app,
+        "import std.ui\nfn update(m, e) = m\nfn view(m) = <p>{m.n}</p>\n\
+         fn main() = ui.app({title: \"t\", init: {n: 1}, update: update, view: view})\n",
+    )
+    .unwrap();
+    let script = dir.join("script.helix");
+    std::fs::write(&script, "print(1)\n").unwrap();
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p
+    };
+    let empty = write("empty.jsonl", "");
+    let not_json_session = write("other.jsonl", "{\"a\": 1}\n");
+    let unstarted = write("no-start.jsonl", "{\"kind\": \"event\", \"event\": null, \"effects\": []}\n");
+    let no_screens = write("no-screens.jsonl", "{\"kind\": \"start\", \"app\": \"t\", \"effects\": []}\n");
+    for (session, why) in [
+        (&empty, "it is empty"),
+        (&not_json_session, "is not the session's start"),
+        (&unstarted, "is not the session's start"),
+        (&no_screens, "holds no screen to compare"),
+    ] {
+        let (out, err, code) = run_cmd(&["replay", app.to_str().unwrap(), session.to_str().unwrap()]);
+        assert_eq!(code, Some(1), "{}\nout:\n{out}\nerr:\n{err}", session.display());
+        assert!(err.contains("is not a recorded session") && err.contains(why), "{}\nerr:\n{err}", session.display());
+        assert!(!out.contains("identical"), "out:\n{out}");
+    }
+    // A program that never starts an app replays nothing, whatever the session holds.
+    let (out, err, code) = run_cmd(&["replay", script.to_str().unwrap(), no_screens.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(err.contains("the session was not replayed") && err.contains("`ui.app`"), "err:\n{err}");
+    // And in a corpus each is a failure, not an "ok".
+    let corpus = dir.join("corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    std::fs::copy(&empty, corpus.join("empty.jsonl")).unwrap();
+    let (out, err, code) = run_cmd(&["replay", app.to_str().unwrap(), corpus.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("FAIL") && out.contains("1 of 1 sessions differ"), "out:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A corpus folder holding a link back up the tree is walked once: the walk followed links to
+/// folders, found the session again at every level the kernel would resolve (40 of them), and
+/// counted one session as 41. Each session counts once, by the file it is.
+#[cfg(unix)]
+#[test]
+fn a_corpus_counts_each_session_once_however_many_paths_lead_to_it() {
+    const PORT: u16 = 18481;
+    let dir = std::env::temp_dir().join(format!("helix_corpus_links_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("corpus/a")).unwrap();
+    let app = dir.join("app.helix");
+    std::fs::write(
+        &app,
+        format!(
+            "import std.ui\n\
+             fn update(m, e) = match e.msg {{ \"inc\" => {{...m, n: m.n + 1}}, _ => m }}\n\
+             fn view(m) = <p>{{m.n}}</p>\n\
+             ui.app({{title: \"Links\", init: {{n: 0}}, update: update, view: view, port: {PORT}}})\n"
+        ),
+    )
+    .unwrap();
+    let session = dir.join("corpus/a/s.jsonl");
+    record_app_session(&app, PORT, &["inc"], &session);
+    std::os::unix::fs::symlink("..", dir.join("corpus/a/up")).unwrap();
+    std::os::unix::fs::symlink(&session, dir.join("corpus/also.jsonl")).unwrap();
+    let (out, err, code) = run_cmd(&["replay", app.to_str().unwrap(), dir.join("corpus").to_str().unwrap()]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("1 session replayed"), "out:\n{out}");
+    assert_eq!(out.lines().filter(|l| l.starts_with("ok")).count(), 1, "out:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--view` on a corpus keeps a viewer for each session that fails, and two sessions with the
+/// same file name in different folders each keep their own: the viewer was named by the file's
+/// name alone, so `a/s.jsonl` and `b/s.jsonl` wrote the same `s.html` and the second replaced
+/// the first.
+#[test]
+fn a_corpus_keeps_one_viewer_per_failing_session_even_when_their_names_match() {
+    const PORT: u16 = 18482;
+    let dir = std::env::temp_dir().join(format!("helix_corpus_views_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("corpus/a")).unwrap();
+    std::fs::create_dir_all(dir.join("corpus/b")).unwrap();
+    let app = dir.join("app.helix");
+    let source = |label: &str| {
+        format!(
+            "import std.ui\n\
+             fn update(m, e) = match e.msg {{ \"inc\" => {{...m, n: m.n + 1}}, _ => m }}\n\
+             fn view(m) = <p>{label} {{m.n}}</p>\n\
+             ui.app({{title: \"Views\", init: {{n: 0}}, update: update, view: view, port: {PORT}}})\n"
+        )
+    };
+    std::fs::write(&app, source("Count")).unwrap();
+    record_app_session(&app, PORT, &["inc"], &dir.join("corpus/a/s.jsonl"));
+    record_app_session(&app, PORT, &["inc", "inc"], &dir.join("corpus/b/s.jsonl"));
+    // A change on purpose: both sessions now fail, and each keeps its viewer.
+    std::fs::write(&app, source("Total")).unwrap();
+    let views = dir.join("views");
+    let (out, err, code) = run_cmd(&["replay", app.to_str().unwrap(), dir.join("corpus").to_str().unwrap(), "--view", views.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("2 of 2 sessions differ"), "out:\n{out}");
+    let (a, b) = (views.join("a/s.html"), views.join("b/s.html"));
+    assert!(a.is_file() && b.is_file(), "viewers: {:?}\nout:\n{out}", std::fs::read_dir(&views).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()));
+    assert_ne!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap(), "each viewer shows its own session");
+    assert!(out.contains(&a.display().to_string()) && out.contains(&b.display().to_string()), "out:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The replay corpus of the mobile shell (areeb-h/rust-mobile, ADR 0069 D6): real sessions
+/// recorded on Android, with the apps they came from, copied into `tests/ui/rust-mobile/`. That
+/// repository gates its own changes on replaying them; a Helix change that would fail them must
+/// fail here first. They were recorded by Helix b3f898d, whose calls carry text fingerprints
+/// (`args`), so they also pin that older sessions keep replaying after the fingerprint changed.
+#[test]
+fn a_mobile_shells_replay_corpus_still_replays() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/rust-mobile");
+    let mut old_fingerprints = 0;
+    for (app, want) in [("stopwatch", "1 session replayed: every screen identical"), ("inputs", "2 sessions replayed: every screen identical")] {
+        let dir = format!("{root}/corpus/{app}");
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            old_fingerprints += std::fs::read_to_string(e.path()).unwrap().matches(r#""args":""#).count();
+        }
+        let (out, err, code) = run_cmd(&["replay", &format!("{root}/{app}.helix"), &dir, "--engines"]);
+        assert_eq!(code, Some(0), "{app}\nout:\n{out}\nerr:\n{err}");
+        assert!(out.contains(want), "{app}\nout:\n{out}");
+    }
+    // The compatibility path is exercised, not just present: these sessions hold b3f898d's
+    // fingerprints. If the corpus is ever re-recorded, keep a session that does.
+    assert!(old_fingerprints >= 30, "the corpus holds {old_fingerprints} text fingerprints");
 }
 
 /// `helix <args>` with no stdin and no extra environment.
@@ -5593,9 +7377,9 @@ fn an_apps_utility_classes_are_generated_as_its_view_uses_them() {
         ask(format!("POST /event HTTP/1.0\r\nHost: {host}\r\n{cookie}Content-Length: {}\r\n\r\n{body}", body.len()))
     };
     let page = ask(format!("GET / HTTP/1.0\r\nHost: {host}\r\n{cookie}\r\n"));
-    let util = page.split("<style id=\"hx-util\">").nth(1).and_then(|s| s.split("</style>").next()).unwrap_or("").to_string();
+    let util = page.split("<style id=\"hx-util\"").nth(1).and_then(|s| s.split_once('>')).and_then(|(_, s)| s.split("</style>").next()).unwrap_or("").to_string();
     assert!(util.contains(".p-4 { padding: calc(var(--spacing) * 4); }"), "{util}");
-    assert!(util.contains(".rounded-card { border-radius: var(--r-card); }") && util.contains(".text-sm {"), "{util}");
+    assert!(util.contains(".rounded-card { border-radius: calc(var(--r-card) * var(--smooth, 1)); corner-shape: var(--corner, round); }") && util.contains(".text-sm {"), "{util}");
     assert!(!util.contains("text-2xl"), "only the classes the view uses");
     assert!(page.contains("@layer hx-components, hx-utilities;"), "utilities come after the components");
 
@@ -5625,7 +7409,7 @@ fn an_apps_utility_classes_are_generated_as_its_view_uses_them() {
     let after = read_for(&mut events, 800);
     assert!(after.contains("data: ") && !after.contains("\"util\":"), "no utility to add, so no stylesheet: {after}");
     let page = ask(format!("GET / HTTP/1.0\r\nHost: {host}\r\n{cookie}\r\n"));
-    let util = page.split("<style id=\"hx-util\">").nth(1).and_then(|s| s.split("</style>").next()).unwrap_or("");
+    let util = page.split("<style id=\"hx-util\"").nth(1).and_then(|s| s.split_once('>')).and_then(|(_, s)| s.split("</style>").next()).unwrap_or("");
     assert!(!util.contains("display:none") && !util.contains("red;"), "the attack never reaches the stylesheet: {util}");
     assert!(!page.contains("<script>alert") && page.contains("&lt;script&gt;alert"), "and is only ever text in an attribute");
     drop(run);
@@ -6899,7 +8683,14 @@ fn no_new_panicking_calls_on_user_reachable_paths() {
         // `request.borrow_mut()` in `poll_request` and `reply.borrow_mut()` in `respond`. Each
         // is a one-expression borrow of a cell only that arm touches, released before any
         // other call — the reply closure runs AFTER `take()` has ended the borrow.
-        ("src/serve.rs", 25),
+        // 25 -> 29 (a streaming backlog drains from `wait`): `pending.borrow()` (does it have a
+        // backlog), `stream.borrow()` (held across `poll`, as before), and in the flush after
+        // it `stream.borrow_mut()`, `pending.borrow_mut()` and `abandon(&mut pending.borrow_mut())`.
+        // The poll's guards are all shared and end with their block, before the flush; each
+        // flush guard lives for one connection's turn, `stream` and `pending` are distinct
+        // cells, and the leaves called (`flush_backlog`, `abandon`) touch only what they are
+        // handed, never the interpreter — so nothing can re-enter and borrow a cell held.
+        ("src/serve.rs", 29),
         ("src/cookiejar.rs", 7),
         ("src/autodiff.rs", 13),
         ("src/regexes.rs", 2),
@@ -6937,7 +8728,9 @@ fn no_new_panicking_calls_on_user_reachable_paths() {
         // before the op, the same stack-shape invariant the other 57 rely on.
         // 65 as of `Op::GetFieldOrMissing` (2026-09-04): one more `stack.pop().unwrap()`
         // under the same invariant, proven at the site.
-        ("src/vm.rs", 66),
+        // 66 -> 65: `Op::UpdateRecord` reads its base where it sits on the stack and
+        // overwrites it, so its `stack.pop().unwrap()` is gone.
+        ("src/vm.rs", 65),
         ("src/bytecode.rs", 1),
         ("src/bytecode/comprehensions.rs", 0),
         ("src/bytecode/ops.rs", 0),
@@ -14692,9 +16485,15 @@ fn build_says_which_runtime_the_program_needs() {
         o
     };
 
-    // A frame is the clearest case: it cannot even be CONSTRUCTED without the feature.
+    // A frame is the clearest case: it cannot even be CONSTRUCTED without an engine.
+    // The engine to name is `native-df`, the one the default, `appliance` and `mobile`
+    // builds carry since ADR 0033 Stage 4. This line used to say `dataframes` (polars),
+    // which sent anyone sizing a runtime towards the ~60 MB engine no shipped build has;
+    // `native-df` is the smallest feature that constructs a frame. Only the feature NAME
+    // changed: the `needs: <list>` shape the plain form promises below is the same.
     let o = build("print(dataframe({a: [1, 2]}).count())\n");
-    assert!(o.contains("needs: dataframes"), "expected dataframes:\n{o}");
+    assert!(o.contains("needs: native-df"), "expected native-df:\n{o}");
+    assert!(!o.contains("dataframes"), "a frame does not need polars:\n{o}");
 
     // Two at once, sorted, so the line is stable to read and to diff.
     let o = build("print(\"abc\".re_match(\"b\"), http_get(\"http://x/\"))\n");
@@ -16651,6 +18450,7 @@ fn has_feature_answers_for_the_build_it_is_in() {
         ("database", cfg!(feature = "db")),
         ("dataframes", cfg!(feature = "dataframes")),
         ("default", cfg!(feature = "default")),
+        ("desktop", cfg!(feature = "desktop")),
         ("http", cfg!(feature = "http")),
         // The one answer that also depends on the TARGET: the feature compiles Cranelift in
         // everywhere, but native code is generated only on the targets written out here —
@@ -16668,6 +18468,7 @@ fn has_feature_answers_for_the_build_it_is_in() {
         ),
         ("managed", cfg!(feature = "managed")),
         ("mimalloc", cfg!(feature = "mimalloc")),
+        ("mobile", cfg!(feature = "mobile")),
         ("native-df", cfg!(feature = "native-df")),
         ("postgres", cfg!(feature = "postgres")),
         ("python", cfg!(feature = "python")),
@@ -18938,4 +20739,839 @@ fn values_nested_100k_deep_print_compare_serialize_and_free() {
     let (_, err, code) = run_source(src, &[], "deep_shared_print");
     assert_eq!(code, Some(1), "stderr:\n{err}");
     assert!(err.contains("`print` would exceed 1073741824 bytes"), "{err}");
+}
+
+/// A value that holds one sub-value twice at each of sixty levels: sixty-one containers,
+/// 2^60 leaves. Walks that followed paths (`==`, `unique`, `contains`, sorting) never
+/// finished; walks that built a tree from it (`v + 1`, the sort-key check, a table cell)
+/// ran out of memory and killed the process. Every walk now answers once per distinct
+/// container (`deep::once`), and text past the one-string cap is refused.
+/// `scripts/deepvalues.py` holds every operation to this at 100,000 levels in CI.
+#[test]
+fn values_that_share_a_part_cost_what_they_are_not_the_paths_through_them() {
+    let src = r#"fn arr(x, n) = if n == 0 then x else arr([x, x], n - 1)
+fn tup(x, n) = if n == 0 then x else tup((x, x), n - 1)
+fn rec(x, n) = if n == 0 then x else rec({a: x, b: x}, n - 1)
+v = arr(1, 60)
+w = arr(1, 60)
+print(v == w, v != w, v == arr(2, 60), [v, w].unique().count(), [v].contains(w), [v, w].frequencies().count())
+print((v + 1) == arr(2, 60), (v * 2) == arr(2, 60), abs(arr(-1, 60)) == v, is_nan(v) == arr(false, 60))
+print(rec(1, 60) == rec(1, 60), {k: rec(1, 60)} == {k: rec(2, 60)})
+a = tup(1, 60)
+b = tup(2, 60)
+print(a < b, a >= b, [b, a].sort()[0] == a, [a, b].min() == a, [b, a].sort_by((t) => t)[1] == b)
+r = try "{v}"
+print(r.ok, r.error)
+j = try v.to_json()
+print(j.ok, j.error)
+t = try tensor(v)
+print(t.ok, t.error)
+print([{c: v}].to_table().length() < 1000, [{c: rec(1, 60)}].to_markdown().length() < 1000)
+print(arr(1, 3), tup(1, 2), rec(1, 1))
+"#;
+    let want = "true false false 1 true 1\n\
+                true true true true\n\
+                true false\n\
+                true false true true true\n\
+                false `interpolation` would exceed 1073741824 bytes\n\
+                false `to_json` would exceed 1073741824 bytes\n";
+    let mut outs = Vec::new();
+    for env in [&[][..], &[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+        let (out, err, code) = run_source(src, env, "shared_values");
+        assert_eq!(code, Some(0), "on {env:?}; stderr:\n{err}");
+        assert!(out.starts_with(want), "on {env:?}:\n{out}");
+        outs.push(out);
+    }
+    assert!(outs.windows(2).all(|w| w[0] == w[1]), "engines disagree: {outs:?}");
+    let lines: Vec<&str> = outs[0].lines().collect();
+    assert!(lines[6].starts_with("false tensor shape ") && lines[6].ends_with(" is too large to allocate"), "{}", lines[6]);
+    assert_eq!(lines[7], "true true");
+    // A shallow value that shares still prints as the tree it describes.
+    assert_eq!(lines[8], "[[[1, 1], [1, 1]], [[1, 1], [1, 1]]] ((1, 1), (1, 1)) {a: 1, b: 1}");
+}
+
+// --- `for` loops and compound assignment (ADR 0066). -----------------------------------------
+
+/// Run `src` on every engine and answer the one result they agree on.
+fn on_every_engine(src: &str, tag: &str) -> (String, String, Option<i32>) {
+    let mut seen: Option<(String, String, Option<i32>)> = None;
+    for (engine, env) in ENGINES {
+        let (out, err, code) = run_source(src, env, &format!("{tag}_{engine}"));
+        // The temp file is named per engine; the text must not differ otherwise.
+        let got = (out, err.replace(&format!("{tag}_{engine}"), tag), code);
+        match &seen {
+            None => seen = Some(got),
+            Some(first) => assert_eq!(first, &got, "engines disagree ({engine}) on:\n{src}"),
+        }
+    }
+    seen.expect("three engines ran")
+}
+
+/// Every refusal ADR 0066 names: its message, its hint, the line and column it points at —
+/// identical on all three engines, and never showing a name the parser made up.
+#[test]
+fn for_loop_refusals_say_what_to_write_instead() {
+    // (program, message, a phrase of the hint, "line:col")
+    let cases: &[(&str, &str, &str, &str)] = &[
+        // No `break`, no `continue`.
+        (
+            "fn f(xs) = do {\n  n = 0\n  for x in xs {\n    n += x\n    if n > 3 then break else n\n  }\n  n\n}\nprint(f([1, 2]))",
+            "a `for` loop has no `break`",
+            "cut the sequence first: `for x in xs.take_while(x => x < limit) { … }`",
+            "5:19",
+        ),
+        (
+            "for x in [1, 2] {\n  continue\n}",
+            "a `for` loop has no `continue`",
+            "choose the elements first: `for x in xs.filter(x => x > 0) { … }`",
+            "2:3",
+        ),
+        // No value.
+        (
+            "xs = [1, 2]\nys = for x in xs { x * 2 }\nprint(ys)",
+            "a `for` loop is a statement; to build a collection use `xs.map(…)`",
+            "`ys = xs.map(x => x * 2)` builds an array",
+            "2:6",
+        ),
+        (
+            "fn f(xs) = for x in xs { print(x) }",
+            "a `for` loop is a statement; to build a collection use `xs.map(…)`",
+            "a loop has no value",
+            "1:12",
+        ),
+        // A name of the body's own, read after the loop.
+        (
+            "fn f(xs) = do {\n  for x in xs {\n    last = x\n  }\n  last\n}\nprint(f([1]))",
+            "`last` is not defined",
+            "it was first bound inside the `for` body, so it does not outlive an iteration; bind it before the loop to carry it out",
+            "5:3",
+        ),
+        (
+            "for x in [1, 2] {\n  double = (y) => y * 2\n}\nprint(double(2))",
+            "`double` is not a known function",
+            "it was first bound inside the `for` body, so it does not outlive an iteration; bind it before the loop to carry it out",
+            "4:7",
+        ),
+        // …and the loop's own variable.
+        (
+            "for i in range(3) {\n  print(i)\n}\nprint(i)",
+            "`i` is not defined",
+            "it is the `for` loop's own variable, so it does not outlive an iteration",
+            "4:7",
+        ),
+        // Compound assignment to a name that is not bound.
+        (
+            "fn f(xs) = do {\n  total += 1\n  total\n}",
+            "`total` is not bound, so `+=` has nothing to update",
+            "`total += value` is `total = total + value`, so `total` needs a value first — bind it with a plain `total = …` above this line.",
+            "2:3",
+        ),
+        (
+            "count *= 2",
+            "`count` is not bound, so `*=` has nothing to update",
+            "bind it with a plain `count = …` above this line",
+            "1:1",
+        ),
+        (
+            "for x in [1] {\n  seen = x\n}\nseen -= 1",
+            "`seen` is not bound, so `-=` has nothing to update",
+            "it was first bound inside the `for` body",
+            "4:1",
+        ),
+        // A top-level loop assigns `mut` names; another gets the error it always got.
+        (
+            "total = 0\nfor x in [1, 2] {\n  total += x\n}",
+            "`total` is immutable and cannot be reassigned",
+            "mut total",
+            "3:3",
+        ),
+        // A `mut` global is not updated from inside a function, by a loop or otherwise.
+        (
+            "mut count = 0\nfn f(xs) = do {\n  for x in xs {\n    count += 1\n  }\n  count\n}",
+            "`count` is a mutable global; this binding would shadow it, not update it",
+            "the global keeps its old value",
+            "4:5",
+        ),
+        // No assignment inside `if`.
+        (
+            "fn f(xs) = do {\n  t = 0\n  for x in xs {\n    if x > 0 then t += x else t\n  }\n  t\n}",
+            "an `if` cannot hold an assignment",
+            "`total = if x > 0 then total + x else total`",
+            "4:21",
+        ),
+        // Only a name is updated.
+        (
+            "r = {n: 1}\nr.n += 1",
+            "expected end of line after statement, found `+=`",
+            "only a NAME can be updated",
+            "2:5",
+        ),
+        // Something that is not a sequence: known to the checker…
+        (
+            "for i in 10 {\n  print(i)\n}",
+            "`for` needs something to iterate — an Array, a `range(…)`, `d.items()` — and this is an Int",
+            "To count, write `for i in range(n) { … }`",
+            "1:10",
+        ),
+        (
+            "fn f() = do {\n  n = 0\n  for ch in \"abc\" {\n    n += 1\n  }\n  n\n}\nprint(f())",
+            "`for` needs something to iterate — an Array, a `range(…)`, `d.items()` — and this is a String",
+            "a string's characters `for ch in s.chars() { … }`",
+            "3:13",
+        ),
+        // …and known only when it runs: the same sentence.
+        (
+            "fn f(v) = do {\n  n = 0\n  for x in v {\n    n += 1\n  }\n  n\n}\nprint(f(10))",
+            "`for` needs something to iterate — an Array, a `range(…)`, `d.items()` — and this is an Int",
+            "To count, write `for i in range(n) { … }`",
+            "3:12",
+        ),
+        (
+            "fn f(v) = do {\n  for (k, n) in v {\n    print(k)\n  }\n  0\n}\nprint(f({\"a\": 1}))",
+            "`for` needs something to iterate — an Array, a `range(…)`, `d.items()` — and this is a Dict",
+            "entries are `for (k, v) in d.items() { … }`",
+            "2:17",
+        ),
+        (
+            "fn f(v) = do {\n  for x in v {\n    print(x)\n  }\n  0\n}\nprint(f(missing))",
+            "`for` needs something to iterate — an Array, a `range(…)`, `d.items()` — and this is `missing`",
+            "a loop walks a sequence",
+            "2:12",
+        ),
+        // The spellings of other languages.
+        (
+            "xs = [1, 2]\nfor x in xs:\n    print(x)",
+            "expected `{` to open the `for` body, found `:`",
+            "the body of a loop goes in braces, not after a colon: `for x in xs { total += x }`",
+            "2:12",
+        ),
+        (
+            "for i in range(10):\n    print(i)",
+            "expected `{` to open the `for` body, found `:`",
+            "Indentation means nothing to Helix",
+            "1:19",
+        ),
+        (
+            "for (i = 0; i < 3; i++) { print(i) }",
+            "unexpected character `;`",
+            "`for i in range(n) { … }` runs `i` from 0 to n - 1",
+            "1:11",
+        ),
+        (
+            "for (i in 1:3) { print(i) }",
+            "a `for` loop takes no parentheses around its header",
+            "a loop is written `for x in xs { … }`",
+            "1:1",
+        ),
+        (
+            "for (const x of [1, 2]) { print(x) }",
+            "a `for` loop takes no parentheses around its header",
+            "`for i in range(n) { … }` counts from 0",
+            "1:1",
+        ),
+        (
+            "foreach x in [1, 2] { print(x) }",
+            "Helix spells `foreach` as `for`",
+            "a loop is written `for x in xs { … }`",
+            "1:1",
+        ),
+        (
+            "for x of [1, 2] { print(x) }",
+            "expected end of line after statement, found `x`",
+            "a loop is written `for x in xs { … }`",
+            "1:5",
+        ),
+        (
+            "for x in [1, 2] do\n  print(x)\nend",
+            "expected `{` to open the `for` body, found `do`",
+            "with no `do`",
+            "1:17",
+        ),
+        // A loop is a statement of a block, which still ends in a value.
+        (
+            "fn f(xs) = do {\n  for x in xs {\n    print(x)\n  }\n}",
+            "a `do` block must end with a result expression",
+            "add a final line",
+            "1:12",
+        ),
+        (
+            "for x in [1] { a = 1 b = 2 }",
+            "expected end of line after a line of the `for` body, found `b`",
+            "a block has one statement per line",
+            "1:22",
+        ),
+    ];
+    for (i, (src, message, hint, at)) in cases.iter().enumerate() {
+        let (out, err, code) = on_every_engine(src, &format!("for_refusal_{i}"));
+        assert_eq!(code, Some(1), "should be refused:\n{src}\nstdout: {out}\nstderr: {err}");
+        assert!(
+            err.starts_with(&format!("error: {message}\n")),
+            "for:\n{src}\n  expected the message {message:?}\n  got: {err}"
+        );
+        assert!(err.contains(hint), "for:\n{src}\n  expected the help to say {hint:?}\n  got: {err}");
+        assert!(err.contains(&format!(".helix:{at}\n")), "for:\n{src}\n  expected it at {at}\n  got: {err}");
+        assert!(!err.contains('$'), "a generated name in an error:\n{src}\n{err}");
+        // `helix check` refuses what `helix run` refuses before running, in the same words.
+        let path = std::env::temp_dir().join(format!("helix_it_for_check_{i}.helix"));
+        std::fs::write(&path, src).unwrap();
+        let (_, check_err, check_code) = run(&["check", path.to_str().unwrap()], &[], "");
+        let _ = std::fs::remove_file(&path);
+        assert!(!check_err.contains('$'), "a generated name in a check error:\n{src}\n{check_err}");
+        if check_code == Some(1) {
+            assert!(check_err.contains(message), "check says something else for:\n{src}\n{check_err}");
+        } else {
+            // Only what is known when it runs gets past the checker.
+            assert!(src.contains("print(f("), "check accepted a program run refuses:\n{src}\n{check_err}");
+        }
+    }
+}
+
+/// The loop and the `reduce` it stands for, written by hand, print the same thing — for
+/// bodies put together from lines that assign one, several or none of the names bound
+/// before the loop, with names of their own in between — on every engine.
+#[test]
+fn for_loop_is_the_fold_it_stands_for() {
+    // (the lines as a loop body has them, the same lines with `+=` written out, the names
+    // bound before the loop that they assign)
+    let lines: &[(&str, &str, &[&str])] = &[
+        ("a += x", "a = a + x", &["a"]),
+        ("b = b * 2 - x", "b = b * 2 - x", &["b"]),
+        ("c = c.concat([x])", "c = c.concat([x])", &["c"]),
+        ("t = x * 3\n    a -= t", "t = x * 3\n    a = a - t", &["a"]),
+        ("b *= a", "b = b * a", &["b"]),
+        ("c = c.concat([a + b])", "c = c.concat([a + b])", &["c"]),
+        ("u = [x, a]\n    [p, q] = u\n    b += p * q", "u = [x, a]\n    [p, q] = u\n    b = b + p * q", &["b"]),
+        ("a = if x % 2 == 0 then a + 1 else a - b", "a = if x % 2 == 0 then a + 1 else a - b", &["a"]),
+        ("d /= 2", "d = d / 2", &["d"]),
+        ("w = \"{x}:{a}\"", "w = \"{x}:{a}\"", &[]),
+        ("c = c.concat([c.count()])\n    d += c.count()", "c = c.concat([c.count()])\n    d = d + c.count()", &["c", "d"]),
+        ("f = (y) => y + x\n    a = f(a)", "f = (y) => y + x\n    a = f(a)", &["a"]),
+    ];
+    let mut src = String::new();
+    let mut calls = String::new();
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as usize) % n
+    };
+    let programs = 36;
+    for k in 0..programs {
+        // Zero to four lines; program 0 has none, so one loop carries nothing at all.
+        let count = if k == 0 { 0 } else { 1 + next(4) };
+        let picked: Vec<usize> = (0..count).map(|_| next(lines.len())).collect();
+        let mut carried: Vec<&str> = Vec::new();
+        for &i in &picked {
+            for name in lines[i].2 {
+                if !carried.contains(name) {
+                    carried.push(name);
+                }
+            }
+        }
+        let body = |which: usize| -> String {
+            picked.iter().map(|&i| format!("    {}\n", if which == 0 { lines[i].0 } else { lines[i].1 })).collect()
+        };
+        let head = "  a = 1\n  b = 2\n  c = []\n  d = 64.0\n";
+        src.push_str(&format!(
+            "fn loop{k}(xs) = do {{\n{head}  for x in xs {{\n{}  }}\n  (a, b, c, d)\n}}\n",
+            body(0)
+        ));
+        // By hand: the state is the carried names — one is itself, several are a tuple,
+        // none is `()` — read out at the top of the block and answered at its end.
+        let (state, unpack, rebind) = match carried.as_slice() {
+            [] => ("()".to_string(), String::new(), "  _ = r\n".to_string()),
+            [one] => (one.to_string(), format!("    {one} = st\n"), format!("  {one} = r\n")),
+            many => (
+                format!("({})", many.join(", ")),
+                many.iter().enumerate().map(|(i, n)| format!("    {n} = st[{i}]\n")).collect(),
+                many.iter().enumerate().map(|(i, n)| format!("  {n} = r[{i}]\n")).collect(),
+            ),
+        };
+        src.push_str(&format!(
+            "fn fold{k}(xs) = do {{\n{head}  r = xs.reduce({state}, (st, x) => do {{\n{unpack}{}    {state}\n  }})\n{rebind}  (a, b, c, d)\n}}\n",
+            body(1)
+        ));
+        for xs in ["[]", "[5]", "[3, 1, 4, 1, 5]", "range(1, 7)"] {
+            calls.push_str(&format!("print(loop{k}({xs}))\nprint(fold{k}({xs}))\n"));
+        }
+    }
+    src.push_str(&calls);
+    let (out, err, code) = on_every_engine(&src, "for_differential");
+    assert_eq!(code, Some(0), "stderr:\n{err}\nsource:\n{src}");
+    let printed: Vec<&str> = out.lines().collect();
+    assert_eq!(printed.len(), programs * 4 * 2, "{out}");
+    for (i, pair) in printed.chunks(2).enumerate() {
+        assert_eq!(pair[0], pair[1], "loop{0} and fold{0} differ (call {1}):\n{src}", i / 4, i % 4);
+    }
+    // The bodies did something: not every answer is the starting state.
+    assert!(printed.iter().filter(|l| **l != "(1, 2, [], 64.0)").count() > programs * 4);
+}
+
+/// `for` was a name before it began a loop, and still is everywhere a loop cannot start:
+/// an HTML attribute in markup, a variable, a function. And an operator that only LOOKS
+/// like a compound assignment keeps the tokens — and so the error — it had.
+#[test]
+fn for_is_still_a_name_where_it_was_one() {
+    let (out, err, code) = on_every_engine(
+        "import std.ui\nfor = 3\nprint(for + 1)\nfn each(for, f) = f(for)\nprint(each(4, (for) => for * 2))\n\
+         r = {for: \"x\", in: 1}\nprint(r.for)\nv = <label for=\"name\">Name</label>\nprint(v.props)\n",
+        "for_name",
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "4\n8\nx\n{attrs: {for: \"name\"}}\n");
+    // A function called `for` is called, pattern-shaped arguments and all.
+    let (out, err, code) = on_every_engine("fn for(a, b) = a + b\nx = 1\ny = 2\nfor (x, y)\nprint(for(x, y))\n", "for_call");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "3\n");
+    for (src, message) in [
+        ("a = 1\nb = 2\nprint(a +== b)", "unexpected `==`"),
+        ("a = 1\nb = a +=> 2", "unexpected `=>`"),
+        ("a = 1\nb = (a + = 2)", "unexpected `=`"),
+    ] {
+        let (_, err, code) = on_every_engine(src, "for_not_compound");
+        assert_eq!(code, Some(1), "{src}");
+        assert!(err.contains(message), "for {src:?}: {err}");
+    }
+}
+
+/// A loop in a session carries the names its earlier lines bound, and `+=` finds them.
+#[test]
+fn for_loop_in_a_session_carries_earlier_lines() {
+    let (out, err, _) = run(
+        &["repl"],
+        &[],
+        "mut total = 0\nmut n = 0\nfor x in [1, 2, 3] { total += x }\ntotal += 10\n\
+         for x in [1, 2] { for y in [x] { n += y } }\nfor x in [5] { total += x }\nprint(total, n)\nnope += 1\n",
+    );
+    assert!(out.contains("21 3"), "stdout: {out}\nstderr: {err}");
+    assert!(err.contains("`nope` is not bound, so `+=` has nothing to update"), "{err}");
+    assert!(!err.contains('$') && !out.contains('$'), "{out}\n{err}");
+}
+
+/// `helix describe for` and `helix search loop` answer with the notation and its fold.
+#[test]
+fn for_loop_is_described_and_found() {
+    let (out, err, code) = run(&["describe", "for"], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("for x in xs {") && out.contains("IS A FOLD") && out.contains("reduce"), "{out}");
+    let (out, err, code) = run(&["search", "loop"], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.lines().any(|l| l.contains("for x in xs {")), "{out}");
+    let (out, _, code) = run(&["describe", "+="], &[], "");
+    assert_eq!(code, Some(0));
+    assert!(out.contains("name += value") && out.contains("n = n + 1"), "{out}");
+}
+
+/// A `for` in a rule is refused by `helix emit rust` as a loop — not as the `reduce`, the
+/// tuple read or the `type_of` the parser wrote it with.
+#[test]
+fn emit_rust_refuses_a_for_loop_by_name() {
+    let dir = std::env::temp_dir().join(format!("helix_emit_for_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let rule = dir.join("rule.helix");
+    let out = dir.join("rule.rs");
+    for body in [
+        "do {\n  total = 0\n  for x in xs {\n    total += x.count()\n  }\n  total\n}",
+        "do {\n  total = 0\n  for x in xs {\n    total += x.count()\n    n = 1\n    total += n\n  }\n  total\n}",
+        "do {\n  total = 0\n  for x in [\"a\", \"b\"] {\n    total += x.count()\n  }\n  total + xs.count()\n}",
+    ] {
+        std::fs::write(&rule, format!("## rust: pub fn total(xs: &[String]) -> i64\nfn total(xs) = {body}\n")).unwrap();
+        let (_, err, code) = run(&["emit", "rust", rule.to_str().unwrap(), "-o", out.to_str().unwrap()], &[], "");
+        assert_ne!(code, Some(0), "a loop in a rule was emitted:\n{body}");
+        assert!(err.contains("a `for` loop is not translated by `helix emit rust` yet"), "{err}");
+        assert!(err.contains("xs.reduce(init, (acc, x) => …)"), "{err}");
+        assert!(err.contains("rule.helix:4: "), "the refusal points at the loop's line: {err}");
+        assert!(!err.contains('$') && !err.contains("type_of"), "{err}");
+    }
+    // What `helix effects` says of a function is what it says of the fold: the `raise` the
+    // parser guards a loop with is the loop's, not something the function does.
+    std::fs::write(
+        &rule,
+        "fn looped(xs) = do {\n  t = 0\n  for x in xs {\n    t += x\n  }\n  t\n}\nfn folded(xs) = xs.reduce(0, (t, x) => t + x)\n\
+         fn guarded(x) = if x > 0 then x else raise(\"negative\")\n",
+    )
+    .unwrap();
+    let (out, err, code) = run(&["effects", rule.to_str().unwrap()], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("looped: no authority, reproducible"), "{out}");
+    assert!(out.contains("folded: no authority, reproducible"), "{out}");
+    assert!(out.contains("guarded: no authority, not reproducible"), "{out}");
+    assert!(!out.contains('$'), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A REPL session is a script fed one line at a time, so a second top-level `{a, b} = r`
+/// binding NEW names must work exactly as it does on the next line of a script. It did
+/// not: the parser numbered its destructure temporaries from `$rec0` afresh on every
+/// line, so the second line rebound the first line's immutable temp and the error named
+/// it — *"`$rec0` is immutable"*, with the advice to declare `mut $rec0`, a name nobody
+/// wrote and nobody can write. Re-destructuring the SAME names is still refused, by the
+/// user's own name, exactly as a script refuses it.
+#[test]
+fn repl_destructures_twice_without_leaking_a_temp_name() {
+    let session = "r = {a: 1, b: 2}\n{a, b} = r\ns = {c: 10, d: 20}\n{c, d} = s\nprint(a + b + c + d)\n\
+                   [p, q] = [1, 2]\n[u, v] = [3, 4]\nprint(p + q + u + v)\n{a} = r\n";
+    let (out, err, code) = run(&["repl"], &[], session);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert!(out.contains("33"), "the second record destructure must bind: {out:?} / {err}");
+    assert!(out.contains("10"), "the second array destructure must bind: {out:?} / {err}");
+    assert!(!err.contains('$') && !out.contains('$'), "an internal `$` name leaked: {err}");
+    // The third `{a} = r` rebinds `a`: refused under the user's name, as a script does.
+    assert!(err.contains("`a` is immutable"), "rebinding `a` names `a`: {err}");
+    let script = std::env::temp_dir().join("helix_it_repl_destructure_twice.helix");
+    std::fs::write(&script, "r = {a: 1, b: 2}\n{a, b} = r\n{a} = r\n").unwrap();
+    let (_, serr, scode) = run(&[script.to_str().unwrap()], &[], "");
+    let _ = std::fs::remove_file(&script);
+    assert_eq!(scode, Some(1));
+    assert!(serr.contains("`a` is immutable"), "the script's refusal, for comparison: {serr}");
+}
+
+/// The first guesses a benchmark author made — Python's, Node's and Rust's names for
+/// file I/O and for growing an array, and a prefix of a DataFrame method — each got an
+/// error that pointed nowhere ("is not a known function", "no similar method"). Each now
+/// names the Helix spelling, identically from `helix check` and from all three engines.
+#[test]
+fn common_guesses_get_a_help_naming_the_helix_spelling() {
+    let cases: [(&str, &str, &str, &str); 9] = [
+        ("read_file", "x = read_file(\"a.txt\")\n", "`read_file` is not a known function", "`read_text(path)`"),
+        ("write_text", "write_text(\"a.txt\", \"hi\")\n", "`write_text` is not a known function", "`s.write_to(path)`"),
+        ("write_file", "write_file(\"a.txt\", \"hi\")\n", "`write_file` is not a known function", "`s.write_to(path)`"),
+        ("push", "xs = [1, 2]\nys = xs.push(3)\n", "an Array has no method `push`", "`xs.concat([x])` returns a NEW array"),
+        ("append", "xs = [1, 2]\nys = xs.append(3)\n", "an Array has no method `append`", "`xs.concat([x])` returns a NEW array"),
+        // A receiver the checker cannot type: the refusal is the ENGINES' own, not the checker's.
+        ("push_rt", "xs = \"[1, 2]\".parse_json()\nys = xs.push(3)\n", "an Array has no method `push`", "`xs.concat([x])`"),
+        ("dict", "d = dict([[\"a\", 1]])\n", "`dict` takes 0 arguments, got 1", "`pairs.to_dict()`"),
+        ("dict_rt", "f = (p) => dict(p)\nprint(f([1]))\n", "`dict` takes 0 arguments, got 1", "`pairs.to_dict()`"),
+        ("col", "df = dataframe({x: [1, 2]})\nc = df.col(@x)\n", "a DataFrame has no method `col`", "help: did you mean `column`?"),
+    ];
+    let dir = std::env::temp_dir().join("helix_it_common_guesses");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (tag, src, msg, help) in cases {
+        let path = dir.join(format!("{tag}.helix"));
+        std::fs::write(&path, src).unwrap();
+        let p = path.to_str().unwrap();
+        let mut seen: Option<String> = None;
+        for (engine, env) in ENGINES {
+            let (_, err, code) = run(&["run", p], env, "");
+            assert_eq!(code, Some(1), "{tag} on {engine}: {err}");
+            assert!(err.contains(msg), "{tag} on {engine}: wanted {msg:?}, got: {err}");
+            assert!(err.contains("help:") && err.contains(help), "{tag} on {engine}: wanted help {help:?}, got: {err}");
+            assert!(!err.contains("no similar method"), "{tag} on {engine}: {err}");
+            if let Some(prev) = &seen {
+                assert_eq!(prev, &err, "{tag}: the engines disagree");
+            }
+            seen = Some(err);
+        }
+        if !tag.ends_with("_rt") || tag == "dict_rt" {
+            let (out, err, code) = run(&["check", p], &[], "");
+            assert_eq!(code, Some(1), "{tag}: `helix check` must refuse it: {out}{err}");
+            let all = format!("{out}{err}");
+            assert!(all.contains(msg) && all.contains(help), "{tag}: `helix check` gave: {all}");
+            assert!(all.contains(seen.as_deref().unwrap().trim_end()), "{tag}: check and run disagree: {all}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // The advice is for the receiver it works on: a String's `push` is not told about an
+    // Array method.
+    let (_, err, _) = run_source("s = \"a\"\nt = s.push(\"b\")\n", &[], "common_guesses_string_push");
+    assert!(err.contains("a String has no method `push`") && !err.contains("concat"), "{err}");
+}
+
+/// `fn main(path, top = 10)`: the checker types `top` as Int from its default, and
+/// `main()` binds the Int 10 — but `--top 3` bound the String `"3"`, so `xs.take(top)`
+/// failed inside `main` with "expected an integer, found String", nowhere near the
+/// command line, and `--help` called the option a String. An unannotated parameter with
+/// a literal Int, Float or Bool default now binds as that type (ADR 0037, "As
+/// implemented"), with the annotated parameter's conversion and error.
+#[test]
+fn an_unannotated_main_parameter_binds_as_its_default_s_type() {
+    let dir = std::env::temp_dir().join("helix_it_main_default_type");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tool = dir.join("top.helix");
+    std::fs::write(
+        &tool,
+        "## Top rows.\nfn main(path, top = 10, scale = 1.5, name = \"x\", low = -2, verbose = false) =\n    \
+         print(\"{[1, 2, 3, 4, 5].take(top)} {type_of(top)} {type_of(scale)} {type_of(name)} {name} {low} {verbose}\")\n",
+    )
+    .unwrap();
+    let t = tool.to_str().unwrap().to_string();
+    for (engine, env) in ENGINES {
+        let (out, err, code) =
+            run(&["run", &t, "in.csv", "--top", "3", "--scale", "2", "--name", "7", "--low", "-1", "--verbose"], env, "");
+        assert_eq!(code, Some(0), "{engine}: {err}");
+        assert_eq!(out.trim(), "[1, 2, 3] Int Float String 7 -1 true", "{engine}");
+        let (out, err, code) = run(&["run", &t, "in.csv"], env, "");
+        assert_eq!(code, Some(0), "{engine}: {err}");
+        assert_eq!(out.trim(), "[1, 2, 3, 4, 5] Int Float String x -2 false", "{engine}");
+        // A value that does not parse is refused at the boundary, naming the flag.
+        let (_, err, code) = run(&["run", &t, "in.csv", "--top", "x"], env, "");
+        assert_eq!(code, Some(1), "{engine}");
+        assert!(err.contains("`--top` expects an Int, but got `x`"), "{engine}: {err}");
+        assert!(!err.contains("found String"), "{engine}: {err}");
+    }
+    let (out, _, code) = run(&["run", &t, "--help"], &[], "");
+    assert_eq!(code, Some(0));
+    assert!(out.contains("Top rows."), "{out}");
+    assert!(out.contains("usage: top <path> [--top <top>] [--scale <scale>] [--name <name>] [--low <low>] [--verbose]"), "{out}");
+    for want in [
+        "--path           String  (required)",
+        "--top            Int  (default: 10)",
+        "--scale          Float  (default: 1.5)",
+        "--name           String  (default: \"x\")",
+        "--low            Int  (default: -2)",
+        "--verbose        Bool  (default: false)",
+    ] {
+        assert!(out.contains(want), "wanted {want:?} in: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The three engines, as `helix` selects them.
+const LIB_DX_ENGINES: [&[(&str, &str)]; 3] = [&[], &[("HELIX_NOJIT", "1")], &[("HELIX_NOVM", "1")]];
+
+/// A fresh temp directory holding `files` (paths may have `/`), for the library tests.
+fn lib_dx_tree(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("helix_libdx_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (name, src) in files {
+        let p = dir.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, src).unwrap();
+    }
+    dir
+}
+
+/// `export NAME = value` is how a library exports a constant (a stylesheet, a size), and it
+/// imports exactly as a function does: by name, or through an alias. An exported function may
+/// use the module's constants, private ones included; a private constant is refused at the
+/// import. `helix describe export` documents the form (it had no entry).
+#[test]
+fn exported_constants_import_like_functions() {
+    let lib = "export STYLE = \"\"\".btn { color: red }\"\"\"\nexport N = 3\nSECRET = 7\n\
+               export fn styled(s) = \"{STYLE}|{s}|{N}|{SECRET}\"\n";
+    let dir = lib_dx_tree(
+        "consts",
+        &[
+            ("lib/theme.helix", lib),
+            ("sel.helix", "import lib.theme.{STYLE, N, styled}\nprint(STYLE)\nprint(N + 1)\nprint(styled(\"x\"))\n"),
+            ("alias.helix", "import lib.theme as th\nprint(th.STYLE)\nprint(th.N * 2)\nprint(th.styled(\"y\"))\n"),
+            ("private.helix", "import lib.theme.{SECRET}\nprint(SECRET)\n"),
+            ("private_q.helix", "import lib.theme as th\nprint(th.SECRET)\n"),
+        ],
+    );
+    let p = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    for env in LIB_DX_ENGINES {
+        let (out, err, code) = run(&[&p("sel.helix")], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, ".btn { color: red }\n4\n.btn { color: red }|x|3|7\n", "{env:?}");
+        let (out, err, code) = run(&[&p("alias.helix")], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, ".btn { color: red }\n6\n.btn { color: red }|y|3|7\n", "{env:?}");
+    }
+    let (out, err, code) = run(&["check", &p("sel.helix"), &p("alias.helix")], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    for f in ["private.helix", "private_q.helix"] {
+        let (_, err, code) = run(&[&p(f)], &[], "");
+        assert_ne!(code, Some(0), "{f}");
+        assert!(err.contains("`SECRET` is not exported by module"), "{f}: {err}");
+    }
+    let (out, err, code) = run(&["describe", "export"], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("export NAME = value") && out.contains("import lib.theme.{STYLE"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// THE way to use a library: a `helix.toml` path dependency and `helix sync`, after which the
+/// dependency's name starts every import of it — the package's own module, a nested one, a
+/// constant, and its components in markup (a lower-case `fn button` and a `fn Card`), on all
+/// three engines and under `helix check`, with no `HELIX_PATH`. A module the dependency does
+/// not have names the manifest that declared it, not the project root it was never looked for in.
+#[test]
+fn a_library_is_a_path_dependency() {
+    let dir = lib_dx_tree(
+        "dep",
+        &[
+            ("rm/helix.toml", "[package]\nname = \"rm\"\nversion = \"0.1.0\"\n"),
+            (
+                "rm/rm.helix",
+                "export STYLE = \"\"\".rm-btn { color: red }\"\"\"\n\
+                 export fn button(variant = \"secondary\", children = []) = {tag: \"button\", props: {class: \"rm-btn {variant}\"}, children: children}\n\
+                 export fn Card(title, children = []) = {tag: \"section\", props: {class: \"rm-card\"}, children: [{tag: \"h2\", props: {}, children: [title]}, ...children]}\n",
+            ),
+            ("rm/widgets/chip.helix", "export fn chip(label) = {tag: \"span\", props: {class: \"chip\"}, children: [label]}\n"),
+            ("app/helix.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrm = { path = \"../rm\" }\n"),
+            (
+                "app/main.helix",
+                "import std.ui\nimport rm\nimport rm.widgets.chip.{chip}\nprint(rm.STYLE)\n\
+                 print(view_html(<rm.Button variant=\"primary\">Save</rm.Button>))\n\
+                 print(view_html(<rm.Card title=\"Plan\"><p>{chip(\"pro\")}</p></rm.Card>))\n",
+            ),
+            ("app/missing.helix", "import rm.widgets.nope\nprint(1)\n"),
+        ],
+    );
+    let app = dir.join("app");
+    let (out, err, code) = run_in(&app, &["sync"], &[], "");
+    assert_eq!(code, Some(0), "sync: {out}{err}");
+    let want = ".rm-btn { color: red }\n<button class=\"rm-btn primary\">Save</button>\n\
+                <section class=\"rm-card\"><h2>Plan</h2><p><span class=\"chip\">pro</span></p></section>\n";
+    for env in LIB_DX_ENGINES {
+        let (out, err, code) = run_in(&app, &["main.helix"], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, want, "{env:?}");
+    }
+    let (out, err, code) = run_in(&app, &["check", "main.helix"], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (_, err, code) = run_in(&app, &["missing.helix"], &[], "");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("`rm` is the dependency declared in") && err.contains("helix.toml"), "{err}");
+    assert!(err.contains("it has no `widgets/nope.helix`") || err.contains("it has no `widgets\\nope.helix`"), "{err}");
+    assert!(!err.contains("under the project root"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ADR 0061 markup for an imported user module reads as std.ui does: `<rm.Button …>` with
+/// `import lib.rm as rm`, props and children, a component the module defines capitalised
+/// (`fn Card`, which the parser used to snake-case to `card` and so could not call) and one it
+/// defines lower-case, on all three engines and `helix check`.
+#[test]
+fn markup_calls_an_imported_modules_components() {
+    let rm = "export fn button(caption = \"\", variant = \"secondary\", children = []) = \
+              {tag: \"button\", props: {class: \"btn {variant}\", aria: {label: caption}}, children: children}\n\
+              export fn Card(title, children = []) = {tag: \"section\", props: {}, children: [{tag: \"h2\", props: {}, children: [title]}, ...children]}\n";
+    let main = "import std.ui\nimport lib.rm as rm\n\
+                print(view_html(<rm.Button variant=\"primary\" caption=\"Save it\">Save <b>now</b></rm.Button>))\n\
+                print(view_html(<rm.Card title=\"T\"><rm.Button>Go</rm.Button></rm.Card>))\n\
+                print(view_html(<ui.Badge s=\"x\" tone=\"ok\" />) == view_html(ui.badge(\"x\", \"ok\")))\n";
+    let sel = "import std.ui\nimport lib.rm.{button}\nprint(view_html(<Button caption=\"x\" />))\n";
+    let dir = lib_dx_tree("markup", &[("lib/rm.helix", rm), ("main.helix", main), ("sel.helix", sel)]);
+    let entry = dir.join("main.helix");
+    let entry = entry.to_str().unwrap();
+    let want = "<button class=\"btn primary\" aria-label=\"Save it\">Save <b>now</b></button>\n\
+                <section><h2>T</h2><button class=\"btn secondary\" aria-label=\"\">Go</button></section>\ntrue\n";
+    for env in LIB_DX_ENGINES {
+        let (out, err, code) = run(&[entry], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, want, "{env:?}");
+    }
+    let (out, err, code) = run(&["check", entry], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    // A component imported by name is not a tag, and the hint says why (it pointed at std.ui).
+    let (_, err, code) = run(&[dir.join("sel.helix").to_str().unwrap()], &[], "");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("`button` is imported by name") && err.contains("<m.Button>"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A parameter (or local) that hides a module-level function and is then called: the run
+/// fails with "`icon` is a Missing, not a function", and the hint now says WHY — on all three
+/// engines alike, and from `helix check` when the checker or the fold meets it. `--lint` notes
+/// it before anything runs. A call of a local that hides nothing keeps the generic hint.
+#[test]
+fn a_parameter_that_hides_a_function_is_named() {
+    let single = "fn icon(n) = \"<{n}>\"\nfn menu(label, icon = missing) = \"{label} {icon(label)}\"\n\
+                  fn main(who: String = \"a\") = print(menu(who))\n";
+    let local = "fn icon(n) = \"<{n}>\"\nfn menu(label) = do {\n  icon = \"star\"\n  icon(label)\n}\n\
+                 fn main(who: String = \"a\") = print(menu(who))\n";
+    let lib = "export fn icon(n) = \"<{n}>\"\n";
+    let imported = "import lib.icons.{icon}\nexport fn menu(label, icon = missing) = icon(label)\n";
+    let entry = "import lib.menu as m\nfn main(who: String = \"a\") = print(m.menu(who))\n";
+    let plain = "fn menu(label, f = missing) = f(label)\nfn main(who: String = \"a\") = print(menu(who))\n";
+    let dir = lib_dx_tree(
+        "shadow",
+        &[
+            ("single.helix", single),
+            ("local.helix", local),
+            ("lib/icons.helix", lib),
+            ("lib/menu.helix", imported),
+            ("entry.helix", entry),
+            ("plain.helix", plain),
+        ],
+    );
+    let p = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    let param_hint = "`icon` here is the parameter `icon` of `menu`, which hides the function `icon` (line 1)";
+    for env in LIB_DX_ENGINES {
+        let (_, err, code) = run(&[&p("single.helix")], env, "");
+        assert_ne!(code, Some(0));
+        assert!(err.contains("`icon` is a Missing, not a function"), "{env:?}: {err}");
+        assert!(err.contains(param_hint), "{env:?}: {err}");
+        let (_, err, _) = run(&[&p("entry.helix")], env, "");
+        assert!(
+            err.contains("`icon` here is the parameter `icon` of `menu`, which hides the `icon` imported from `lib.icons`"),
+            "{env:?}: {err}"
+        );
+        assert!(err.contains("menu.helix:2"), "{env:?}: {err}");
+        let (_, err, _) = run(&[&p("plain.helix")], env, "");
+        assert!(err.contains("`f` is a Missing, not a function") && !err.contains("hides"), "{env:?}: {err}");
+    }
+    // The three engines say it byte for byte alike.
+    let outs: Vec<String> = LIB_DX_ENGINES.iter().map(|env| run(&[&p("single.helix")], env, "").1).collect();
+    assert!(outs.iter().all(|o| *o == outs[0]), "{outs:?}");
+    // The checker refuses the local one before it runs, with the same hint.
+    let (_, err, code) = run(&["check", &p("local.helix")], &[], "");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("`icon` here is a local `icon` bound in `menu`, which hides the function `icon` (line 1)"), "{err}");
+    // `--lint`: a note, never a failure.
+    let (out, err, code) = run(&["check", "--lint", &p("single.helix"), &p("entry.helix"), &p("plain.helix")], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("single.helix:2: `icon(…)` calls the parameter `icon` of `menu`, which hides the function `icon` (line 1)"),
+        "{out}"
+    );
+    assert!(out.contains("menu.helix:2: `icon(…)` calls the parameter `icon` of `menu`, which hides the `icon` imported from `lib.icons`"), "{out}");
+    assert!(!out.contains("`f(…)`"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A props record is data the renderer reads by name, so a key it does not know (`aira:` for
+/// `aria:`, React's `onclick`/`className`/`htmlFor`, an HTML attribute outside `attrs`) is
+/// silently ignored. `helix check --lint` names each literal one with the fix markup gives for
+/// the same mistake; correct props, markup, a props record built at run time and a file's own
+/// `el` are left alone, and the program runs exactly as before.
+#[test]
+fn lint_names_a_props_key_the_renderer_ignores() {
+    let src = "import std.ui\n\
+               fn el(a, b, c) = [a, b, c]\n\
+               base = {class: \"x\"}\n\
+               v = ui.el(\"button\", {aira: {label: \"Close\"}, onclick: \"close\", className: \"b\", clik: \"s\", href: \"/\"}, [])\n\
+               w = ui.el(\"label\", {...base, htmlFor: \"name\", tabIndex: \"0\"}, [])\n\
+               ok = ui.el(\"div\", {class: \"a\", id: \"b\", click: \"go\", value: 1, aria: {label: \"x\"}, attrs: {href: \"/\"}, style: {color: \"red\"}}, [])\n\
+               m = <div class=\"a\" aria-label=\"y\" data-row=\"1\" click=\"go\">hi</div>\n\
+               dynamic = ui.el(\"div\", base, [])\n\
+               mine = el(\"div\", {nope: 1}, [])\n\
+               node = {tag: \"p\", props: {onClick: \"go\"}, children: []}\n\
+               print(view_html(v))\n\
+               print(view_html(<li data-row-id={7}>x</li>))\n\
+               print(view_html(ui.el(\"li\", {data: {row_id: 7}}, [\"x\"])))\n\
+               print(view_html({tag: \"li\", props: {data_row: 1}, children: []}))\n";
+    let dir = lib_dx_tree("props", &[("props.helix", src)]);
+    let f = dir.join("props.helix");
+    let f = f.to_str().unwrap();
+    let (out, err, code) = run(&["check", "--lint", f], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let notes: Vec<&str> = out.lines().filter(|l| l.starts_with("lint ")).collect();
+    for want in [
+        "props.helix:4: `aira` is not a prop a view node reads; did you mean `aria`?",
+        "props.helix:4: `onclick` would be a script handler, which a view cannot carry",
+        "`click: \"save\"` posts {msg: \"save\"} to `update`",
+        "props.helix:4: `className` is `class` in Helix",
+        "props.helix:4: `clik` is not a prop a view node reads; did you mean `click`?",
+        "props.helix:4: `href` is the HTML attribute `href`, which goes in `attrs: {href: …}`",
+        "props.helix:5: `htmlFor` is the HTML attribute `for`, which goes in `attrs: {for: …}`",
+        "props.helix:5: `tabIndex` is the HTML attribute `tabindex`",
+        "`onClick` would be a script handler",
+        "a view's data attributes are one record, `data: {row: …}`, not `data_row`",
+    ] {
+        assert!(notes.iter().any(|n| n.contains(want)), "missing {want:?} in:\n{out}");
+    }
+    // `data` is a prop (markup's `data-row-id` and a record's `data: {row_id: …}` alike): no note.
+    assert_eq!(notes.len(), 9, "{out}");
+    assert!(!out.contains("`nope`"), "{out}");
+    // A lint changes nothing a program does.
+    for env in LIB_DX_ENGINES {
+        let (out, err, code) = run(&[f], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, "<button></button>\n<li data-row-id=\"7\">x</li>\n<li data-row-id=\"7\">x</li>\n<li></li>\n", "{env:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

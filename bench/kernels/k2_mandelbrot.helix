@@ -1,10 +1,11 @@
 # K2 — escape-time Mandelbrot, 1200x1200 grid, max 100 iterations, over
 # x in [-2.1, 0.6] and y in [-1.2, 1.2]. Anchor = Σ of every pixel's iteration
-# count. Helix has no loops, so the escape loop is a tail-recursive fn — and
+# count. Helix has no `while` or `break` (`for` walks a sequence, ADR 0066), so the
+# escape loop — which stops early — is a tail-recursive fn — and
 # because every param is annotated (`Float`/`Int`), the JIT compiles `step` to a
 # native f64 loop. Compare against HELIX_NOJIT=1 to see it.
 #
-# Helix has no argv, so the grid dimension comes from stdin — `??` supplies the
+# The grid dimension comes from stdin (this predates `fn main` arguments, ADR 0037) — `??` supplies the
 # default when read_int() hits EOF. ALWAYS redirect stdin, or a bare `helix run` on
 # a terminal blocks forever waiting for a line:
 #

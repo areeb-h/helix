@@ -1,7 +1,15 @@
 # ADR 0006 — Concurrency, parallelism & scale
 
-- **Status:** Proposed
+- **Status:** Proposed (never formally accepted; the code follows its principle — see the note
+  below)
 - **Date:** 2026-06-21
+- **As implemented (note, 2026-11-28):** the Decision below names Polars, whose lazy plans were
+  the DataFrame engine when it was written. Since [ADR 0033](0033-native-dataframe-engine.md)
+  Stage 4 the default engine is the native one — eager, with parallel CSV and parquet work —
+  and polars is the oracle behind the `dataframes` feature, so layer 1's "lazy, out-of-core"
+  description is polars' and no longer the default build's. Layer 3 exists: array `map` and
+  `filter` run in parallel on rayon, capped by `HELIX_THREADS`, with results independent of it.
+  There is still no `async` and no user threads.
 - **Deciders:** Areeb + Claude
 
 ## Context

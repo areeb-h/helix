@@ -2,8 +2,334 @@
 
 ## Unreleased
 
+### Added
+
+- **A stylesheet rides with its hash.** Frames carry `css_hash` with `css` and `util_hash` with
+  `util` (SHA-256), a new top-level field, compatible within version 1 of the frame protocol; the
+  page's `<style>` elements carry the hash of the sheet they hold, and the page script replaces
+  a sheet only when the hash differs, so a reconnect or an unchanged restyle no longer makes it
+  compare or re-read 70 KB of CSS. A native renderer can skip re-parsing the same way. The sheet
+  is still SENT on every first frame: what a renderer needs never depends on what it says it
+  kept (docs/frames.md, "Stylesheets").
+- **The runtime hooks are public API, versioned with the frames.** The attributes the page
+  script gives behaviour to — events, gestures, motion, focus, dialogs, scrolling — are listed in
+  docs/frames.md ("Runtime hooks") and `helix describe hooks`, and are part of the frame
+  protocol's version: one may be added within a version, none changed or removed without a new
+  one, and a test holds the page script to exactly that list. The page script no longer finds
+  anything by std.ui's class names: a menu kept on screen is `data-onscreen` (was
+  `.context-menu`), a tree's row and its open/close control are `data-tree-select` and
+  `data-tree-toggle` (were `.tree-row` and `.tree-twisty:not(.none)`), and a chart's bands are a
+  `data-roving` group (were `.band`) — so the same behaviour works on any markup, and std.ui's
+  components set the attributes. Each of those four has a prop (`onscreen`, `roving`,
+  `tree_select`, `tree_toggle`; in markup `onscreen`, `tree-select`…), and every hook and every
+  attribute the page sets on itself is reserved: a view's `data:` cannot set one.
+- **The frame protocol is specified and versioned** (ADR 0069 D1, step 1): `docs/frames.md`
+  states what an app's runtime sends a renderer and what it sends back — every top-level field
+  of a frame and when it appears, the six patch operations and exactly how their paths and
+  indices resolve, the node wire, the attributes a renderer reads, the events and their `seq`
+  acknowledgements, and the requests over TCP and over the in-process link — precisely enough
+  to write a renderer from. Every frame now carries `"v": 1`. Within a version a new top-level
+  field may appear and is ignored by a consumer that does not know it; a new operation or a
+  changed or removed field is a new version. The page script checks both: before, a frame with
+  an operation it did not know was applied without it, silently, leaving a screen that was
+  neither the old one nor the app's; now such a frame, or one of a version it does not read, is
+  not applied at all — the page logs it by name, stops applying frames and sending events, and
+  marks itself `data-stopped`. A conformance checker (`tests/frames/check.rs`, the accepted set
+  as one source, its digest pinned per version) drives the stopwatch, the component gallery and
+  the file manager over their real wire on all three engines and checks every frame: fields,
+  operations, node shape, every path applied to a mirror of the tree, and that tree equal to
+  the app's screen after every event; the three engines' streams must be byte-identical. The
+  stopwatch's frames are published as `tests/frames/stopwatch.frames.jsonl` for native
+  renderers' tests (rewritten with `UPDATE_FRAMES=1`).
+- **`smooth:`, the smooth corner on any radius** (ADR 0060): `smooth:rounded-[20px]`,
+  `smooth:rounded-xl`, `smooth:rounded-tl-card`. It writes `corner-shape: superellipse(1.5)` —
+  a curve that eases in from the edge, as Apple's continuous corners do — with the radius scaled
+  by 1.35 where the browser has `corner-shape`, so the corner is as deep as the circle it
+  replaces; elsewhere it is that circle. A capsule (`rounded-full`, a control's token) stays one
+  and `rounded-none` has no corner, so `smooth:` on those, on anything that is not a radius, or
+  on an arbitrary value that is not one plain length (`[50%]`, `[calc(…)]`, `[var(--x)]`)
+  produces nothing.
+- **`export NAME = value` is documented as how a module exports a constant** (a stylesheet, a
+  size table), and pinned by a test: it imports as a function does, by name
+  (`import lib.theme.{STYLE}`) or through an alias (`th.STYLE`); an exported function may use
+  the module's private constants; a private one is refused at the import, naming the module.
+  `helix describe export` (and `helix search export`) now answer: there was no entry.
+- **A parameter that hides a function is named.** `fn menu(label, icon = missing) = … icon(label)`,
+  in a file that defines (or imports by name) `fn icon`, failed with "`icon` is a Missing, not a
+  function" and the generic hint. The hint now says "`icon` here is the parameter `icon` of `menu`,
+  which hides the function `icon` (line 1) …" — identically on all three engines, and from
+  `helix check` when the checker or the fold meets it — and only when that is what happened.
+  `helix check --lint` notes such a call before anything runs (a note, never a failure).
+- **`helix check --lint` names a props key the renderer ignores.** `ui.el("button", {aira: …,
+  onclick: "close", className: "b", href: "/"}, [])` rendered without a word. Each literal key in
+  `ui.el(tag, {…}, kids)`, `ui.with_props(node, {…})` or a `{tag, props, children}` record that a
+  node does not read gets a note with markup's own correction: `did you mean \`aria\`?`, the
+  `click: "save"` a handler name stands for, `class`, `attrs: {for: …}`. A record built at run
+  time, or a spread's fields, is not judged. What a node reads is now ONE list in `src/view.rs`
+  (`NODE_PROPS`); markup's attribute names are derived from it instead of being a second copy.
+- **`bash scripts/gate.sh --quick < /dev/null`**: clippy, the unit tests, `helix check`/`fmt
+  --check` on the changed `.helix` files and the CLI tests a table in the script relates to the
+  changed files (by words in their names), in minutes. It prints that it is NOT the merge bar.
+  The old `GATE_QUICK=1` loop it replaces ran `cargo test --lib`, and the crate's library target
+  is empty, so it ran no unit test at all.
+- **A library is a dependency, documented as THE way to use one.** `[dependencies] rm = { path =
+  "../rm" }` (or a GitHub tag archive as a `url`, pinned by its `sha256`) and `helix sync`, then
+  `import rm`, `import rm.widgets.button.{button}` and `<rm.Button>` resolve from any file with
+  no `HELIX_PATH` (AGENTS.md "Packaging", README, `helix describe import`). An end-to-end test
+  covers a path dependency's own module, a nested module, a constant and its components in
+  markup on all three engines and `helix check`.
+- **`ui.app({stylesheet: "full" | "tokens" | "none"})`: a design system brings its own look.**
+  std.ui always put its whole sheet on the page — tokens, reset, page look and every component —
+  so a design system built on Helix had to fight it. `"tokens"` keeps only std.ui's custom
+  properties (the design's colours, radii, paddings, shadows, type, fonts, springs, and
+  `color-scheme`); `"none"` keeps only what the page's script needs to work: the springs and
+  their transition values, the gesture rules (`touch-action`, no text selection while a drag
+  holds, the dragged node above its siblings with no transition), the layer a shared-element
+  morph draws its old node in, and reduced motion cutting every transition. The default,
+  `"full"`, is the same bytes as before (the sheet is now written in pieces and joined in the old
+  order), so every recorded screen still matches. In every mode the layer order, the utility
+  generator and the app's unlayered `style` are unchanged, and a token utility still reads its
+  token (`bg-accent` is `var(--accent)`): under `"none"` the running app names, once and after
+  its link, each token a page's utilities read that no stylesheet on it defines. An unknown
+  value is refused at `ui.app`, naming the three, before a port opens. Measured: a small app's
+  stylesheet is 69,981 bytes full, 20,891 with tokens, 6,064 with none (first page 134,468 /
+  85,378 / 70,551); the gallery's 72,416 / 23,326 / 8,499 (first page 247,034 / 197,944 /
+  183,117).
+- **A replay tells a changed stylesheet from a changed screen.** A recorded screen was one hash
+  of its tree, theme and stylesheet, so any CSS change — a Helix upgrade's std.ui, a design
+  system's new tokens — made every screen of every session "differ". Each screen now also
+  records `tree` (the HTML and its theme: the screen's identity) and `style` (the stylesheet)
+  apart, beside the old `screen` hash, which older Helix versions compare — so a session recorded
+  now still replays on them. A replay says "12 of 12 screens identical; the stylesheet changed"
+  and names it in its error; the corpus gate prints such a session as `STYLE` and counts it apart;
+  the viewer marks its screens "drawn with another stylesheet"; `--accept` takes it in one step,
+  rewriting only the hashes. It still fails by default: a restyle is a visible change, and a gate
+  that let it through would ship one nobody looked at. Sessions recorded before (only `screen`)
+  are compared exactly as they were, and an accept records the split from then on.
+- **`ui.environment(msg)`: the window's environment as app input.** In `subscriptions`, it sends
+  `{safe_area: {top, right, bottom, left}, corner_radius, theme, reduced_motion,
+  reduced_transparency, contrast, pointer, width, height}` once when the model starts listening
+  and again on every change, never twice for the same record. The page measures it (media
+  queries, the window's size, an `env(safe-area-inset-*)` probe; `corner_radius` is `missing` in
+  a browser); a native host sends the same record as the event body `{"environment": {…}}`. Only
+  those nine fields reach `update`, each of its kind (anything else in a report is dropped, a
+  wrong kind is `missing`), and they arrive as an ordinary event, so the black box records and
+  replays them exactly.
+- **`data:` is a prop, like `aria:`.** `data: {variant: "primary", size: "sm"}` is
+  `data-variant="primary" data-size="sm"` (`_` becomes `-`; a number or Bool is its text;
+  `missing` leaves it out). The runtime's own hooks are `data-*` attributes too, so a name that is
+  one of them (`data-click`, `data-key`, `data-drag`, `data-modal`, `data-theme`, …) is refused
+  with what sets it, and any name that is not lower-case letters, digits and `-` starting with a
+  letter is refused: a variant taken from data can never become an event wire. Markup's
+  `data-variant="…"` is now the same `data` prop, checked by the same rule when the program is
+  parsed (before, it was an HTML attribute, and `data-click="…"` in markup made a click wire).
+  ARIA states (`aria-checked`, `aria-selected`, `aria-current`, `aria-pressed`) already worked
+  through `aria:` and are now documented and pinned.
+- **`ui.spring(response, damping)`**: a design system's spring — a response in seconds
+  (SwiftUI's) and a damping ratio — as `{easing, ms, duration}`, the CSS
+  `transition-timing-function` sampled into `linear(…)` by the same code as the design's own
+  springs (`spring_ratio_curve`), and the duration it implies. The same text on all three
+  engines. `ui.spring(prop, stiffness, damping)` is unchanged.
+- **The cascade is documented** (`helix describe styling`, and AGENTS.md's app section): the two
+  layers and their order, where the app's `style` lands (unlayered, after std.ui's), how
+  utilities are ordered, which token names utilities read, and how a library ships its CSS — one
+  string the app passes as `style:`, its component rules inside `@layer hx-components` so the
+  utilities still beat them. `helix describe environment` documents `ui.environment`, its
+  message shape for a native host and its privacy property.
+- **The mobile shell's replay corpus is tested here** (ADR 0069 D6). Sessions recorded on
+  Android by areeb-h/rust-mobile, with the apps they came from, are in `tests/ui/rust-mobile/`
+  and replay on all three engines in `a_mobile_shells_replay_corpus_still_replays`. That
+  repository gates its changes on them, so a Helix change that would break them fails here
+  first. They also pin that sessions recorded by Helix b3f898d keep replaying: with that
+  compatibility path removed, the test fails at the first `file_exists` call.
+- **`for` loops, and `+=` (ADR 0066, phase 1).** `for x in xs { total += x }` now runs, and
+  means what it looks like — without anything in the language becoming mutable. A loop is
+  notation the parser turns into the `reduce` it stands for, so the checker, the three
+  engines and the JIT see a fold and agree about it as they already did.
+  - **What survives the loop.** A name the body assigns that was bound BEFORE the loop (an
+    earlier line of the `do` block, a parameter, a name an enclosing loop carries) is carried
+    from one iteration to the next and holds the last value afterwards. A name first bound
+    inside the body, and the loop's own variable, belong to one iteration; reading one after
+    the loop is the unknown-name error, with a hint that says why and what to do.
+  - **Forms.** `for x in xs`, `for (k, v) in d.items()`, `for [a, b, ...rest] in rows`, over
+    anything `reduce` takes: an array, `range(n)`, `0..n`. Loops nest. A loop is a statement —
+    a line of a `do` block or of another loop, or a top-level statement, where the names it
+    carries must be `mut` — and has no value.
+  - **`name += value`**, and `-=`, `*=`, `/=`, is `name = name + value` wherever a binding to
+    an existing name is allowed; on a name that is not bound it is refused.
+  - **What it does not do, each refused by name with the alternative:** `break` and `continue`
+    (cut the sequence first: `xs.take_while(p)`, `xs.filter(p)`), a loop used as a value
+    (`xs.map(…)`), an assignment inside `if` (`total = if c then total + x else total`). `while`
+    keeps its hint. A loop over something that is not a sequence says so as a loop — "`for`
+    needs something to iterate — an Array, a `range(…)`, `d.items()` — and this is an Int" —
+    from `helix check` and at run time alike, and `for x in xs:`, `for (i = 0; …)`,
+    `for (i in 1:3)` and `foreach` each get the loop's own spelling in their hint.
+  - **`for` is still a name** everywhere a loop cannot start (it is an HTML attribute in markup),
+    so no program that ran changes meaning. `helix fmt` lays a loop body out as a block's;
+    `helix describe for` and `helix search loop` answer; `helix emit rust` refuses a loop in a
+    rule by name. See `examples/language/loops.helix`.
+- **The agent benchmark** (ADR 0068 Part 0): `scripts/agentbench.py` and eight tasks in
+  `bench/agents/tasks/` — a CSV report, a command-line tool, JSON, a regression, two stateful
+  modules, a reported bug to fix, and tests that must catch broken implementations. An agent
+  gets only `helix` and `AGENTS.md`; a recording wrapper logs every call it makes, and a hidden
+  check runs its program on inputs it never saw, on all three engines. CI runs `--selftest`
+  (every check passes its reference solution and fails a broken one and the untouched files);
+  `.github/workflows/agentbench.yml` runs a real agent weekly when the repository has a key.
+  The agent's `helix` runs with the network and processes denied and none of its credentials.
+- **A `mobile` build profile**: `cargo build --release --no-default-features --features mobile`
+  is what a std.ui app needs on a phone — `http`, `mimalloc`, `native-df` and `regex` — and
+  leaves out the JIT (iOS forbids it; Android's W^X policy is unverified), polars, the genomics
+  readers and the database drivers. `appliance` is unchanged and still cannot run a UI app
+  (`std.ui` calls `re_match`); builds that used `appliance,regex` for this can name `mobile`.
+  A new CI job replays five example apps' sessions (all but the file manager's) on every
+  engine of the phone build and the default build and requires identical screens, serves the
+  stopwatch, checks that `HELIX_CAP=enforce` refuses network and process authority the same
+  way in both (`scripts/mobilediff.sh`), and cross-builds for `aarch64-linux-android` (API 28)
+  at the `release` profile, failing over a stripped size budget of 12.7 MB — the first
+  measured aarch64 build, 11.5 MB stripped and 5.3 MB gzipped, plus 10% (docs/binary-size.md). `has_feature("mobile")` answers for it.
+- **The black box tapes the whole program, and `helix replay` gates a corpus** (ADR 0063 D2).
+  A recording starts with the program, not with `ui.app`: what `main` reads before the app
+  starts is the `start` entry's `effects`, answered on a replay (before, a top-level read ran
+  for real during a replay). Write methods (`write_to`, a database `execute`) are taped like
+  builtins, so a replay writes nothing. Every taped call is fingerprinted with its arguments,
+  so a replay that reads another file or URL stops at that call and names it. The `start`
+  entry records which program ran (a hash of every module in load order, its arguments and
+  Helix's version), and a replay runs with the recorded command line unless `-- args` says
+  otherwise. `helix replay app.helix <folder>` replays every session in it (`*.jsonl`, at any
+  depth) as a corpus, each in its own process, and fails if any screen differs: real sessions
+  become regression tests with no test code. `--view` writes a self-contained viewer of every
+  screen as replayed, what led to it and whether it matched; `--accept` takes an intended
+  change by rewriting only the screens, refusing when the app now reads something else.
+  Replaying costs an app no permission: the viewer, the recording and an accepted session are
+  written by the runtime where the person running Helix said, so `helix build --app` infers no
+  file-system permission for them.
+- **Hints for common guesses.** `read_file`/`read_lines` point at `read_text(path)`,
+  `write_text`/`write_file` at `s.write_to(path)`, an Array's `push`/`append` at
+  `xs.concat([x])`, and `dict(pairs)` at `pairs.to_dict()`; a method name that is an
+  unambiguous prefix of one in the receiver's own table is suggested (`df.col` → `column`).
+
 ### Fixed
 
+- **An app's last frame could stay half-delivered.** A frame larger than its reader's socket
+  buffers was written as far as the kernel took it and the rest kept for the next frame — and
+  the loop's `wait` never woke for it, so an app with nothing new to say left the page short of
+  its screen indefinitely. `listener.wait` now also watches each streaming connection that has
+  a backlog for room to write (and only then: never for reading, so a closed subscriber cannot
+  make the loop spin) and writes it before returning; `std.ui` hands it its subscriptions. A
+  reader is now judged too slow by what was already waiting for it when the next frame comes
+  (more than 4 MiB), not by that backlog with the new frame in it — which had dropped a reader
+  keeping up whenever one frame was larger than 4 MiB and the buffers, in a reconnect loop. A
+  dropped subscriber's socket is closed and its backlog released at once; it reconnects and is
+  sent the whole screen. (A connection that failed mid-write also released its backlog from the
+  shard's budget twice.)
+- **A theme other than `"light"` or `"dark"` reached the page as it was** — into every frame,
+  and unescaped into the page's `<html data-theme="…">`, where a string from the model could
+  close the attribute; a `theme` that raised was silently `"light"`. Now anything else an app's
+  `theme` gives, or a `theme` that raises, is refused like a failing view: the round's events
+  are undone, the error names `theme` and what it returned, and no frame is sent; at startup
+  the app does not start. The page script refuses such a frame too.
+- **An element could carry one attribute name twice** — a `class` prop and `attrs.class`, an
+  `id` both ways, `aria: {label}` and `attrs["aria-label"]` — and which one showed depended on
+  the renderer (an HTML parser keeps the first, `setAttribute` the last) while the diff compared
+  only the first. Attribute names are now unique, compared without case: `class` and `style`
+  given both ways are joined into one (the prop's first), and any other name given twice is an
+  error in the view. The frame checker refuses a duplicate.
+- **A page that subscribed in the same round as an event was never told it was answered.** The
+  round's `acks` went only to the subscribers already there; a reconnecting page or a second tab
+  could wait forever for the acknowledgement of an edit. A first frame now carries its round's
+  `acks` too.
+- **std.ui: the rows of a list inside a card were rounder than the list.** A card's nested
+  surface was `max(4, card − padding)` — 8 px in the default design — while the rows of a list
+  there were rounded against a card-radius list (18 px), so the corners nested inside out.
+  `ui.geometry()` now gives a card's nested surface at least a control's radius plus a list's
+  inset (never more than the card's: 14 px by default) and adds `row_in_card`, its rows' radius,
+  which a list inside a card uses (`--r-row-in-card`). Surfaces nested in a card (its lists,
+  tables, insets, board columns, stacks, carousels) are rounder by that much. ADR 0056 amended.
+- **std.ui: icons that were characters.** The dialog's close button was a "✕", the caret of a
+  menu's or popover's button a "▾", and the gallery's copy and more buttons ("⧉", "⋯") and the
+  file manager's command-palette button ("⌘") were text, drawn by whatever font the platform
+  has (a different shape on each, or a missing-glyph box). They are the icon set's `close`,
+  `chevron_down`, `copy`, `more_h` and `command`.
+- **std.ui: four icons had square corners.** `copy`, `grid`, `archive` and `lock` were drawn as
+  square-cornered boxes in an icon set whose boxes are rounded; they are redrawn with rounded
+  corners.
+- **std.ui: controls on a touch screen were 38 px tall.** Where the pointer is coarse, controls
+  are now at least 44 px tall (WCAG 2.5.5 and both platforms' guidance), in the dark as in the
+  light — the rule names the dark mode's selector, which a rule on `:root` alone loses to — and
+  in a `ui.scoped` design; a capsule's resting radius grows with the height, so it stays one.
+- **std.ui: a swipe row's actions showed as a coloured fringe** at the edge of the closed row,
+  through its anti-aliased corner. They are transparent until the row is open, dragged, focused
+  on one of them, or springing back (opacity, so Tab still reaches them).
+- **std.ui: a select's arrow was a filled triangle**, the one menu that did not carry the stroked
+  chevron the others do. It is now two strokes meeting in a V, centred on the field.
+- **std.ui: board cards were darker than their columns in the dark**, where a raised surface is a
+  lighter one. A board card is now `--surface-3` on its `--surface-2` column in the dark.
+- **Utility classes: `rounded-card` and the other geometry radii lacked the components' corner
+  shape.** They now carry it as std.ui's own components do — the design's `--corner` (a
+  control's `--corner-ctl`) with the radius scaled by its `--smooth` — so `rounded-card` has
+  the corners of a `ui.card` whatever the design's corners are; per-side and per-corner forms set
+  the matching `corner-*-shape`. A design that sets neither (the default) has round corners, as
+  before. Tailwind's own sizes are unchanged. The gallery's check compares against a real card.
+- **A module a dependency does not have names the dependency.** `import rm.widgets.nope` with
+  `rm` in `[dependencies]` said "expected `rm/widgets/nope.helix` beside this file or under the
+  project root" — a directory it was never looked for in. It now says "`rm` is the dependency
+  declared in `<root>/helix.toml`, whose source is `<dir>`, and it has no `widgets/nope.helix`".
+  An import whose first name is nothing nearby adds that a library is a dependency, and how to
+  declare one.
+- **Markup calls a library's capitalised components.** `<rm.Card>` with a module that defines
+  `fn Card` failed ("`card` is not exported by module `rm`"): the parser snake-cased every
+  qualified tag. On an imported module a tag now keeps its spelling and the loader calls `Card`
+  when the module exports it, else `card`, so a library reads as std.ui does
+  (`<rm.Button variant="primary">Save</rm.Button>`). Tested with a path dependency and with
+  `import lib.rm as rm`, props and children, three engines and `helix check`. A component
+  imported by name (`import rm.{badge}` then `<Badge>`) is still not a tag — a selectively
+  imported function takes no named arguments — and the error now says so instead of pointing
+  at std.ui's `<ui.Badge>`.
+- **Recording killed programs that ran cleanly without it.** With `HELIX_RECORD` set, every
+  taped call is fingerprinted by its arguments — a write method's receiver among them — and
+  the fingerprint was a hash of the arguments written out as JSON. A value that holds one part
+  many times was written out as the whole tree it stands for and aborted the process for lack
+  of memory; a value nested a million deep overflowed the stack. The fingerprint is now a hash
+  of the value's structure, each shared part hashed once and every level on its own stack
+  segment, and equal values match however they are shared. What the tape writes down is
+  measured first, the same way: a value too large (over 256 MiB) or too deep (over 100 JSON
+  levels, the depth at which a session line could no longer be read back, which made the
+  whole session unreadable) is noted as unrecorded, the live run is unaffected, and a replay
+  that needs it refuses at that step and says why.
+- **`helix replay` passed when it had compared nothing.** An empty session, a file that is not
+  a session, a session with no screen in it, and an app file that never starts an app
+  (`ui.app`) each reported success ("replayed 0 events: 0 of 0 screens identical"), so a
+  corpus gate counted them as passing. Each is now a failure that says why.
+- **A recorded program held everything it read.** The calls of a program's startup are kept
+  until `ui.app` writes the session's first line, and a step's until the step is written; a
+  program that never starts an app never wrote them, so with `HELIX_RECORD` set it held every
+  file and response it read, without limit. What one part of a run holds is now bounded
+  (256 MiB written down): the call that passes it is noted, nothing later is kept, and a replay
+  stops at the note and says why.
+- **Two failing sessions with the same name shared one viewer.** `helix replay … --view` on a
+  corpus named each viewer by the session's file name, so `a/s.jsonl` and `b/s.jsonl` both
+  wrote `s.html`. Names that collide now get their folder (`a/s.html`, `b/s.html`); every
+  viewer stays inside the `--view` folder.
+- **A corpus folder with a link back up the tree counted one session as 41.** The walk
+  followed links to folders as far as the kernel would resolve them. It no longer follows
+  them, and each session is counted once, by the file it is.
+
+- **A value that holds one part many times hung, or killed the process.** `[x, x]` wrapped
+  sixty times is sixty-one arrays and 2^60 leaves — small in memory, astronomically large as
+  a tree — and nearly every operation treated it as the tree. `==`, `!=`, `unique`,
+  `contains`, `frequencies`, `assert_eq` and tuple `<` never finished. Worse, anything that
+  BUILT a tree from one ran the machine out of memory and died, on all three engines:
+  `v + 1` and the other elementwise operations, `abs`/`sqrt`/`is_nan`, sorting such tuples
+  (the check that keys agree position by position), `tensor(v)` (whose element count
+  overflowed), printing a dict, and a `to_table`/`to_markdown`/`to_html`/`write_csv` cell.
+  Each walk now answers once per distinct container (`deep::once`): a comparison costs the
+  containers it meets, and elementwise arithmetic returns a result that shares wherever its
+  input did. Text that would pass the one-string cap is refused in about a second (it took
+  twenty to thirty to fill the cap one leaf at a time, where it did not crash first); a
+  table or CSV cell that long shows its opening and an ellipsis; `tensor` past a billion
+  elements is refused in `zeros`' own words. Values that do not share pay two counter
+  updates per container compared: +0.1–0.6% on record, dict and string workloads, +0.75% on
+  one made only of comparisons, sorting and printing.
 - **A deeply nested value killed the process.** A program can nest a value as deep as its
   memory allows — a tail-recursive loop wrapping an accumulator, `build(n - 1, [acc])` or
   `{next: acc}`, makes a million levels in under a second — but almost everything the runtime
@@ -59,9 +385,74 @@
   1.98 and 1.100, so `emit rust --check` could fail between two builds of the same Helix.
   Helix escapes them itself now (printable ASCII as is, everything else `\u{…}`); the
   example rules emit byte-identical files.
+- **A second destructure in the REPL collided with the first.** Every REPL line was parsed
+  with the destructure-temporary counter at 0, so a second `{a, b} = r` in a session rebound
+  the first line's hidden `$rec0` and failed, naming it ("`$rec0` is immutable"). The count is
+  now carried across lines, as two lines of a script already did; the same for `[a, b] = xs`.
+- **The event-loop server kept every connection open.** `respond` never closed an event-loop
+  connection, so an HTTP/1.0 client, or one that sent `Connection: close`, waited for its own
+  timeout reading to end-of-stream. The server now closes the connection when the client did
+  not ask to keep it (RFC 9112 §9.3: 1.1 unless `close`, 1.0 only with `keep-alive`).
+- **The selected command-palette row failed contrast.** Its footnote text was drawn at 85%
+  opacity on the accent colour, under 4.5:1; it is full strength now (the icon keeps the
+  softer look, which needs only 3:1). Found by a newer axe-core in CI.
 
 ### Changed
 
+- **Apps start faster.** Most of what an app costs before its first screen is reading and
+  preparing its program and `std.ui`, and much of that was waste. The parser copied its table
+  of function signatures (some 300 with `std.ui`) for every string-interpolation hole; holes
+  now share it. The constant folder, trying top-level calls before the program runs, built a
+  "did you mean" hint over every name in scope for each name it did not hold — errors it then
+  threw away unseen; it no longer does. And the bytecode compiler collected two sets of every
+  function's name for each comprehension it compiled, to ask the JIT's analyses about it; it
+  now keeps them. Measured in instructions executed (callgrind), against `main` with the
+  same build profile: a program that only imports `std.ui` and prints a line 338.9 → 192.9
+  million (−43.1%), the stopwatch replay 360.1 → 204.1 million (−43.3%),
+  `bench/general/app.helix` 554.9 → 400.8 million (−27.8%), the gallery replay 1,528.5 →
+  1,358.9 million (−11.1%). Output and errors are unchanged on all three engines, and the
+  JIT compiles the same kernels. Where start-up goes now is in `bench/general/RESULTS.md`.
+- **Code the JIT does not compile runs about a quarter faster.** Records, strings, closures,
+  `match`, dicts, method calls — everything that is not a numeric kernel — runs on the
+  bytecode VM, and a third of what the VM executed was its own dispatch loop: each
+  instruction was run through a closure that the compiler was assumed to inline and did not,
+  so every instruction paid for a call that wrote eighteen references to the stack first. The
+  loop now runs inside that closure, entered once. Measured in instructions executed
+  (callgrind): the 56 runnable examples together 8.15 → 6.20 billion (−23.9%), the three rule
+  model tests −24% to −27%, record, closure, `match` and call-heavy programs −25% to −31%,
+  string and dict programs −18%. Output and errors are unchanged on all three engines. The
+  programs and the numbers are in `bench/general/`. With the four VM and two start-up
+  changes that follow, measured against `main`: the examples 8.23 → 5.69 billion (−30.8%),
+  record, closure, `match` and call-heavy programs −36% to −40%, the rule model tests −33%
+  to −37%, string and dict programs −21% to −23%, app replays −31% to −37%.
+- **The VM keeps the running function's position in registers.** Between a call and a return
+  the VM re-read the current frame for every instruction — which function, where in it, where
+  its locals start — and wrote the position back. Those are now locals of the loop, reloaded
+  only when a call, a return or a caught error changes the frame. A further −8.0% of
+  instructions across the 56 examples (5.69 billion, from 8.15 at the start of this work),
+  −7% to −11% on record, closure, `match` and rule code.
+- **Reading a field of a local record does not copy the record's handle.** `p.f` was two VM
+  instructions: push `p` (a reference-count increment), then find the field and drop `p`
+  again. It is now one that reads the field where the record sits. −5% to −7% of instructions
+  on record-heavy programs, −2.5% to −4.9% on the rule model tests; values and error
+  messages are the same.
+- **Building a record allocates once less.** `{a: x, b: y}` and `{...m, k: v}` copied their
+  values into a temporary list before moving them into the record. They now move straight
+  from the VM's stack: −4% to −6% of instructions on programs that build many records.
+- **An app starts sooner.** Before running anything, the JIT asks which functions can reach
+  themselves through calls, and it answered by checking every pair of functions — every body
+  walked once per function in the program, seven times over. A program that imports `std.ui`
+  has some 300 functions, and this was a fifth of an app's whole run. Each body is now walked
+  once. Instructions executed for a scripted session: `examples/apps/orbit.helix --replay`
+  −30%, `gallery.helix --replay` −16%, a 210-event todo app −24%. The JIT's decisions are the
+  same (`helix jit-explain` prints the same for every example).
+- **Rendering a view reads each node's props once.** Turning a view into HTML looked up every
+  prop the runtime knows on every node, and each lookup asked the symbol table for the name
+  of every field. The names are now fetched once per node: a 210-event todo app −6.7% of
+  instructions, `gallery.helix --replay` −5.5%. The HTML is byte-identical.
+- **One renderer for a value's text.** `print`, interpolation, `Display` and every table or
+  CSV cell now go through the same writer (`write_text` in `src/value.rs`), so they cannot
+  disagree about how a value is written; the printed form of every value is unchanged.
 - **The JIT runs on every released platform, not only x86-64 Linux.** On an Apple Silicon or
   Intel Mac, on arm64 Linux and on Windows, numeric `map`/`filter`/`reduce`/`scan` kernels and
   tail-recursive numeric functions ran in the bytecode loop — the same answers, many times
@@ -91,12 +482,12 @@
   against it on 20,000 random values), without the intermediate tree. One visible difference:
   when a record holds more than one value JSON cannot represent, the error names the first in
   key order rather than in declaration order.
-- **`scripts/deepvalues.py` in CI.** 175 programs build a value 100,000 deep of each container
-  kind and apply every operation that takes one, on all three engines with a 4 MB evaluator
-  stack. Four hard oracles: no abort, engines agree, no run past its time limit (a walk that is
+- **`scripts/deepvalues.py` in CI.** 281 programs build a value 100,000 deep of each container
+  kind — and of each kind holding the level below TWICE, which is 2^100000 leaves — and apply
+  every operation that takes one, on all three engines with a 4 MB evaluator stack. Four hard oracles: no abort, engines agree, no run past its time limit (a walk that is
   quadratic in depth takes hours at this depth), and each operation does what it must — deep
   values are supported, so a change that refused them with an error fails too. On the
-  previous release it reports 489 aborts.
+  previous release it reports 489 aborts on the deep shapes alone.
 - **One pinned Rust version.** `rust-toolchain.toml` pins Rust 1.100.0 for local builds, CI and
   the release builds, so a tag always builds with the same compiler. A weekly job
   (`stable-canary.yml`) tries the newest stable, and the MSRV job still checks 1.96.
@@ -108,6 +499,14 @@
   differ between engines. Cargo warns about unused dependencies. New crate versions are taken
   only after a week (`.cargo/config.toml`); an urgent fix can still be taken deliberately with
   `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`.
+- **An unannotated `fn main` parameter with a literal default binds as that default's type.
+  This changes behaviour:** in `fn main(path, top = 10)`, `--top 3` used to bind the String
+  `"3"` while the checker typed `top` as Int, so `xs.take(top)` failed inside `main`. A
+  parameter whose default is a literal Int, Float or Bool (negatives included) now converts
+  as if it were annotated — the same conversion, the same error naming the flag, a bare
+  `--flag` for a Bool, and the type in `--help`. A program that relied on getting the text
+  must annotate the parameter `: String` or give it a String default (ADR 0037, "As
+  implemented").
 
 ## v0.14.0 — 2026-11-21
 

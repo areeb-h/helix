@@ -571,7 +571,7 @@ Read one integer from stdin (a line holding a number).
 
 Is this build's `name` capability compiled in?
 
-**Note:** ADR 0032 gates the BODY, not the name: `re_match` in a build without regex still exists, type-checks and describes itself, and running it says what to rebuild with. This is how a program asks BEFORE calling, so a library can degrade gracefully without provoking the failure and catching it — the same charge type_of removes, one level up. Names: appliance, bio, database, dataframes, default, http, jit, managed, mimalloc, native-df, postgres, python, regex. An unknown name is an ERROR, not false: a typo answered with false would send a program down its fallback path forever, on every build, with nothing to see. The example above tests the TYPE rather than the value on purpose — the answer differs between builds, and a doc example must not. Keywords: feature, build, capability, appliance, regex, available, compiled in, gate, ADR 0032.
+**Note:** ADR 0032 gates the BODY, not the name: `re_match` in a build without regex still exists, type-checks and describes itself, and running it says what to rebuild with. This is how a program asks BEFORE calling, so a library can degrade gracefully without provoking the failure and catching it — the same charge type_of removes, one level up. Names: appliance, bio, database, dataframes, default, desktop, http, jit, managed, mimalloc, mobile, native-df, postgres, python, regex. An unknown name is an ERROR, not false: a typo answered with false would send a program down its fallback path forever, on every build, with nothing to see. The example above tests the TYPE rather than the value on purpose — the answer differs between builds, and a doc example must not. Keywords: feature, build, capability, appliance, regex, available, compiled in, gate, ADR 0032.
 
 ```
 >>> type_of(has_feature("regex"))
@@ -1615,7 +1615,7 @@ missing
 
 Show this app's own page in a native window; true if one opened, false where none can.
 
-**Note:** ADR 0055 PHASE 4: the platform's web view (WebView2, WKWebView, WebKitGTK) in a native window, instead of a browser tab. `std.ui` calls it for `ui.app({…, window: true})`. ONLY the app's own `http://127.0.0.1:<port>` origin: any other URL is refused, navigation away from it is refused inside the window, and pages cannot open more windows — a frame around what the app serves, not a browser. Closing the window ends the program. Answers false in a build without `--features desktop` or on a machine with no display, so the caller can open the browser instead (`open_url`). Keywords: window, desktop, native, gui, app, webview.
+**Note:** ADR 0055 PHASE 4: the platform's web view (WebView2, WKWebView, WebKitGTK) in a native window, instead of a browser tab. This is the OLDER, port-based window: it frames a page some server is already serving on a 127.0.0.1 port. `std.ui` no longer calls it — `ui.app({…, window: true})` uses `app_window`, which opens no port (ADR 0063 D1). ONLY the app's own `http://127.0.0.1:<port>` origin: any other URL is refused, navigation away from it is refused inside the window, and pages cannot open more windows — a frame around what the app serves, not a browser. Closing the window ends the program. Answers false in a build without `--features desktop` or on a machine with no display, so the caller can open the browser instead (`open_url`). Keywords: window, desktop, native, gui, app, webview.
 
 ```
 >>> open_window("http://127.0.0.1:8080/", "My app", 1100, 760)
@@ -1625,7 +1625,7 @@ Show this app's own page in a native window; true if one opened, false where non
 
 The black box's controls, used by `std.ui` to record and replay an app session.
 
-**Note:** ADR 0063 D2. Apps do not call this; `ui.app` does. `HELIX_RECORD=s.jsonl helix run app.helix` records every event, what `update` and `view` read from the world (the result of every impure builtin they called, or the error it raised), and a hash of each screen. `helix replay app.helix s.jsonl` plays it back: impure builtins do NOT run — the tape answers — so a replay touches no file, network or clock, and reports whether every screen came out identical. Operations: mode, start, begin, event, view, entries, play, done. Keywords: record, replay, session, black box, bug report, reproduce, time travel, deterministic.
+**Note:** ADR 0063 D2. Apps do not call this; `ui.app` does. `HELIX_RECORD=s.jsonl helix run app.helix` records what the program's startup read (before `ui.app`), every event, what `update` and `view` read from the world (the result of every impure builtin or write method they called, with a fingerprint of its arguments, or the error it raised), a fingerprint of the program, and a hash of each screen as it looked (tree, theme and stylesheet). `helix replay app.helix s.jsonl` plays it back: impure builtins do NOT run — the tape answers — so a replay touches no file, network or clock, stops at the first call made with other arguments, and reports whether every screen came out identical. `helix replay app.helix folder/` replays a corpus of sessions as a CI gate; `--view` writes a self-contained viewer of every screen; `--accept` records this program's screens when a change is intended (refused if the app now reads something else). Operations: mode, start, started, program, diverged, options, viewer, accept, begin, event, view, entries, play, done. Keywords: record, replay, session, black box, bug report, reproduce, time travel, deterministic.
 
 ```
 >>> session_tape("mode")
@@ -1810,7 +1810,7 @@ Record an app session to this file (JSON Lines), to replay with `helix replay`.
 - **Values:** a file path
 - **Unset:** unset
 
-**Note:** ADR 0063's black box. Each event that reaches `update` is written as it happens, with what `update` and `view` read from the world while handling it (the clock, files, responses — each impure builtin's result or error) and a hash of every screen. The file is the bug report: `helix replay app.helix session.jsonl` reproduces it exactly, on any machine and engine. A program cannot choose this path; only the person running it can. Keywords: record, session, black box, bug report, reproduce.
+**Note:** ADR 0063's black box. The tape starts with the program: what `main` reads and writes before `ui.app` is the first entry, with a fingerprint of the program and its command line. Then each event that reaches `update` is written as it happens, with what `update` and `view` read from the world while handling it (the clock, files, responses — each impure builtin's or write method's result or error, with a fingerprint of its arguments) and a hash of every screen as it looked. The file is the bug report: `helix replay app.helix session.jsonl` reproduces it exactly, on any machine and engine. A program cannot choose this path; only the person running it can. Keywords: record, session, black box, bug report, reproduce.
 
 ### `HELIX_REPLAY`
 
@@ -1820,6 +1820,24 @@ Replay this recorded session instead of serving the app.
 - **Unset:** unset
 
 **Note:** Set by `helix replay app.helix session.jsonl`; nothing else needs to. `ui.app` plays the session through the app's `update` and `view` with the tape answering every impure builtin, prints how many screens came out identical, and fails if any differ. Keywords: replay, session, reproduce.
+
+### `HELIX_REPLAY_VIEW`
+
+While replaying, also write the session viewer to this file.
+
+- **Values:** a file path, set by `helix replay --view`
+- **Unset:** unset
+
+**Note:** Set by `helix replay app.helix session.jsonl --view page.html`; nothing else needs to. The viewer is one self-contained page: every screen as replayed, the events before it, what they read, and whether it matched. Keywords: replay, viewer, bug report.
+
+### `HELIX_REPLAY_ACCEPT`
+
+While replaying, record this program's screens in the session.
+
+- **Values:** set by `helix replay --accept`
+- **Unset:** unset
+
+**Note:** Set by `helix replay app.helix session.jsonl --accept`; nothing else needs to. Only the screens and the program fingerprint are rewritten; events and what the world answered are kept byte for byte, and a session whose app now reads something else is refused. Keywords: replay, accept, snapshot, intended change.
 
 ### `HELIX_THREADS`
 
@@ -1967,6 +1985,49 @@ A multi-statement body; the last expression is the value. Newlines separate, nev
 8
 ```
 
+### `for`
+
+A loop over a sequence. A name bound BEFORE the loop keeps what the body assigns to it.
+
+`for x in xs { line\n line }`
+
+**Note:** A `for` loop IS A FOLD, written by the parser: the loop above is `xs.reduce((total, n), (st, x) => …)` with the tuple packed and unpacked for you, so it means the same on every engine and nothing is mutated — `total += x` rebinds a name. Two rules follow. A name the body assigns that was bound before the loop (an earlier line, a parameter) is CARRIED: each iteration starts with what the last one left, and the name holds the final value afterwards. A name FIRST bound inside the body, and the loop variable itself, belong to one iteration and do not exist after the loop. The pattern is a name or positions: `for (k, v) in d.items() { … }`, `for [a, b] in pairs { … }`; the sequence is anything `reduce` takes — an array, `range(n)`, `0..n`, `d.items()`. It is a STATEMENT — a line of a `do` block or of another loop, or a top-level statement, where the names it carries must be `mut` — and has no value: build a collection with `xs.map(…)`. There is no `break` or `continue` (cut the sequence first: `xs.take_while(p)`, `xs.filter(p)`), no `while` (a tail-recursive function is that loop), and no assignment inside `if` (write `total = if x > 0 then total + x else total`). A closure made in the body keeps that iteration's values. Keywords: loop, iterate, iteration, foreach, each, while, repeat, accumulate, counter, running total, break, continue, range, imperative.
+
+```
+>>> fn mean(xs) = do {
+>>>   total = 0.0
+>>>   n = 0
+>>>   for x in xs {
+>>>     total += x
+>>>     n += 1
+>>>   }
+>>>   total / n
+>>> }
+>>> print(mean([1, 2, 6]))
+3.0
+```
+
+### `+=`
+
+Compound assignment: `n += 1` is `n = n + 1`. Also `-=`, `*=` and `/=`.
+
+`name += value`
+
+**Note:** A REBINDING, not a mutation: nothing that held the old value sees a new one. It is allowed wherever `name = …` on an existing name is — a line of a `do` block or of a `for` body, and the top level for a `mut` name — and refused on a name that is not bound yet. Only a name can be updated: a field or an element is rebuilt (`r = {...r, n: r.n + 1}`). `/=` divides as `/` does, so the result is a Float. Keywords: increment, decrement, add assign, plus equals, augmented assignment, compound, update, accumulate, counter, ++.
+
+```
+>>> fn f(x) = do {
+>>>   n = x
+>>>   n += 1
+>>>   n *= 2
+>>>   n -= 3
+>>>   n /= 2
+>>>   n
+>>> }
+>>> print(f(4))
+3.5
+```
+
 ### `where`
 
 Bindings written AFTER the expression that uses them.
@@ -2072,7 +2133,7 @@ The current element inside a comprehension — no parameter to name.
 
 `xs.map(it * 2)`
 
-**Note:** These chains are the loop: Helix has no `for`. A numeric chain over packed arrays is also what the JIT compiles — `helix jit-explain` says whether yours was. Keywords: loop, for, each, iterate, element, current, implicit, placeholder, underscore.
+**Note:** These chains are the loop to reach for first — a `for` loop (`helix describe for`) is for state that changes across the sequence. A numeric chain over packed arrays is also what the JIT compiles — `helix jit-explain` says whether yours was. Keywords: loop, for, each, iterate, element, current, implicit, placeholder, underscore.
 
 ```
 >>> print([1, 2, 3].map(it * 2).where(it > 2).sum())
@@ -2113,7 +2174,7 @@ A rebindable top-level binding — the only mutable state in the language.
 
 `mut n = 0`
 
-**Note:** TOP-LEVEL ONLY, and that is a design question rather than a spelling one: a function body evolves state by rebinding inside `do { }`, and state crossing a sequence is threaded with `reduce`. Reach for `mut` only for state that must outlive a call. Keywords: mutable, variable, assign, reassign, update, counter, accumulator, global, state.
+**Note:** TOP-LEVEL ONLY, and that is a design question rather than a spelling one: a function body evolves state by rebinding inside `do { }`, and state crossing a sequence is threaded — by a `for` loop, which carries the names bound before it, or by `reduce`. Reach for `mut` only for state that must outlive a call. Keywords: mutable, variable, assign, reassign, update, counter, accumulator, global, state.
 
 ```
 >>> mut n = 0
@@ -2128,11 +2189,26 @@ Bring in another module: whole, aliased, specific names, or every export.
 
 `import lib.stats as st`
 
-**Note:** `import lib.stats` for `lib/stats.helix`, `as st` to alias, `import lib.stats.{mean, sd}` to bring names in unqualified, or `import lib.stats.*` for every export — `import lib.stats.* except {mean}` declines some. A glob name that is a builtin is refused unless the file also imports it by name or declines it; an `except` name must be an export. Not `use`, not `from … import …`. Keywords: module, use, require, include, package, library, namespace, dependency, glob, star, wildcard.
+**Note:** `import lib.stats` for `lib/stats.helix`, `as st` to alias, `import lib.stats.{mean, sd}` to bring names in unqualified, or `import lib.stats.*` for every export — `import lib.stats.* except {mean}` declines some. A glob name that is a builtin is refused unless the file also imports it by name or declines it; an `except` name must be an export. Not `use`, not `from … import …`. A LIBRARY is a dependency, not a path: declare it in `helix.toml` (`[dependencies] rm = { path = "../rm" }`, or a `url` tarball pinned by its `sha256`), run `helix sync`, and its name starts every import of it from any file — `import rm` (the package's `rm.helix`), `import rm.widgets.button.{button}`, and `<rm.Button>` in markup — with no `HELIX_PATH`. Keywords: module, use, require, include, package, library, namespace, dependency, glob, star, wildcard, helix.toml.
 
 ```
 >>> print(1)
 1
+```
+
+### `export`
+
+Make a function or a constant importable: only `export` names cross a module boundary.
+
+`export fn total(xs) = xs.sum()`
+
+**Note:** `export fn name(…) = …` for a function and `export NAME = value` for a module constant (`export STYLE = """…"""`, `export SIZES = [8, 12, 16]`). Both import the same way: `import lib.theme.{STYLE, twice}`, or `th.STYLE` after `import lib.theme as th`. A name without `export` is private to its file, and importing it is refused at the import, naming the module. An exported function may use the file's private names. Keywords: export, public, pub, visibility, constant, const, module constant, library, api.
+
+```
+>>> export N = 3
+>>> export fn twice(x) = x * 2
+>>> print(twice(N))
+6
 ```
 
 ### `app`
@@ -2141,7 +2217,7 @@ Build an app: model, update and view in Helix, rendered in a browser — compone
 
 `import std.ui`
 
-**Note:** THE APP LIBRARY (ADR 0055), compiled into `helix`, so it imports from any directory. An app is `ui.app({title, init, update: (model, event) => model, view: (model) => tree})`; an event is `{msg, value}`. Components: `column`/`row`/`cluster`/`grid`, `card`, `button`, `text_input`, `textarea`, `select`, `checkbox`, `toggle`, `slider`, `form` with `required`/`min_length`/`pattern`, `tabs`, `menu`, `dialog`, `sheet`, `toasts` (with an action), `tooltip`, `progress`, `ring`, `skeleton`, `badge`, `segmented`, `chips`, `radio_group`, `stepper`, `search_field`, `list`/`list_item`, `avatar`, `stat_tile`, `breadcrumbs`, `icon`, `fab`, `shell`/`rail`/`toolbar`, `context_menu`, `command_palette`, `split_view`, `sortable`, `tree`, `disclosure`/`accordion`, `popover`, `spinner`, `stack` (screens pushed, popped and swiped back), `large_title`, `swipe_row`, `board`, `carousel`, `symbol`, `data_table` (a DataFrame, virtualised), `line_chart`/`scatter_chart`/`bar_chart`; timers with `every(ms, msg)` in `subscriptions`. Accessible by construction, light and dark, motion run by the GPU. A DESIGN is `ui.design({seed: "#4f46e5", material: "hybrid" | "glass" | "tonal", shape, density})` given as `design:` (ADR 0056): colours computed in OKLCH with contrast proven (`ui.contrast_report`), concentric corners (`ui.geometry`), spring motion and shared elements (`share:`). GESTURES (ADR 0057) are props too: `drag` (with `drag_axis`, `drag_commit`), `reorder`, `resize` and `handle`, `reorder_group` and `drop` — the page drags, the app gets one event when it is let go. STYLING is Tailwind's class names, generated by Helix as the view renders (ADR 0060): `class: "p-4 rounded-card bg-accent hover:bg-accent/90 md:grid-cols-3"`, with the design's tokens as names (`bg-accent`, `text-muted`, `rounded-card`, `shadow-2`) — no build step. Views can be written as MARKUP (ADR 0061; see `markup`): `<ui.Button caption="Save" msg="save" />`, `<li class="row">{x}</li>`. `ui.replay(spec, events)` returns every screen as HTML — testable without a browser, the same on all three engines. `helix run app.helix` prints a link (add `--open`, or `window: true` in a `--features desktop` build for a native window); `helix run --watch app.helix` reloads on save with the model kept, and keeps the running app when a save does not check; see `examples/apps/gallery.helix`. A `std/ui.helix` on `HELIX_PATH` overrides the built-in copy. Keywords: std.ui, gui, ui, interface, window, desktop, web, dashboard, component, widget, button, form, chart, plot, interactive, elm, model view update, drag, gesture, swipe, reorder, sortable, resize, split, tree, tailwind, css, utility, class, style.
+**Note:** THE APP LIBRARY (ADR 0055), compiled into `helix`, so it imports from any directory. An app is `ui.app({title, init, update: (model, event) => model, view: (model) => tree})`; an event is `{msg, value}`. Components: `column`/`row`/`cluster`/`grid`, `card`, `button`, `text_input`, `textarea`, `select`, `checkbox`, `toggle`, `slider`, `form` with `required`/`min_length`/`pattern`, `tabs`, `menu`, `dialog`, `sheet`, `toasts` (with an action), `tooltip`, `progress`, `ring`, `skeleton`, `badge`, `segmented`, `chips`, `radio_group`, `stepper`, `search_field`, `list`/`list_item`, `avatar`, `stat_tile`, `breadcrumbs`, `icon`, `fab`, `shell`/`rail`/`toolbar`, `context_menu`, `command_palette`, `split_view`, `sortable`, `tree`, `disclosure`/`accordion`, `popover`, `spinner`, `stack` (screens pushed, popped and swiped back), `large_title`, `swipe_row`, `board`, `carousel`, `symbol`, `data_table` (a DataFrame, virtualised), `line_chart`/`scatter_chart`/`bar_chart`; timers with `every(ms, msg)` and the window's environment with `environment(msg)` (see `environment`) in `subscriptions`. Accessible by construction, light and dark, motion run by the GPU. A DESIGN is `ui.design({seed: "#4f46e5", material: "hybrid" | "glass" | "tonal", shape, density})` given as `design:` (ADR 0056): colours computed in OKLCH with contrast proven (`ui.contrast_report`), concentric corners (`ui.geometry`), spring motion and shared elements (`share:`). GESTURES (ADR 0057) are props too: `drag` (with `drag_axis`, `drag_commit`), `reorder`, `resize` and `handle`, `reorder_group` and `drop` — the page drags, the app gets one event when it is let go. STYLING is Tailwind's class names, generated by Helix as the view renders (ADR 0060): `class: "p-4 rounded-card bg-accent hover:bg-accent/90 md:grid-cols-3"`, with the design's tokens as names (`bg-accent`, `text-muted`, `rounded-card`, `shadow-2`) — no build step; `stylesheet: "tokens"` or `"none"` drops std.ui's look for a design system's own, and `data:` carries its variants (see `styling`). Views can be written as MARKUP (ADR 0061; see `markup`): `<ui.Button caption="Save" msg="save" />`, `<li class="row">{x}</li>`. `ui.replay(spec, events)` returns every screen as HTML — testable without a browser, the same on all three engines. `helix run app.helix` prints a link (add `--open`, or `window: true` in a `--features desktop` build for a native window); `helix run --watch app.helix` reloads on save with the model kept, and keeps the running app when a save does not check; see `examples/apps/gallery.helix`. A `std/ui.helix` on `HELIX_PATH` overrides the built-in copy. Keywords: std.ui, gui, ui, interface, window, desktop, web, dashboard, component, widget, button, form, chart, plot, interactive, elm, model view update, drag, gesture, swipe, reorder, sortable, resize, split, tree, tailwind, css, utility, class, style.
 
 ```
 >>> print(view_html({tag: "b", props: {class: "note"}, children: [{tag: "#text", text: "hi"}]}))
@@ -2154,7 +2230,7 @@ Write a view as markup: elements, attributes, text and `{expr}` holes, turned in
 
 `<li class="row" click="open" value={f.id}>{f.name}</li>`
 
-**Note:** MARKUP (ADR 0061) is the record `ui.el` builds: `<div class="card">…</div>` is `{tag: "div", props: {class: "card"}, children: […]}`, so nothing after the parser knows it exists. A `<` followed by a letter or `>` starts markup unless a value just ended (`a <b` still compares). Attributes: the runtime's props by name (`class`, `click`, `value`, `key`, `enter`, `drag-axis`…), `aria-label` into `aria`, anything else (`href`, `type`, `data-row`) into `attrs`; a bare one is `true`; `"…"` interpolates; `{expr}` is any expression; `{...rec}` spreads props. `class` takes a list (`class={["row", if on then "on" else missing]}`). A child `{…}` may be a node, text, a number, a list (flattened), or `missing`/a Bool (nothing). `<>…</>` is a list. A capitalised tag is a COMPONENT, any function: `<TodoItem label="x" done />` calls `todo_item(label: "x", done: true)`, children are its `children`, and `<ui.Button caption="Save" msg="save" />` calls `ui.button`. `onClick` is refused: a view sends messages (`click="save"`). `class:done={it.done}` adds one class while the condition holds; inside markup an `if` may leave out `else` (`{if busy then <Spinner />}` renders nothing when false); and `{items.map(<li>{it}</li>)}` loops without a lambda. Keywords: jsx, tsx, html, markup, element, tag, template, component, props, children, react, view.
+**Note:** MARKUP (ADR 0061) is the record `ui.el` builds: `<div class="card">…</div>` is `{tag: "div", props: {class: "card"}, children: […]}`, so nothing after the parser knows it exists. A `<` followed by a letter or `>` starts markup unless a value just ended (`a <b` still compares). Attributes: the runtime's props by name (`class`, `click`, `value`, `key`, `enter`, `drag-axis`…), `aria-label` into `aria`, `data-variant` into `data` (checked: a plain lower-case name, never a runtime hook like `data-click`), anything else (`href`, `type`) into `attrs`; a bare one is `true`; `"…"` interpolates; `{expr}` is any expression; `{...rec}` spreads props. `class` takes a list (`class={["row", if on then "on" else missing]}`). A child `{…}` may be a node, text, a number, a list (flattened), or `missing`/a Bool (nothing). `<>…</>` is a list. A capitalised tag is a COMPONENT, any function: `<TodoItem label="x" done />` calls `todo_item(label: "x", done: true)`, children are its `children`, and `<ui.Button caption="Save" msg="save" />` calls `ui.button`. `onClick` is refused: a view sends messages (`click="save"`). `class:done={it.done}` adds one class while the condition holds; inside markup an `if` may leave out `else` (`{if busy then <Spinner />}` renders nothing when false); and `{items.map(<li>{it}</li>)}` loops without a lambda. Keywords: jsx, tsx, html, markup, element, tag, template, component, props, children, react, view.
 
 ```
 >>> name = "Ada"
@@ -2168,11 +2244,52 @@ Every prop a view can carry: the events it sends to `update`, keys, motion, gest
 
 `<button click="save" value={item.id}>`
 
-**Note:** EVENTS (each names the message; `update` gets `{msg, value}`): `click` (with `value={…}` as its payload), `dblclick`, `contextmenu` (value `{value, x, y}`), `input` (every keystroke; value is the text, a number for `type="number"`/`"range"`, a Bool for a checkbox), `change` (a committed field: checkbox, select, radio), `submit` (a `<form>`; value is a record of its named fields), `dismiss` (a press outside the node, or Escape: how to close a menu, cancel an edit, close a dialog), `scroll` (value is the offset in px). KEYS: `keydown="key" shortcuts="Enter Escape Space ArrowUp ArrowDown Ctrl+K Alt+ArrowLeft /"` sends the chord typed as `value`; a chord is modifiers (`Ctrl` — Command on a Mac counts —, `Alt`, `Shift` only for keys that print nothing) then the key: a letter in upper case (`S`, `Ctrl+K`), a printed character as itself (`/`, `?`), `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Delete`, `ArrowUp`…, `Home`, `End`, `F2`. The nearest node with `keydown` listing the chord gets it; in a text field only Ctrl/Alt chords, Escape, Enter and the vertical arrows do; inside `role="tree"`, `"menu"`, `"tablist"` or `"radiogroup"` the arrows, Home, End and Enter belong to the widget. There are NO focus, blur, hover, key-up or mouse-move events: use `dismiss`, `hover:` utilities and `ui.tooltip`. FOCUS: `autofocus` focuses a node when it appears (change its `key` to focus it again). MOTION: `enter=` and `exit=` play a preset when a node arrives or leaves — `fade`, `rise`, `pop`, `grow`, `sheet`, `push`, and the emphasis presets `bounce`, `wiggle`, `pulse`; `layout` animates a node to its new place; `share="name"` morphs a node into the next one with the same name. A re-keyed node (`key="n{count}"`) replays its `enter`. GESTURES: `drag="msg"` (`drag_axis`, `drag_commit`), `reorder="msg"` on a list of keyed children (`reorder_group` to trade between lists), `drop="msg"`, `resize="msg"`, `handle`. TIMERS: `subscriptions: (m) => [ui.every(1000, "tick")]` sends `{msg: "tick", value: <seconds since 1970>}` every second while the model asks for it (the first one period after it first asks; clicks and keys carry no time, so keep the last tick's); `ui.after(800, "flip-back")` is sent ONCE, 800 ms after the model first lists it (stop listing it and ask again to rerun it). A `value` reaches `update` as the type the view gave it — `value={7}` is 7, `value={true}` is true, text is text — in a browser as in `ui.replay`. Keywords: event, events, onclick, on click, handler, listener, dblclick, double click, keydown, key, keyboard, shortcut, shortcuts, hotkey, chord, blur, focus, hover, mouse, escape, submit, change, input, animation, animate, transition, enter, exit, timer, interval, timeout, delay.
+**Note:** EVENTS (each names the message; `update` gets `{msg, value}`): `click` (with `value={…}` as its payload), `dblclick`, `contextmenu` (value `{value, x, y}`), `input` (every keystroke; value is the text, a number for `type="number"`/`"range"`, a Bool for a checkbox), `change` (a committed field: checkbox, select, radio), `submit` (a `<form>`; value is a record of its named fields), `dismiss` (a press outside the node, or Escape: how to close a menu, cancel an edit, close a dialog), `scroll` (value is the offset in px). KEYS: `keydown="key" shortcuts="Enter Escape Space ArrowUp ArrowDown Ctrl+K Alt+ArrowLeft /"` sends the chord typed as `value`; a chord is modifiers (`Ctrl` — Command on a Mac counts —, `Alt`, `Shift` only for keys that print nothing) then the key: a letter in upper case (`S`, `Ctrl+K`), a printed character as itself (`/`, `?`), `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Delete`, `ArrowUp`…, `Home`, `End`, `F2`. The nearest node with `keydown` listing the chord gets it; in a text field only Ctrl/Alt chords, Escape, Enter and the vertical arrows do; inside `role="tree"`, `"menu"`, `"tablist"` or `"radiogroup"` the arrows, Home, End and Enter belong to the widget. There are NO focus, blur, hover, key-up or mouse-move events: use `dismiss`, `hover:` utilities and `ui.tooltip`. FOCUS: `autofocus` focuses a node when it appears (change its `key` to focus it again). MOTION: `enter=` and `exit=` play a preset when a node arrives or leaves — `fade`, `rise`, `pop`, `grow`, `sheet`, `push`, and the emphasis presets `bounce`, `wiggle`, `pulse`; `layout` animates a node to its new place; `share="name"` morphs a node into the next one with the same name. A re-keyed node (`key="n{count}"`) replays its `enter`. GESTURES: `drag="msg"` (`drag_axis`, `drag_commit`), `reorder="msg"` on a list of keyed children (`reorder_group` to trade between lists), `drop="msg"`, `resize="msg"`, `handle`. TIMERS: `subscriptions: (m) => [ui.every(1000, "tick")]` sends `{msg: "tick", value: <seconds since 1970>}` every second while the model asks for it (the first one period after it first asks; clicks and keys carry no time, so keep the last tick's); `ui.after(800, "flip-back")` is sent ONCE, 800 ms after the model first lists it (stop listing it and ask again to rerun it). `ui.environment("env")` sends the safe area, light or dark, reduced motion, contrast, pointer and size, and again when they change (see `environment`). DATA: `data: {variant: "primary"}` is `data-variant="primary"` (see `styling`). A `value` reaches `update` as the type the view gave it — `value={7}` is 7, `value={true}` is true, text is text — in a browser as in `ui.replay`. Keywords: event, events, onclick, on click, handler, listener, dblclick, double click, keydown, key, keyboard, shortcut, shortcuts, hotkey, chord, blur, focus, hover, mouse, escape, submit, change, input, animation, animate, transition, enter, exit, timer, interval, timeout, delay.
 
 ```
 >>> print(view_html(<button click="save" value={7}>Save</button>))
 <button data-click="save" data-value="7" data-value-type="number">Save</button>
+```
+
+### `hooks`
+
+The runtime hooks: the attributes a renderer gives behaviour to, on any markup — public, and versioned with the frames.
+
+`<div onscreen>`
+
+**Note:** A view's behaviour is DATA on its nodes, never a handler, and it is the same on any markup: std.ui's components set these, and so can yours. Each is written by its prop (`click` is `data-click`, `drag` is `data-drag`, `onscreen` is `data-onscreen`; see `events`), the dialog's and the carousel's by `ui.dialog` and `ui.carousel`; all are reserved, so a view's `data:` cannot set one. EVENTS: `data-click` (with `data-value`, `data-value-type`), `data-dblclick`, `data-contextmenu`, `data-input`, `data-change`, `data-submit`, `data-dismiss`, `data-scroll`, `data-keydown` with `data-shortcuts`, `data-copy`. GESTURES: `data-drag` (`data-drag-axis`, `data-drag-commit`, `data-drag-handle`), `data-reorder` (`data-reorder-group`), `data-drop`, `data-resize`. MOTION: `data-enter`, `data-exit`, `data-layout`, `data-share`. FOCUS AND PLACE: `data-key` (identity), `data-reveal`, `autofocus` (and focus goes back to the opener when it closes), `onscreen` (kept inside the window: a menu at the pointer), `roving` (one tab stop among siblings, moved by the arrow keys), `tree_select` and `tree_toggle` (a `role="treeitem"`'s row and its open/close control, for the tree's keys), `<dialog data-modal data-open="true">` (shown modally while open). SCROLLING: `data-carousel` (sends the page index it settles on), `data-scroll-target` with `data-scroll-index` or `data-scroll-step` (buttons that scroll it). A renderer never looks a node up by a class name: classes are styling. The list is part of the frame protocol's version (docs/frames.md, "Runtime hooks"): a hook may be added within a version, and none changes or goes without a new one. Keywords: hook, hooks, data attribute, behaviour, renderer, dialog, modal, focus trap, menu, tree, carousel, roving tabindex, keep on screen, contract, api.
+
+```
+>>> print(view_html(<div onscreen>Menu</div>))
+<div data-onscreen="true">Menu</div>
+```
+
+### `styling`
+
+Where an app's CSS lands: std.ui's two cascade layers, the utilities, the app's `style`, and how a design system brings its own look.
+
+`ui.app({..., style: lib.CSS, stylesheet: "full" | "tokens" | "none"})`
+
+**Note:** THE CASCADE, in page order. The page's first `<style>` is (1) `@layer hx-components, hx-utilities;` — the only two layers, declared first, in that order; (2) `:root { --spring-… }`, the springs the page's own motion reads (unlayered custom properties); (3) the design's tokens, `:root {…}` and `:root[data-theme="dark"] {…}`, and the `.hx-scope` rules of `ui.scoped`; (4) `@layer hx-components { … }`, std.ui's reset, page look and components; (5) the app's `style:`, as written and UNLAYERED. The second `<style>` is (6) `@layer hx-utilities { … }`, the utilities the view uses, written as it renders. So a utility beats a component rule whatever the selector, and the app's `style` beats both (only an `!important` inside a layer beats an unlayered rule). Inside the utilities the order is Tailwind's, not the order of the classes: by property, then variants after the base (`hover:` and the others, then the breakpoints from `sm:` up), so `p-2 md:p-4` works written either way. STYLESHEET: `"full"` (the default) is all of std.ui's; `"tokens"` keeps its custom properties only — the design's colours, radii, paddings, shadows, type, fonts, springs, and the light and dark `color-scheme` — and draws nothing; `"none"` keeps only what the page's script needs: the springs and their transition values (`--spring-*`, `--sp`, `--fx` and their `-fast`/`-slow`), the gesture rules (`touch-action` on what drags, no text selection while a gesture holds, the dragged node above its siblings with no transition of its own), the layer a shared-element morph draws its old node in, and reduced motion cutting every transition and animation (by `!important`, so a stylesheet cannot turn it back on). Neither of the two has std.ui's reset (`box-sizing: border-box`, unstyled lists and buttons): a design system brings its own. Anything else is refused at `ui.app`. In every mode the utility generator runs, and a token utility still writes its token: `bg-accent` is `background-color: var(--accent)` — the names are an interface the design system implements. The ones utilities read: the colours `--bg --surface --surface-2 --surface-3 --fg --muted --line --line-strong --accent --accent-fg --accent-soft --accent-text --danger --danger-soft --success --success-soft --warning --warning-soft --focus --chart-1`…`--chart-6 --hover --press --scrim --card-bg --overlay-bg --frame-bg --page`; radii `--r-card --r-ctl --r-field --r-chip --r-list --r-row --r-overlay --r-item --r-sheet --r-window --r-in-card --r-in-sheet`; paddings `--pad-card --pad-list --pad-overlay --pad-sheet --inset`; shadows `--e-1`…`--e-3`; type `--type-<style>` and `--track-<style>`; fonts `--font --mono`; and a plain `border` is `--line`, a `ring` `--focus`, a ring's offset `--surface`. Under `"none"` one that no stylesheet on the page defines is named once on stderr when a page first uses it (not by `helix check --lint`, which sees one file, while a design system's tokens are in its own module). A LIBRARY ships its CSS as a string the app passes as `style:` (`export CSS = """…"""`; several join as `style: "{lib.CSS}{MINE}"`) — the one way CSS reaches the page. Put its component rules inside `@layer hx-components { … }`, so the app's utilities still beat them and the app's own unlayered rules beat both; a layer of its own declared there would come after `hx-utilities`, and beat the utilities. Its tokens go unlayered on `:root` (and `:root[data-theme="dark"]`, which follows the app's `theme:`). VARIANTS AND STATES are data on the element: `data: {variant: "primary", size: "sm"}` (markup: `data-variant="primary"`) is `data-variant="primary" data-size="sm"`, which a stylesheet matches (`[data-variant="primary"]`, or the utility `data-[variant=primary]:bg-accent`); a number or Bool is written as its text and `missing` leaves it out. A name is lower-case letters, digits and `-` (`_` in a record), starting with a letter, and never one of the runtime's own hooks (`data-click`, `data-key`, `data-drag`… are refused with the prop that sets them), so a variant taken from data can never become an event wire. ARIA states are `aria:` (`aria: {checked: true, current: "page"}` is `aria-checked="true" aria-current="page"`; `selected`, `pressed`, `expanded` the same) and match `aria-checked:` utilities. MOTION: `ui.spring(response, damping)` is a design system's spring as `{easing, ms, duration}` — `transition: transform {s.duration} {s.easing}`. Keywords: css, stylesheet, cascade, layer, @layer, order, specificity, override, theme, design system, library, tokens, variables, custom properties, reset, preflight, unstyled, headless, data attribute, data-*, variant, state, aria, aria-checked, aria-selected, aria-current, aria-pressed.
+
+```
+>>> import std.ui
+>>> print(view_html(<button class="btn" data-variant="primary" data-size="sm" aria-pressed={true}>Go</button>))
+<button class="btn" aria-pressed="true" data-variant="primary" data-size="sm">Go</button>
+```
+
+### `environment`
+
+Where the app is shown, as an input: safe area, corners, light or dark, reduced motion and transparency, contrast, pointer and size.
+
+`subscriptions: (m) => [ui.environment("env")]`
+
+**Note:** `ui.environment(msg)` in `subscriptions` sends `{msg, value: {safe_area: {top, right, bottom, left}, corner_radius, theme, reduced_motion, reduced_transparency, contrast, pointer, width, height}}` to `update` once when the model first lists it and again whenever any field changes — never twice for the same record. `theme` is the person's preference ("light" | "dark"; the app's own is `theme:`), `contrast` is "more" | "less" | "no-preference" | "custom", `pointer` the primary one, "coarse" (a finger) | "fine" | "none", and the lengths are CSS px. In a browser the page measures it: media queries, the window's size, and the safe area by a CSS `env(safe-area-inset-*)` probe; a browser cannot know a screen's corner radius, so `corner_radius` is `missing`. A NATIVE HOST (the in-process link, ADR 0069 D3) supplies the same record as an event body: `{"environment": {"safe_area": {"top": 47, "right": 0, "bottom": 34, "left": 0}, "corner_radius": 55, "theme": "dark", "reduced_motion": false, "reduced_transparency": false, "contrast": "no-preference", "pointer": "coarse", "width": 393, "height": 852}}`, whole or in part. PRIVACY: only these nine fields reach `update`, each of its kind — a field that is not one of them is dropped, and one of the wrong kind (a negative length, an unknown word) is `missing` — so what an app can learn of its surroundings is exactly this list; the page reports it only to its own app, and the app hears it only when it listens. It arrives as an ordinary event, so a recorded session holds it like a click and `helix replay` plays it back exactly. A model that first lists it after a timer's tick hears it at the next event or change. Keywords: environment, safe area, safe-area-inset, notch, cutout, corner, rounded corners, dark mode, prefers-color-scheme, reduced motion, prefers-reduced-motion, reduced transparency, contrast, high contrast, prefers-contrast, pointer, touch, coarse, viewport, window size, resize, media query, matchMedia.
+
+```
+>>> import std.ui
+>>> print(ui.environment("env"))
+{environment: "env"}
 ```
 
 ### `test`
@@ -2195,7 +2312,7 @@ If a program defines `fn main`, its parameters ARE the command line.
 
 `fn main(seq: String, threads: Int = 1) = ...`
 
-**Note:** Arguments bind by the ordinary call-site rule — positional, `--named value`, `--named=value`, out of order — and a Bool parameter is a bare flag. A doc comment above `main` becomes `--help`. Keywords: command line, argv, cli, arguments, flags, options, parse args, entry point, script, tool.
+**Note:** Arguments bind by the ordinary call-site rule — positional, `--named value`, `--named=value`, out of order — and a Bool parameter is a bare flag. Each argument is converted to the parameter's type, and a value that does not parse is an error naming the flag; an UNANNOTATED parameter takes the type of a literal Int, Float or Bool default (`top = 10` binds `--top 3` as the Int 3) and is otherwise a String. A doc comment above `main` becomes `--help`. Keywords: command line, argv, cli, arguments, flags, options, parse args, entry point, script, tool.
 
 ```
 >>> print(1)
@@ -4492,6 +4609,8 @@ Begin a response whose body is sent in pieces; add with send, finish with close.
 ### `wait(conns, timeout_ms)`
 
 Blocks until a client arrives, any conn in conns is readable, or the timeout ends.
+
+**Note:** Pass the STREAMING conns too (those `sse()` or `stream()` started): one whose reader was slower than a `send` keeps the rest in a backlog, and `wait` also wakes when that backlog can move and writes it before returning — so the last frame of an idle stream arrives whole without another `send`. A streaming conn is watched for room to write only while it has a backlog, never for reading. A reader still more than 4 MiB behind on earlier output when the next `send` comes is dropped: its socket closes and that `send` returns `false` (one large piece to a reader that keeps up is never a reason). Keywords: poll, event loop, backpressure, slow client, sse.
 
 ```
 >>> listener.wait(conns, 50)

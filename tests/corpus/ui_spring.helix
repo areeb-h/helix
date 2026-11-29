@@ -1,0 +1,35 @@
+# `ui.spring(response, damping)`: a design system's spring — a response in seconds and a damping
+# ratio — as a CSS `transition-timing-function` (`linear(…)`, sampled as the design's own springs
+# are) and the duration it implies. The same text on every engine.
+import std.ui
+
+s = ui.spring(0.4, 0.85)
+print(s.ms)
+print(s.duration)
+print(s.easing)
+print(s.easing.starts_with("linear(0.0000, ") and s.easing.ends_with(", 1)"))
+# Critically damped: no sample past 1.
+c = ui.spring(0.5, 1.0)
+print(c.duration)
+print(c.easing.replace("linear(", "").replace(")", "").split(", ").map((x) => x.to_float()).filter((x) => x > 1.0).count())
+# Less damping overshoots, and takes longer to settle.
+b = ui.spring(0.5, 0.4)
+print([b.ms > c.ms, b.easing.replace("linear(", "").replace(")", "").split(", ").map((x) => x.to_float()).max() > 1.0])
+# The same spring as the design's own: a response of 2π/√k is stiffness k.
+k = 380.0
+same = ui.spring(2.0 * pi / sqrt(k), 0.85)
+print(same == {easing: ui.spring_ratio_curve(k, 0.85).easing, ms: ui.spring_ratio_curve(k, 0.85).ms, duration: "{ui.spring_ratio_curve(k, 0.85).ms}ms"})
+print("transition: transform {s.duration} {s.easing}".count() > 40)
+# Ints are numbers too.
+print(ui.spring(1, 1).duration)
+# The transition form, unchanged.
+print(ui.spring("transform", 420.0, 41.0).starts_with("transform "))
+# Refused, with the form to write.
+fn refused(f) = do {
+  r = try f()
+  if r.ok then "accepted: {r.value}" else "{r.error}"
+}
+print(refused(() => ui.spring(0.0, 0.8)))
+print(refused(() => ui.spring(0.4, -1.0)))
+print(refused(() => ui.spring(0.4, "soft")))
+print(refused(() => ui.spring(0.4, 0.8, 12.0)))

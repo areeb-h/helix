@@ -1,6 +1,7 @@
 # ADR 0065 — Rules written and proved in Helix, shipped as Rust
 
-- **Status:** Accepted (the freezer is done)
+- **Status:** Accepted — D1–D4 implemented (`helix emit rust` in `src/emit_rust.rs`, the generated
+  tests, `std.model`, `Save<T>`); the freezer is done
 - **Date:** 2026-11-11
 - **Deciders:** Areeb + Claude
 - **Related:** [ADR 0064](0064-helix-on-mobile-os.md), [ADR 0063](0063-the-app-platform.md),

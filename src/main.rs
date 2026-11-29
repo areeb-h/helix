@@ -117,6 +117,7 @@ mod sam {
     }
 }
 mod serve;
+mod shadow;
 mod simd;
 mod stats;
 mod view;
@@ -2539,41 +2540,202 @@ fn run_emit_rust(args: &[String]) -> ExitCode {
 /// a child process — the same isolation `helix test --engines` relies on — and with `--engines`
 /// all three engines replay it and must print the same thing.
 fn run_replay(args: &[String]) -> ExitCode {
-    if args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+    const USAGE: &str = "helix replay <app.helix> <session.jsonl | folder>… [--engines] [--view <file | folder>] [--accept] [-- <args>…]";
+    let (ours, theirs) = match args.iter().skip(2).position(|a| a == "--") {
+        Some(i) => (&args[2..2 + i], Some(&args[3 + i..])),
+        None => (&args[2..], None),
+    };
+    if ours.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "helix replay <app.helix> <session.jsonl> [--engines]\n\n\
+            "{USAGE}\n\n\
              Reproduce a recorded app session (ADR 0063). Record one with\n\n    \
              HELIX_RECORD=session.jsonl helix run app.helix\n\n\
-             The replay sends the recorded events through the app's `update` and `view`. What they\n\
-             read from the world (the clock, files, responses) comes from the recording, so nothing\n\
-             is read, written or sent, and the result is the same on any machine. It reports how\n\
-             many screens came out identical and fails if any differ.\n\n\
-             --engines  replay on all three engines and fail if they disagree"
+             The replay sends the recorded events through the app's `update` and `view`, with the\n\
+             command line it was recorded with. What the app read from the world (the clock, files,\n\
+             responses), from its first line on, comes from the recording, so nothing is read,\n\
+             written or sent, and the result is the same on any machine. It reports how many screens\n\
+             came out identical and fails if any differ.\n\n\
+             Several sessions, or a folder of them (`*.jsonl`, at any depth), replay as a corpus: each\n\
+             in its own process, a few at a time, with one line each. A CI gate.\n\n\
+             --engines  replay on all three engines and fail if they disagree\n\
+             --view     write the session viewer: one self-contained page with every screen as\n           \
+             replayed, what led to it and whether it matched (for a corpus, a folder: a\n           \
+             page for each session that fails)\n\
+             --accept   the screens changed on purpose: record this program's screens in the session\n           \
+             (refused when the app now reads something it did not read when recorded)\n\
+             -- <args>  run the app with these arguments instead of the recorded ones"
         );
         return ExitCode::SUCCESS;
     }
-    let engines = args.iter().skip(2).any(|a| a == "--engines");
-    let pos: Vec<&String> = args.iter().skip(2).filter(|a| !a.starts_with("--")).collect();
-    let (Some(app), Some(session)) = (pos.first(), pos.get(1)) else {
+    let engines = ours.iter().any(|a| a == "--engines");
+    let accept = ours.iter().any(|a| a == "--accept");
+    let mut view = None;
+    let mut pos: Vec<&String> = Vec::new();
+    let mut it = ours.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--view" => match it.next() {
+                Some(v) => view = Some(v.clone()),
+                None => {
+                    eprintln!("error: `--view` needs a file to write (for several sessions, a folder)\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--engines" | "--accept" => {}
+            other if other.starts_with("--") => {
+                eprintln!("error: `helix replay` has no option `{other}`\n{USAGE}");
+                return ExitCode::FAILURE;
+            }
+            _ => pos.push(a),
+        }
+    }
+    let Some((app, sources)) = pos.split_first().filter(|(_, s)| !s.is_empty()) else {
         eprintln!(
             "error: `helix replay` needs an app and a recorded session, e.g. `helix replay app.helix session.jsonl`\n\
              help: record one with `HELIX_RECORD=session.jsonl helix run app.helix`"
         );
         return ExitCode::FAILURE;
     };
-    if !std::path::Path::new(session.as_str()).is_file() {
-        eprintln!("error: no session file `{session}`\nhelp: record one with `HELIX_RECORD={session} helix run {app}`");
+    if accept && engines {
+        eprintln!("error: `--accept` rewrites the session, so it cannot run beside `--engines`: accept, then replay with `--engines`");
         return ExitCode::FAILURE;
     }
     let Ok(exe) = std::env::current_exe() else {
         eprintln!("error: cannot find this helix binary to run the replay");
         return ExitCode::FAILURE;
     };
+    if sources.len() == 1 && !std::path::Path::new(sources[0].as_str()).is_dir() {
+        return replay_one(&exe, app, sources[0], engines, view.as_deref(), accept, theirs);
+    }
+    let mut sessions = Vec::new();
+    for s in sources {
+        let p = std::path::Path::new(s.as_str());
+        if p.is_dir() {
+            if let Err(e) = sessions_under(p, &mut sessions) {
+                eprintln!("error: cannot read the folder `{s}`: {e}");
+                return ExitCode::FAILURE;
+            }
+        } else {
+            sessions.push(p.to_path_buf());
+        }
+    }
+    sessions.sort();
+    // One session, once: by the file it is, not the path that named it.
+    let mut real = std::collections::HashSet::new();
+    sessions.retain(|p| real.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
+    if sessions.is_empty() {
+        eprintln!("error: no sessions (`*.jsonl`) in {}", sources.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+        return ExitCode::FAILURE;
+    }
+    replay_corpus(&exe, app, &sessions, engines, view.as_deref(), accept, theirs)
+}
+
+/// Every `*.jsonl` under `dir`, at any depth: a corpus can be organised in folders.
+///
+/// A link to a folder is not followed: one pointing back up the tree (`corpus/a/up -> ..`)
+/// made the walk find each session again at every level the kernel would resolve, and count it
+/// once per level. A link to a session file is a session. Each session is counted once, by the
+/// file it is, however many paths lead to it.
+fn sessions_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    sessions_under_inner(dir, out, &mut seen)
+}
+
+fn sessions_under_inner(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, seen: &mut std::collections::HashSet<std::path::PathBuf>) -> std::io::Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.path());
+    for e in entries {
+        let p = e.path();
+        // `DirEntry::file_type` does not follow a link, so a link to a folder is not a folder.
+        if e.file_type()?.is_dir() {
+            sessions_under_inner(&p, out, seen)?;
+        } else if p.extension().is_some_and(|x| x == "jsonl") && p.is_file() {
+            let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(real) {
+                out.push(p);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where each session's viewer goes under `dir`: `<name>.html`, as it always was — except where
+/// two sessions share a name (`corpus/a/s.jsonl`, `corpus/b/s.jsonl`), which wrote the same
+/// `s.html`, the second replacing the first. Those get their path below the folder all the
+/// sessions share: `a/s.html`, `b/s.html`. Only a path's plain names are used — never a root,
+/// `.` or `..` — so a viewer is always inside `dir`; two that would still meet get `-2`, `-3`.
+/// The folders are made here.
+fn viewer_paths(dir: &std::path::Path, sessions: &[std::path::PathBuf]) -> std::io::Result<Vec<std::path::PathBuf>> {
+    use std::path::{Component, PathBuf};
+    let mut shared: Option<PathBuf> = sessions.first().and_then(|s| s.parent()).map(PathBuf::from);
+    for s in sessions.iter().skip(1) {
+        while let Some(c) = shared.as_ref().filter(|c| !s.starts_with(c)) {
+            shared = c.parent().map(PathBuf::from);
+        }
+    }
+    let shared = shared.unwrap_or_default();
+    let mut names: std::collections::HashMap<std::ffi::OsString, usize> = std::collections::HashMap::new();
+    for s in sessions {
+        *names.entry(s.file_stem().unwrap_or_default().to_os_string()).or_default() += 1;
+    }
+    let mut taken = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for s in sessions {
+        let stem = s.file_stem().unwrap_or_default();
+        let below = if names.get(stem).copied().unwrap_or(0) > 1 { s.strip_prefix(&shared).unwrap_or(s) } else { std::path::Path::new(stem) };
+        let mut rel: PathBuf = below.components().filter_map(|c| if let Component::Normal(n) = c { Some(n) } else { None }).collect();
+        if rel.as_os_str().is_empty() {
+            rel = PathBuf::from("session");
+        }
+        rel.set_extension("html");
+        let mut path = dir.join(&rel);
+        let stem = rel.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let mut n = 1;
+        while !taken.insert(path.clone()) {
+            n += 1;
+            path = dir.join(rel.with_file_name(format!("{stem}-{n}.html")));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        out.push(path);
+    }
+    Ok(out)
+}
+
+/// The command line a session was recorded with (`program.args` on its `start` entry). A
+/// session recorded before it was kept has none: the app's defaults.
+fn recorded_args(session: &str) -> Vec<String> {
+    std::fs::read_to_string(session)
+        .ok()
+        .and_then(|t| t.lines().find(|l| !l.trim().is_empty()).map(str::to_string))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
+        .and_then(|j| j.pointer("/program/args").and_then(|a| a.as_array()).cloned())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+fn replay_one(exe: &std::path::Path, app: &str, session: &str, engines: bool, view: Option<&str>, accept: bool, theirs: Option<&[String]>) -> ExitCode {
+    if !std::path::Path::new(session).is_file() {
+        eprintln!("error: no session file `{session}`\nhelp: record one with `HELIX_RECORD={session} helix run {app}`");
+        return ExitCode::FAILURE;
+    }
+    let argv = theirs.map(<[String]>::to_vec).unwrap_or_else(|| recorded_args(session));
     let which: &[(&str, &[(&str, &str)])] = if engines { &TEST_ENGINES } else { &TEST_ENGINES[..1] };
     let mut outs: Vec<(&str, std::process::Output)> = Vec::new();
-    for (name, env) in which {
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("run").arg(app.as_str()).env("HELIX_REPLAY", session.as_str()).env_remove("HELIX_RECORD").stdin(std::process::Stdio::null());
+    for (i, (name, env)) in which.iter().enumerate() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("run").arg(app).args(&argv).env("HELIX_REPLAY", session).env_remove("HELIX_RECORD").stdin(std::process::Stdio::null());
+        cmd.env_remove("HELIX_REPLAY_VIEW").env_remove("HELIX_REPLAY_ACCEPT");
+        // The viewer and an accept are the first engine's; the others only have to agree.
+        if i == 0 {
+            if let Some(v) = view {
+                cmd.env("HELIX_REPLAY_VIEW", v);
+            }
+            if accept {
+                cmd.env("HELIX_REPLAY_ACCEPT", "1");
+            }
+        }
         for (k, v) in *env {
             cmd.env(k, v);
         }
@@ -2589,7 +2751,11 @@ fn run_replay(args: &[String]) -> ExitCode {
     print!("{}", String::from_utf8_lossy(&first.stdout));
     eprint!("{}", String::from_utf8_lossy(&first.stderr));
     if engines {
-        let key = |o: &std::process::Output| (o.status.code(), o.stdout.clone(), o.stderr.clone());
+        // The first engine alone wrote a viewer; what the replays found must be the same.
+        let key = |o: &std::process::Output| {
+            let out = String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.starts_with("wrote the session viewer")).collect::<Vec<_>>().join("\n");
+            (o.status.code(), out, o.stderr.clone())
+        };
         if let Some((name, _)) = outs.iter().find(|(_, o)| key(o) != key(first)) {
             eprintln!("error: the engines disagree: {} and {name} replayed this session differently", outs[0].0);
             return ExitCode::FAILURE;
@@ -2597,6 +2763,121 @@ fn run_replay(args: &[String]) -> ExitCode {
         println!("(3 engines agree)");
     }
     if first.status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// The corpus gate: every session replayed in a child `helix replay`, a few at a time, one line
+/// each. A viewer is kept only for the sessions that fail.
+fn replay_corpus(exe: &std::path::Path, app: &str, sessions: &[std::path::PathBuf], engines: bool, view_dir: Option<&str>, accept: bool, theirs: Option<&[String]>) -> ExitCode {
+    if let Some(d) = view_dir
+        && let Err(e) = std::fs::create_dir_all(d)
+    {
+        eprintln!("error: cannot create the viewer folder `{d}`: {e}");
+        return ExitCode::FAILURE;
+    }
+    let viewers: Vec<Option<std::path::PathBuf>> = match view_dir {
+        Some(d) => match viewer_paths(std::path::Path::new(d), sessions) {
+            Ok(v) => v.into_iter().map(Some).collect(),
+            Err(e) => {
+                eprintln!("error: cannot create the viewer folder `{d}`: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => vec![None; sessions.len()],
+    };
+    let viewer = |i: usize| viewers[i].as_deref();
+    let run = |i: usize, s: &std::path::Path| -> (bool, String) {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("replay").arg(app).arg(s);
+        if engines {
+            cmd.arg("--engines");
+        }
+        if let Some(v) = viewer(i) {
+            cmd.arg("--view").arg(v);
+        }
+        if accept {
+            cmd.arg("--accept");
+        }
+        if let Some(t) = theirs {
+            cmd.arg("--").args(t);
+        }
+        // A child's session is the one on its command line, never one from this environment.
+        for v in ["HELIX_REPLAY", "HELIX_RECORD", "HELIX_REPLAY_VIEW", "HELIX_REPLAY_ACCEPT"] {
+            cmd.env_remove(v);
+        }
+        match cmd.output() {
+            Ok(o) => (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)),
+            Err(e) => (false, format!("could not run the replay: {e}")),
+        }
+    };
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(sessions.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Option<(bool, String)>>> = std::sync::Mutex::new(vec![None; sessions.len()]);
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(s) = sessions.get(i) else { break };
+                    let r = run(i, s);
+                    if let Ok(mut all) = results.lock() {
+                        all[i] = Some(r);
+                    }
+                }
+            });
+        }
+    });
+    let results = results.into_inner().unwrap_or_default();
+    let mut failed = 0usize;
+    // Sessions whose screens all came out the same, drawn with another stylesheet: they fail
+    // the gate like any visible change, and are counted apart so a restyle reads as one.
+    let mut restyled = 0usize;
+    // The source pointer under a replay's error is into std.ui, not the app: it says nothing
+    // about this session.
+    let pointer = |l: &str| {
+        let t = l.trim_start();
+        t.starts_with("-->") || t.starts_with('|') || t.split_once('|').is_some_and(|(n, _)| !n.trim().is_empty() && n.trim().chars().all(|c| c.is_ascii_digit()))
+    };
+    for (i, (s, r)) in sessions.iter().zip(results).enumerate() {
+        let (ok, text) = r.unwrap_or((false, "the replay did not run".to_string()));
+        let name = s.display();
+        if ok {
+            // The line that says what happened: an accept's, else the replay's.
+            let line = text.lines().find(|l| l.starts_with("accept")).or_else(|| text.lines().find(|l| l.starts_with("replayed "))).unwrap_or("ok");
+            println!("ok    {name}  ({line})");
+            if let Some(v) = viewer(i) {
+                let _ = std::fs::remove_file(v);
+            }
+        } else {
+            failed += 1;
+            // Read from the replay's own error line (its source pointer quotes std.ui's code).
+            let style_only = text.lines().any(|l| l.starts_with("error: ") && l.contains(": only the stylesheet changed — "));
+            if style_only {
+                restyled += 1;
+                println!("STYLE {name}  (every screen identical; the stylesheet changed)");
+            } else {
+                println!("FAIL  {name}");
+            }
+            for l in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("wrote the session viewer") && !pointer(l)).take(8) {
+                println!("      {l}");
+            }
+            if let Some(v) = viewer(i).filter(|v| v.exists()) {
+                println!("      viewer: {}", v.display());
+            }
+        }
+    }
+    let n = sessions.len();
+    if failed == 0 {
+        println!("\n{n} session{} {}", if n == 1 { "" } else { "s" }, if accept { "checked: each records this program's screens" } else { "replayed: every screen identical" });
+        ExitCode::SUCCESS
+    } else {
+        let styles = match restyled {
+            0 => String::new(),
+            k if k == failed => format!(" — only in their stylesheet, every screen otherwise identical (`--accept` takes {})", if k == 1 { "it" } else { "them" }),
+            k => format!(" ({k} only in their stylesheet)"),
+        };
+        println!("\n{failed} of {n} sessions differ from their recording{styles}");
+        ExitCode::FAILURE
+    }
 }
 
 fn run_file_with_args(path: &str, argv: &[String]) -> ExitCode {
@@ -2753,9 +3034,30 @@ fn run_file_capture_args(
     if let Some(call) = appended {
         stmts.push(call);
     }
+    // The black box (ADR 0063 D2) tapes the whole program, not only an app's `update` and
+    // `view`: `main`'s own setup reads and writes too (src/tape.rs).
+    tape::begin_program(&loaded.spans, argv);
     // Errors render against the spans the loader produced, so a cross-module error
     // points at the dependency's own source and line (not the entry file).
-    run_program(&mut stmts, &loaded.spans, loaded.multi_module)
+    let ran = run_program(&mut stmts, &loaded.spans, loaded.multi_module);
+    if ran.is_ok() && tape::replay_never_started() {
+        // Nothing was compared, so nothing may be reported as matching (a corpus would count
+        // the session as passing).
+        return Err("error: the session was not replayed: this program finished without starting an app (`ui.app`)\n\
+                    help: `helix replay` replays a session of an app; run the app's own file, the one that was recorded\n"
+            .to_string());
+    }
+    ran.map_err(|e| match tape::divergence() {
+        // The replay left the recording before the app was running: the app's own error is a
+        // consequence of reading something that was never read when it was recorded.
+        Some(why) => format!(
+            "error: the replay went another way before the app started: {why}\n\
+             help: replay with the command line the session was recorded with (`helix replay` \
+             uses it), or record the session again\n\
+             then the app failed:\n{e}"
+        ),
+        None => e,
+    })
 }
 
 /// Load, namespace-resolve and type-check a file WITHOUT running it, returning the
@@ -2828,6 +3130,7 @@ fn check_file_structured(path: &std::path::Path) -> Result<module::Loaded, modul
 fn structured_diag(mut e: HelixError, loaded: &module::Loaded) -> module::Diag {
     let (src, filename, local_line) = module::locate(&loaded.spans, e.line);
     e.line = local_line;
+    shadow::refine_not_callable(&mut e, src);
     let rendered = if loaded.multi_module {
         // The multi-module rewrite prefixes every imported name with `m<N>$` so two
         // modules can define `double`. That prefix is an implementation detail, and
@@ -3418,8 +3721,93 @@ fn lint_source(shown: &str, src: &str) -> Vec<String> {
     if let Ok(toks) = crate::lexer::lex(src)
         && let Ok(stmts) = crate::parser::parse(toks)
     {
+        // A parameter or local that hides a module-level function and is then CALLED: the
+        // call reaches the local (`fn menu(label, icon = missing) = … icon(label) …`). One
+        // note per binding, at its first such call; the same analysis names the shadow in
+        // the run-time error (`shadow::refine_not_callable`).
+        let mut shadow_seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for sh in crate::shadow::shadowed_calls(&stmts) {
+            if shadow_seen.insert((format!("{:?}", sh.binder), sh.name.clone())) {
+                notes.push((sh.line, format!("{shown}:{}: {}", sh.line, sh.note())));
+            }
+        }
+        // Where a props record reaches a view node, so its literal keys can be held to what
+        // the renderer reads (`view::NODE_PROPS`): `ui.el(tag, {…}, kids)` and
+        // `ui.with_props(node, {…})` through an `import std.ui` (or those names imported from
+        // it unqualified, unless this file defines its own), and a literal node record
+        // `{tag: "…", props: {…}, children: …}`, which is also what markup builds.
+        let mut ui_aliases: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut ui_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for s in &stmts {
+            if let crate::ast::Stmt::Import { segments, alias, names, .. } = s
+                && segments.len() == 2
+                && segments[0] == "std"
+                && segments[1] == "ui"
+            {
+                match names {
+                    crate::ast::ImportNames::Module => {
+                        ui_aliases.insert(alias.as_str());
+                    }
+                    crate::ast::ImportNames::Selected(ns) => {
+                        ui_names.extend(ns.iter().map(|n| n.as_str()).filter(|n| *n == "el" || *n == "with_props"));
+                    }
+                    crate::ast::ImportNames::Glob { except } => {
+                        ui_names.extend(["el", "with_props"].into_iter().filter(|n| !except.iter().any(|x| x == n)));
+                    }
+                }
+            }
+        }
+        for s in &stmts {
+            if let crate::ast::Stmt::Func { name, .. } = s {
+                ui_names.remove(name.as_str());
+            }
+        }
         for s in &stmts {
             crate::visit::walk_stmt(s, &mut |e| {
+                // A props record's literal keys (a field beside a spread is literal too; the
+                // spread's own fields are not seen, so a record built at run time is never
+                // judged). A key the renderer does not read is ignored when the node renders.
+                let props: Option<(&Expr, usize)> = match e {
+                    Expr::Record(fields)
+                        if matches!(fields.iter().find(|(k, _)| k == "tag"), Some((_, Expr::Str(_))))
+                            && fields.iter().any(|(k, _)| k == "children") =>
+                    {
+                        let at = crate::visit::expr_pos(e).map(|(l, _)| l).unwrap_or(0);
+                        fields.iter().find(|(k, _)| k == "props").map(|(_, v)| (v, at))
+                    }
+                    Expr::Method { recv, name, args, named, line, .. }
+                        if (name == "el" || name == "with_props")
+                            && matches!(&**recv, Expr::Ident { name: a, .. } if ui_aliases.contains(a.as_str())) =>
+                    {
+                        let key = if name == "el" { "props" } else { "extra" };
+                        args.get(1).or_else(|| named.iter().find(|(k, _)| k == key).map(|(_, v)| v)).map(|v| (v, *line))
+                    }
+                    Expr::Call { name, args, line, .. } if ui_names.contains(name.as_str()) => args.get(1).map(|v| (v, *line)),
+                    _ => None,
+                };
+                if let Some((p, at)) = props {
+                    let keys: Vec<(&str, &Expr)> = match p {
+                        Expr::Record(fields) => fields.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+                        Expr::RecordUpdate { parts, .. } => parts
+                            .iter()
+                            .filter_map(|part| match part {
+                                crate::ast::RecordPart::Field(k, v) => Some((k.as_str(), v)),
+                                crate::ast::RecordPart::Spread(_) => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    for (k, v) in keys {
+                        if let Some(problem) = crate::parser::prop_key_problem(k) {
+                            let line = crate::visit::expr_pos(v).map(|(l, _)| l).filter(|l| *l > 0).unwrap_or(at);
+                            if line > 0 {
+                                notes.push((line, format!("{shown}:{line}: {problem}")));
+                            } else {
+                                notes.push((0, format!("{shown}: {problem}")));
+                            }
+                        }
+                    }
+                }
                 // HTML that nests what it cannot: a browser repairs it in ways the view did not
                 // say, and a screen reader reads a button full of list items as one blob. Only
                 // literal tags are checked (markup's), and only the rules that always hold.
@@ -4107,6 +4495,9 @@ fn run_program(program: &mut Vec<ast::Stmt>, spans: &[module::Span], multi: bool
 fn render_err(mut e: HelixError, spans: &[module::Span], multi: bool) -> String {
     let (src, filename, local_line) = module::locate(spans, e.line);
     e.line = local_line;
+    // Every engine's error, and the checker's, passes through here, so naming a shadow in a
+    // "… is not a function" hint keeps all three byte-identical.
+    shadow::refine_not_callable(&mut e, src);
     let r = e.render(src, filename);
     if multi { strip_mangling(&r) } else { r }
 }
@@ -4129,6 +4520,9 @@ fn repl() -> ExitCode {
     // A persistent checker keeps the type env in lock-step with the value env
     // across REPL lines (so `pi`, prior `x = …`, and `fn` defs stay typed).
     let mut checker = types::Checker::new();
+    // The session's destructure-temp count (`parser::parse_after`): each line's
+    // `{a, b} = r` binds a temp no earlier line used.
+    let mut temps = 0usize;
     let stdin = io::stdin();
     let mut line = String::new();
     loop {
@@ -4150,11 +4544,11 @@ fn repl() -> ExitCode {
         if trimmed.is_empty() {
             continue;
         }
-        eval_repl_line(&mut interp, &mut checker, trimmed);
+        eval_repl_line(&mut interp, &mut checker, &mut temps, trimmed);
     }
 }
 
-fn eval_repl_line(interp: &mut Interp, checker: &mut types::Checker, src: &str) {
+fn eval_repl_line(interp: &mut Interp, checker: &mut types::Checker, temps: &mut usize, src: &str) {
     let tokens = match lexer::lex(src) {
         Ok(t) => t,
         Err(e) => {
@@ -4162,7 +4556,10 @@ fn eval_repl_line(interp: &mut Interp, checker: &mut types::Checker, src: &str) 
             return;
         }
     };
-    let program = match parser::parse(tokens) {
+    // Parsed AFTER the session so far: a `for` loop and `n += 1` ask which names are bound
+    // (ADR 0066), and here the earlier lines bound them; the destructure temporaries carry on
+    // from where the earlier lines left them.
+    let program = match parser::parse_after(tokens, &checker.bound_names(), temps) {
         Ok(p) => p,
         Err(e) => {
             eprint!("{}", e.render(src, "<repl>"));
@@ -4190,4 +4587,6 @@ fn eval_repl_line(interp: &mut Interp, checker: &mut types::Checker, src: &str) 
             }
         }
     }
+    // What the parser noted for this line's errors is this line's (ADR 0066).
+    parser::forget_loop_locals();
 }

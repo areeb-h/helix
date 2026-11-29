@@ -1,5 +1,8 @@
 # Helix — Technical Overview
 
+> **Historical record — written 2026-08-23, last revised 2026-09-05.** Kept for its reasoning; it is not
+> kept current. See [docs/STATE.md](STATE.md) and the [ADRs](adr/README.md) for the current state.
+
 *A scientific programming language designed for the workflows scientific computing requires.*
 
 This document presents an overview of the project: what Helix is, its rationale, its
@@ -223,6 +226,8 @@ These limitations are tracked in [ROADMAP.md](ROADMAP.md).
 - [research-notes.md](research-notes.md) — all cited research (design, interpreters,
   JITs, data/GPU frontier).
 - [execution-engine.md](execution-engine.md) — the tree-walker / VM / JIT tiers.
+- [frames.md](frames.md) — the frame protocol between an app's runtime and its renderer
+  (versioned; ADR 0069 D1).
 - [performance-roadmap.md](performance-roadmap.md) — the three perf tracks, cited.
 - [memory-safety.md](memory-safety.md) — the leak-freedom argument + tests.
 - [benchmarks.md](benchmarks.md) — DataFrame benchmark methodology + numbers.

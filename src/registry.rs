@@ -110,7 +110,7 @@ pub fn category_of(name: &str) -> &'static str {
 /// no ... support". Guessing produced four wrong answers on the first pass:
 ///
 ///   - `read_bed`, `dna` and `align` live in the genomics module but need no feature;
-///   - `read_json` returns Helix values, not a frame, so it is not a `dataframes` name;
+///   - `read_json` returns Helix values, not a frame, so it needs no DataFrame engine;
 ///   - `listen` is UNGATED -- `http` gates the client (ureq), not the server, which is
 ///     why a `--no-default-features` runtime still serves HTTP;
 ///   - and `re_replace` looked ungated only because the probe called it with the wrong
@@ -123,10 +123,14 @@ pub fn category_of(name: &str) -> &'static str {
 /// be added without deciding which runtime it needs.
 pub fn feature_of(name: &str) -> Option<&'static str> {
     match name {
-        // The DataFrame engine. A frame cannot be CONSTRUCTED without these, so every
-        // frame method is transitively covered by them.
-        "dataframe" | "read_csv" | "read_parquet" => Some("dataframes"),
-        // Bundled SQLite. Returns a frame, hence also `dataframes` in Cargo.toml.
+        // A DataFrame engine. A frame cannot be CONSTRUCTED without one, so every frame
+        // method is transitively covered by these. Either engine serves them, but the one
+        // to name is `native-df`: since ADR 0033 Stage 4 it is the engine the default,
+        // `appliance` and `mobile` builds carry, and the small one. `dataframes` (polars)
+        // serves them too, but it is the ~60 MB engine that dual-engine builds add.
+        "dataframe" | "read_csv" | "read_parquet" => Some("native-df"),
+        // Bundled SQLite. A query returns a frame, so it also needs AN engine — but not a
+        // particular one (src/db.rs works on either), and Cargo.toml's `db` pins neither.
         "sqlite_query" => Some("db"),
         // PostgreSQL over its own wire protocol — a separate feature from `db` because it
         // shares no code with SQLite. It adds no DEPENDENCY, so the only thing the flag
@@ -148,7 +152,7 @@ pub fn feature_of(name: &str) -> Option<&'static str> {
 ///
 /// `jit` off means the VM runs every guard's bytecode fallback -- identical output, by
 /// the `HELIX_NOJIT` contract -- and `mimalloc` swaps the allocator. Reporting these
-/// beside `dataframes` would invite someone to read "unused" as "safe to drop" for one
+/// beside `native-df` would invite someone to read "unused" as "safe to drop" for one
 /// and "will break" for the other, when only the second is a semantic choice.
 pub const PERFORMANCE_FEATURES: &[&str] = &["jit", "mimalloc"];
 
@@ -649,7 +653,7 @@ mod tests {
     /// fall-through, so it cannot be asserted against directly the way `category_of`'s
     /// `"core"` can. Instead this pins the exact set of GATED names: adding a builtin
     /// that needs a feature, or removing a gate, fails here until the table is updated.
-    /// A wrong table would tell someone their program does not need `dataframes` and
+    /// A wrong table would tell someone their program does not need a DataFrame engine and
     /// hand them an artifact that dies on its first frame.
     #[test]
     fn every_builtin_declares_its_feature() {
@@ -667,20 +671,22 @@ mod tests {
         //
         // Adding a builtin? Decide whether it needs a feature, put it in `feature_of` if so,
         // and bump this. The bump is the point.
-        // 165 as of `view_html` and `view_diff` (ADR 0055), which need NO feature: they are
-        // pure Rust over values, and an app's view must render in every build. 166 as of
-        // `dev_generation` (hot reload), which needs no feature either. 168 as of `file_info`
-        // (lstat as a record), plain std::fs. 167 as of `open_window`,
-        // which exists in every build and answers false where `desktop` is off — so an app
-        // asks once and falls back to the browser, rather than failing to type-check.
-        // 170 as of `view_classes` and `utility_css` (ADR 0060), pure Rust, in every build.
-        // 171 as of `app_window` (ADR 0063), which like `open_window` exists in every build and
-        // answers `missing` where there is no window to open. 172 as of `session_tape` (the
-        // black box, ADR 0063), plain std in every build. 173 as of `built_app` (ADR 0063
-        // D4), a flag read, in every build. 163 as of `postgres_execute`; 162 as of `has_feature`, which needs NO feature and must not have one: a build
-            // without regex is exactly where a program needs to ask, so gating the question
-            // on the thing being asked about would make it unanswerable precisely when it
-            // matters. That is the decision this count exists to force.
+        //
+        // The count's history, oldest first. 162 as of `has_feature`, which needs NO feature
+        // and must not have one: a build without regex is exactly where a program needs to
+        // ask, so gating the question on the thing being asked about would make it
+        // unanswerable precisely when it matters. That is the decision this count exists to
+        // force. 163 as of `postgres_execute`. 165 as of `view_html` and `view_diff`
+        // (ADR 0055), which need no feature: they are pure Rust over values, and an app's
+        // view must render in every build. 166 as of `dev_generation` (hot reload), no
+        // feature either. 167 as of `open_window`, which exists in every build and answers
+        // false where `desktop` is off — so an app asks once and falls back to the browser,
+        // rather than failing to type-check. 168 as of `file_info` (lstat as a record),
+        // plain std::fs. 170 as of `view_classes` and `utility_css` (ADR 0060), pure Rust,
+        // in every build. 171 as of `app_window` (ADR 0063), which like `open_window` exists
+        // in every build and answers `missing` where there is no window to open. 172 as of
+        // `session_tape` (the black box, ADR 0063), plain std in every build. 173 as of
+        // `built_app` (ADR 0063 D4), a flag read, in every build.
             assert_eq!(
             BUILTINS.len(),
             173,
@@ -690,13 +696,13 @@ mod tests {
 
         // NOTE ON SCOPE: this covers builtins. Methods reach `feature_of` only through
         // `is_regex_method`; frame methods are covered transitively, because a frame cannot
-        // be CONSTRUCTED without `dataframes`. A feature-gated method on some other receiver
+        // be CONSTRUCTED without an engine. A feature-gated method on some other receiver
         // would slip past this, and would need its own arm here.
         let mut gated: Vec<(&str, &str)> =
             BUILTINS.iter().filter_map(|b| feature_of(b.path).map(|f| (b.path, f))).collect();
         gated.sort_unstable();
         let want: Vec<(&str, &str)> = vec![
-            ("dataframe", "dataframes"),
+            ("dataframe", "native-df"),
             ("http_get", "http"),
             ("http_post", "http"),
             ("http_request", "http"),
@@ -707,11 +713,11 @@ mod tests {
 
             ("read_bam", "bio"),
             ("read_bcf", "bio"),
-            ("read_csv", "dataframes"),
+            ("read_csv", "native-df"),
             ("read_fasta", "bio"),
             ("read_fastq", "bio"),
             ("read_gff", "bio"),
-            ("read_parquet", "dataframes"),
+            ("read_parquet", "native-df"),
             ("read_sam", "bio"),
             ("read_vcf", "bio"),
             ("sqlite_query", "db"),

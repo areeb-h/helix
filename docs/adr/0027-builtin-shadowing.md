@@ -1,7 +1,9 @@
 # ADR 0027 — When does `fn round(x)` start being `round`?
 
 - **Status:** **Accepted 2026-08-13 — option (a): a shadow is file-scoped and retroactive.**
-  Not yet implemented. A live three-engine divergence, reproduced and pinned below.
+  **Implemented** in `4b74056` (2026-08-13): both programs below now print the same answer on
+  all three engines (`99`, `99`; and `1`). *(The context below describes the divergence as it
+  was.)*
 - **Date:** 2026-08-13
 - **Deciders:** Areeb + Claude
 - **Related:** [ADR 0017 — Methods and functions](0017-methods-and-functions.md) (why the

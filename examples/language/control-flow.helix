@@ -1,6 +1,7 @@
 # Control flow — Helix has no statements, only expressions: `if`, `match`, and
-# `do` all *produce a value*. There are no loops; you iterate with array verbs
-# (see collections.helix) or recursion.
+# `do` all *produce a value*. Iteration is array verbs (see collections.helix),
+# recursion, or a `for` loop — notation for a fold (see loops.helix, ADR 0066);
+# there is no `while` and no `break`.
 
 # --- if / then / else (always an expression, so `else` is required) ---
 grade = if 82 >= 90 then "A" else if 82 >= 80 then "B" else "C"

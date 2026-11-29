@@ -1,13 +1,34 @@
 # Binary size and the Polars dependency
 
+**This file is the one place Helix's binary sizes are recorded**; the README and
+docs/deployment.md link here rather than restate them. The current figures are in the next
+section; everything after "The phone build" is history.
+
+## Current sizes
+
+Stripped, x86_64 Linux. A figure is only as current as its date: re-measure (`strip` a copy,
+`stat -c %s`) and update this table in the change that moves it.
+
+| Build | Command | Profile | Stripped | Measured |
+|---|---|---|---|---|
+| default | `cargo build --profile gate` | `gate` | **23.3 MB** (23,284,712 B) | 2026-11-28 |
+| default | — | `gate` | 21.1 MB | 2026-11-02 |
+| appliance (ADR 0032) | `--no-default-features --features appliance` | `gate` | 14.0 MB | 2026-11-02 |
+| oracle: default + polars | `--features dataframes` | `gate` | 82.2 MB | 2026-11-02 |
+| mobile, x86_64 | `--no-default-features --features mobile` | `release` | 16.1 MB | 2026-11-28 |
+| mobile, `aarch64-linux-android` | the same, cross-built in CI | `release` | 11.5 MB (CI budget 12.7 MB) | 2026-11-28 |
+
+The appliance and oracle rows were not re-measured on 2026-11-28; the default build grew 2.2 MB
+between the two dates. SQLite (`db`) and PostgreSQL (`postgres`) are in none of these builds.
+
 > **Dateline 2026-09-01 (v0.9.0) — this document is now history, and says so at the top
 > because its title no longer describes the shipped binary.** ADR 0033 **Stage 4** landed:
 > Helix's own DataFrame engine is the default and polars is gone from the default build. It
 > stays behind `--features dataframes` as the correctness **oracle**, which is the reason it
 > is kept at all — an engine cannot be its own evidence.
 >
-> Measured on the gate profile, stripped: **default 19.3 MB**, **appliance 12.5 MB**, and
-> the oracle build (`--features dataframes`, which pulls polars back in) **77.5 MB** — the
+> Measured then on the gate profile, stripped (see "Current sizes" above for today's):
+> **default 19.3 MB**, **appliance 12.5 MB**, and the oracle build (`--features dataframes`, which pulls polars back in) **77.5 MB** — the
 > last number is the size of what the default no longer carries. Crates compiled fell
 > **1,566 → 192**. Startup 4.9 → **2.96 ms** like-for-like (2.5 ms for the appliance
 > build — a different binary, so a different row).
@@ -15,6 +36,45 @@
 > Everything below is the record of *why* the polars tail could not be trimmed
 > feature-by-feature, and of the reasoning that led to replacing it instead. It is worth
 > keeping for that, and it should not be read as a description of the current build.
+
+## The phone build
+
+`--no-default-features --features mobile` is `http + mimalloc + native-df + regex`: the
+appliance plus the `regex` that `std.ui` needs (the reasoning for each member, and for what is
+left out, is above the feature in `Cargo.toml`). It is what rust-mobile packages into Android
+apps, at the `release` profile (fat LTO, one codegen unit, `strip = true`).
+
+Measured 2026-11-28 on the host (x86_64-unknown-linux-gnu, Rust 1.100.0, the tree this
+profile landed in):
+
+| Build | Profile | Bytes | |
+|---|---|---|---|
+| `mobile`, x86_64 Linux | `release` (as built; `strip` again removes 8 bytes) | **16,086,224** (16.1 MB) | `gzip -9`: 6,210,768 |
+| `mobile`, x86_64 Linux | `gate`, then `strip` | 17,525,232 (17.5 MB) | |
+
+The gzip figure is about what the APK's deflate gives, and agrees with rust-mobile's own
+measurement of the same profile (`libhelix.so` 6.1 MB compressed in an x86_64 release APK,
+2026-11-27, spike/RESULTS.md).
+
+And the phone itself, measured by the `mobile` CI job's first run (2026-11-28, GitHub's
+ubuntu runner, NDK r30 `30.0.16248370`, API 28, Rust 1.100.0, `release`; run 46101494595):
+
+| Build | Bytes | |
+|---|---|---|
+| `mobile`, `aarch64-linux-android` (API 28), `release`, `llvm-strip` | **11,544,408** (11.5 MB) | `gzip -9`: 5,338,008 |
+
+The aarch64 build is about 28% smaller than the x86_64 one: denser code, not a missing piece
+(the same job replays std.ui's apps on the host build of the same profile). The x86_64 figure
+above stays the reference for what rust-mobile's emulator APKs carry.
+
+**The CI budget: 12,700,000 bytes stripped, for `aarch64-linux-android` at API 28** — the
+measured 11,544,408 plus 10%, rounded up. The `mobile` job in `.github/workflows/ci.yml`
+builds with `$ANDROID_NDK_LATEST_HOME` (the NDK the runner image provides; the job logs its
+`Pkg.Revision`), strips with the NDK's `llvm-strip`, prints the stripped and gzipped sizes, and
+fails over the budget. Raising it is allowed and is a reviewed change: record here what grew,
+by how much, and why it is worth it on a phone. (The first draft of this job carried an
+estimate, 19,000,000, set before any aarch64 build existed; it would not have caught a 60%
+increase, which is why it was replaced by the measurement before this landed.)
 
 ## Historical: the problem this document was written about
 
@@ -41,9 +101,11 @@ below stands as the record of *why* the polars tail cannot be trimmed
 feature-by-feature.
 
 > **Superseded 2026-09-01:** Stage 4 was taken in v0.9.0 — see the dateline at the top
-> of this file. The 9.3 MB figure above is also stale: the appliance has since gained
-> bundled SQLite and the native engine's parquet path, and measures **12.5 MB stripped**
-> on the same profile.
+> of this file. The 9.3 MB figure above is also stale: the appliance has since gained the
+> native engine's parquet path, and measured **12.5 MB stripped** on the same profile then
+> (see "Current sizes" for today's). *(This note used to say the appliance had also gained
+> bundled SQLite. It has not: `appliance` is `http + mimalloc + native-df`, and SQLite is
+> the separate `db` feature — corrected 2026-11-28.)*
 
 ## Update (2026-06-25) — re-measured, and the seam that changes the calculus
 

@@ -1,5 +1,8 @@
 # The plan after v0.8.0
 
+> **Historical record — written 2026-08-30, last revised 2026-11-02.** Kept for its reasoning; it is not
+> kept current. See [docs/STATE.md](STATE.md) and the [ADRs](adr/README.md) for the current state.
+
 Everything open, sequenced. `docs/STATE.md` records what landed and the raw queue; this is
 the order to do it in and **why that order**.
 

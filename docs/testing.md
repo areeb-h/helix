@@ -94,6 +94,10 @@ example parity diff). Its current shape as of 0.13.1-dev (2026-11-07): **621 lib
 406 CLI tests + 3 other integration tests**, plus **32 dual-engine tests**, and **168
 programs** run under both DataFrame backends by `scripts/dfdiff.sh` — which needs the `dataframes`
 feature, since polars is the oracle rather than the default now.
+`bash scripts/gate.sh --quick < /dev/null` is the loop for the middle of a change: clippy, the
+unit tests (`--bin helix`), `helix check` and `fmt --check` on the changed `.helix` files, and
+the CLI tests whose names contain a word a small table in the script gives for each changed file
+(plus any test whose `fn` line the diff adds). It is not the merge bar, and prints so.
 Five pieces worth knowing about:
 
 - **The differential DataFrame suite** (`src/backend/native/tests.rs`): the same data
@@ -284,7 +288,7 @@ needs the binary that job just built.
 ### `scripts/deepvalues.py` — every operation on a value nested 100k deep
 
 ```
-python3 scripts/deepvalues.py                # 175 programs x 3 engines, ~90 s
+python3 scripts/deepvalues.py                # 281 programs x 3 engines, ~3 min
 python3 scripts/deepvalues.py --selftest     # prove each oracle can still fail
 python3 scripts/deepvalues.py --list         # print the programs without running them
 ```
@@ -292,8 +296,9 @@ python3 scripts/deepvalues.py --list         # print the programs without runnin
 Every other generator here nests a VALUE a few levels at most, so none of them could see that
 87 operations — and freeing — recursed once per level of a value and killed the process (see
 memory-safety.md, "value depth"). This one builds a value 100,000 deep of each container kind
-(array, pair, record, tuple, dict, closure, and a mix) and applies each operation that takes
-one, on all three engines with the evaluator stack cut to 4 MB, so a per-level recursion
+(array, pair, record, tuple, dict, closure, and a mix; and array, record, tuple and dict
+holding the level below TWICE — 2^100000 leaves in 100,001 containers) and applies each
+operation that takes one, on all three engines with the evaluator stack cut to 4 MB, so a per-level recursion
 overflows at a depth that is quick to build. Four hard oracles: NEVER-ABORT, ENGINES-AGREE,
 IN-TIME (a walk quadratic in depth takes hours at this depth, so a timeout is an algorithm)
 and AS-EXPECTED (deep values must WORK — exit 0 — except where an error is the design, such as
@@ -306,3 +311,24 @@ Runs every (operator x stress-operand x compilation-shape) combination through a
 engines, checking that the process exits cleanly and that the tree-walker, the VM and the
 JIT agree byte for byte. The operands sit on the guards: zero and negative divisors,
 `i64::MIN`, and shift counts at and past the `0..=63` boundary.
+
+### `scripts/mutate.py` — would a test notice if this helper were wrong?
+
+`vmparity` and `dfdiff` compare implementations against each other, so they cannot see a bug
+in code the implementations share — a component cannot be evidence for semantics it defines.
+`mutate.py` asks the complementary question: it applies one curated, plausible mutation to a
+semantic chokepoint, rebuilds `--test cli` on the gate profile, and reports the mutant
+**KILLED** (naming the test that noticed, judged against a cached clean-tree baseline),
+**SURVIVED** (an evidence hole, named precisely), or did not compile.
+
+```sh
+python3 scripts/mutate.py --list            # the catalog of mutations
+python3 scripts/mutate.py --only NAME       # one mutant (the default: one per invocation)
+python3 scripts/mutate.py --all             # every mutant, one after another (slow)
+python3 scripts/mutate.py --refresh-baseline --only NAME   # re-run the clean suite first
+```
+
+It edits a tracked file, so it refuses a dirty tree, uses git as its backup (`git checkout`),
+and recovers an interrupted run before doing anything else. **A manual tool, not a gate**: each
+mutant costs a rebuild, so run it after touching a chokepoint and when adding one to the
+catalog.

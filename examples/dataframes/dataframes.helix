@@ -1,8 +1,9 @@
 # DataFrames — the marquee Phase 3 feature. Run from the project root:
-#   helix examples/dataframes.helix
+#   helix examples/dataframes/dataframes.helix
 #
-# Backed by Polars (Arrow columnar, lazy). The SAME `where`/`sort` verbs you use
-# on arrays work here — `where(@age > 40)` lowers to a native Polars filter.
+# Backed by Helix's own columnar engine (ADR 0033; polars is only the oracle it is
+# tested against). The SAME `where`/`sort` verbs you use on arrays work here —
+# `where(@age > 40)` runs as one compiled filter over the `age` column.
 #
 # Columns are written with the `@` sigil: `@age` is *always* the `age` column,
 # never a variable of the same name — so a column and a local can never be

@@ -1,7 +1,8 @@
 # ADR 0038 — Database access: a query is a DataFrame, and injection is unrepresentable
 
-- **Status:** **Accepted — Stage 1 (SQLite, read-only) implemented.** Stages 2–3
-  (SQLite writes, PostgreSQL) proposed.
+- **Status:** **Accepted — Stage 1 (SQLite, read-only) implemented. Stage 3 (PostgreSQL)
+  implemented** by [ADR 0044](0044-postgresql.md) (reads) and [ADR 0047](0047-database-writes.md)
+  (writes). Stage 2 (SQLite writes, `sqlite_execute`) is still open. *(Corrected 2026-11-28.)*
 - **Date:** 2026-08-27
 - **Deciders:** Areeb + Claude
 - **Related:** [ADR 0012 — DataFrame backend seam](0012-dataframe-backend-seam.md),

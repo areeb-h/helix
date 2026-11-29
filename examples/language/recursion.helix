@@ -1,5 +1,5 @@
-# Recursion — Helix has no loop statement: repetition is a comprehension over a
-# collection, or a recursive function. Two properties make recursion practical
+# Recursion — Helix has no `while` and no `break`: repetition is a comprehension or
+# a `for` loop over a collection (a fold, ADR 0066), or a recursive function. Two properties make recursion practical
 # rather than a footgun, and both hold identically on every engine.
 #   helix run examples/language/recursion.helix
 

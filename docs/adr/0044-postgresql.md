@@ -10,8 +10,8 @@
 - **Deciders:** Areeb + Claude
 - **Related:** [ADR 0038](0038-database-access.md) (whose four decisions this reuses
   wholesale), [ADR 0021](0021-capability-sandbox.md) (the label must be the truth),
-  [ADR 0024](0024-total-runtime.md) (no host aborts — and every byte here is off a socket),
-  [ADR 0001](0001-missing-propagation.md) (`NULL` is `missing`),
+  [ADR 0024](0024-total-runtime-no-host-panics.md) (no host aborts — and every byte here is off a socket),
+  [ADR 0001](0001-missing-data.md) (`NULL` is `missing`),
   [ADR 0032](0032-appliance-profile.md) (gate the body, not the name).
 
 ## Context

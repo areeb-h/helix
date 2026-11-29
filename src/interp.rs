@@ -182,6 +182,16 @@ pub(crate) fn arity_err(name: &str, min: usize, max: usize, got: usize, line: us
     HelixError::new(format!("`{name}` takes {want}, got {got}"), line, col)
 }
 
+/// `dict(pairs)` — Python's way to build a dict from pairs, and the commonest wrong call
+/// of `dict`. One refusal for the checker and every engine: the bare arity error named no
+/// way forward, and the engines' own wording differed from the checker's.
+pub(crate) fn dict_arity_err(got: usize, line: usize, col: usize) -> HelixError {
+    arity_err("dict", 0, 0, got, line, col).hint(
+        "`dict()` is the empty Dict; build one from pairs with `pairs.to_dict()` \
+         (an array of `(key, value)` tuples or 2-arrays), or counts with `xs.frequencies().to_dict()`.",
+    )
+}
+
 /// The value of a literal default (`= 0`, `= -5`, `= ""`, `= true`, `= missing`) — the
 /// only shapes the parser admits — so a function value can carry its defaults.
 pub(crate) fn const_default_value(e: &Expr) -> Option<Value> {
@@ -638,8 +648,18 @@ impl Interp {
                     // it could not evaluate, a parameter — abandons the fold (ADR 0050),
                     // remembering the name: a top-level binding the program made earlier
                     // is evaluated on demand and the fold retried.
+                    let err = HelixError::new(
+                        format!("`{}` is not defined", name),
+                        *line,
+                        *col,
+                    );
+                    // The refusal abandons the attempt, and an abandoned attempt's error is
+                    // discarded unseen (`Sandbox::guarded`), so it is not given the hint:
+                    // the did-you-mean search over every name in scope was the costliest
+                    // part of folding a program that imports `std.ui`.
                     if self.fold_mode {
                         crate::fold::refuse_name(name);
+                        return Err(err);
                     }
                     let names: Vec<&str> = self
                         .env
@@ -647,11 +667,6 @@ impl Interp {
                         .chain(self.globals.keys())
                         .map(|s| s.as_str())
                         .collect();
-                    let err = HelixError::new(
-                        format!("`{}` is not defined", name),
-                        *line,
-                        *col,
-                    );
                     // No fallback (see `types.rs`): `assign it first, e.g. `None = ...``
                     // is never good advice.
                     Err(match crate::suggest::hint(name, crate::suggest::Site::Value, &names) {
@@ -811,8 +826,12 @@ impl Interp {
                 // binding it could not evaluate, or one made earlier and not yet asked for,
                 // which is evaluated on demand and the fold retried — and the fold is
                 // abandoned, never reported.
+                let err =
+                    HelixError::new(format!("`{}` is not a known function", name), *line, *col);
+                // Abandoned, so unseen: no hint (see `Expr::Ident` above).
                 if self.fold_mode {
                     crate::fold::refuse_name(name);
+                    return Err(err);
                 }
                 // The builtins are always in the suggester's universe, so only the user's
                 // own functions need collecting here.
@@ -823,8 +842,6 @@ impl Interp {
                     .filter(|(_, b)| matches!(b.value, Value::Function(_)))
                     .map(|(k, _)| k.as_str())
                     .collect();
-                let err =
-                    HelixError::new(format!("`{}` is not a known function", name), *line, *col);
                 Err(match crate::suggest::hint(name, crate::suggest::Site::Function, &cands) {
                     Some(h) => err.hint(h),
                     None => err,
@@ -1972,7 +1989,16 @@ fn broadcast_unary(
         Value::Array(items) => {
             let out: Result<Vec<Value>, HelixError> = items
                 .iter_values()
-                .map(|e| crate::deep::nested(|| broadcast_unary(&e, scalar)))
+                // One result per distinct element (`deep::mapped`): an array that holds one
+                // sub-array many times maps to an array that shares in the same places,
+                // where a tree-shaped result would not fit in memory. The function being
+                // applied is one closure for the whole walk; its address names it.
+                .map(|e| {
+                    let applying = scalar as *const dyn Fn(&Value) -> Result<Value, HelixError> as *const u8 as usize;
+                    crate::deep::mapped(crate::deep::REL_UNARY, &e, applying, || {
+                        crate::deep::nested(|| broadcast_unary(&e, scalar))
+                    })
+                })
                 .collect();
             Ok(Value::array(out?))
         }

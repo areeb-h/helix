@@ -14,9 +14,12 @@ subject line so it is not queued behind ordinary work.
 
 Helix runs untrusted-ish input in several places, and these are the ones worth reporting:
 
-- **Memory unsafety reachable from a Helix program.** The interpreter, VM and value model
-  contain no `unsafe`; it is concentrated in the JIT's FFI boundary and SIMD paths
-  (see [docs/memory-safety.md](docs/memory-safety.md) for the measured breakdown). A
+- **Memory unsafety reachable from a Helix program.** `unsafe` is confined to a few files —
+  the JIT's FFI runners and the VM dispatch arms that call them, SIMD intrinsics, a few
+  ASCII-to-`String` conversions in the DNA methods, and platform calls — and every block
+  carries a `SAFETY:` comment that clippy requires; the parser, type checker and value model
+  contain none. [docs/memory-safety.md](docs/memory-safety.md) has the measured table, file
+  by file. A
   Helix program that causes a segfault, a use-after-free, or an out-of-bounds access is a
   security bug, not merely a crash.
 - **Sandbox escape in the capability system.** `helix.toml` declares capabilities

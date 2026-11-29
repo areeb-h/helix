@@ -9,7 +9,7 @@ helix search <term>       # FIND a capability by what it does — searches names
 helix describe <Type>     # ONE type's whole method table as JSON — sig, doc, example,
                           #   effect. ~6% of the full dump: ask this, not the catalog
 helix describe <name>     # one builtin/method entry as JSON (every owner of the name)
-helix describe            # the WHOLE API as JSON — 120 KB, rarely what you want
+helix describe            # the WHOLE API as JSON — ~250 KB, rarely what you want
 helix doc <Type>          # the same table, printed for a human
 helix doc <name>          # a method or builtin by name: owners + an example receiver
 helix doc builtins        # every free function
@@ -36,7 +36,7 @@ all along.
 
 Ask `helix search <word>` when you do not know the name, and `helix describe <Type>`
 before writing against an unfamiliar type. Those are the two questions you have *before*
-you know any names, and both cost a few KB rather than the 120 KB catalog. This is not a
+you know any names, and both cost a few KB rather than the ~250 KB catalog. This is not a
 hypothetical: two field reports independently resorted to dumping that catalog and
 grepping it, and the words they had ("repeated header", "group by") were never the names
 they needed (`get_all`, `frequencies`) — which is why `search` reads the docs and notes,
@@ -96,10 +96,35 @@ fn main(replay: Bool = false, port: Int = 8080) = if replay then ui.replay(spec,
   `shadow-1`. Dark mode is `theme: (m) => if m.dark then "dark" else "light"` and the tokens
   follow it. An unknown class renders nothing, silently — `helix check --lint` names the ones
   that look like utilities but are not.
+- **A props key the renderer does not read is ignored, silently** (`aira:`, `onclick:`,
+  `className:`, `href:` outside `attrs`). `helix check --lint` names each one written
+  literally in `ui.el(tag, {…}, kids)`, `ui.with_props(node, {…})` or a `{tag, props, children}`
+  record, with the fix markup gives (`aria`, `click: "save"`, `class`, `attrs: {href: …}`); a
+  props record built at run time, or a spread's fields, is not checked.
+- **The cascade, and a design system's own look:** the page's CSS is `@layer hx-components,
+  hx-utilities;`, then std.ui's tokens and components in `hx-components`, then the app's `style:`
+  UNLAYERED (it beats both), and the utilities in `hx-utilities` (they beat components, whatever
+  the selector). A library ships its CSS as a string the app passes as `style:`, with its
+  component rules inside `@layer hx-components { … }` so utilities still win over them.
+  `stylesheet: "tokens"` keeps only std.ui's custom properties, `"none"` only what the page's
+  script needs (gestures, morphs, reduced motion); token utilities (`bg-accent`) still read
+  `var(--accent)`, so define the names — under `"none"` the runtime names one that is missing.
+  Variants are `data: {variant: "primary"}` (markup `data-variant="primary"`); the runtime's own
+  hooks (`data-click`…) are refused there. `ui.spring(0.4, 0.85)` is `{easing, ms, duration}`;
+  `ui.environment("env")` in `subscriptions` sends the safe area, light/dark, reduced motion,
+  contrast, pointer and size. `helix describe styling` / `helix describe environment` have it all.
 - **Bug reports reproduce exactly:** `HELIX_RECORD=s.jsonl helix run app.helix` records a
-  session (events, plus what `update`/`view` read: clock, files, responses);
-  `helix replay app.helix s.jsonl --engines` replays it with nothing read from the world and says
-  whether every screen is identical. `window: true` runs in a native window with no port open.
+  session from the program's first line: what `main` read before `ui.app` (the startup tape),
+  each event, and what `update`/`view` read (clock, files, responses), each call fingerprinted
+  with its arguments; write methods are taped too, and the session names the program (its
+  hash and command line). `helix replay app.helix s.jsonl --engines` replays it with nothing
+  read, written or sent and says whether every screen is identical; a screen is its tree and
+  theme, and a stylesheet that changed is reported as just that ("every screen identical; the
+  stylesheet changed" — still a failure, since it is visible). A replay that reads something
+  else stops there and names it. `helix replay app.helix folder/` replays every session in a
+  folder as a CI gate; `--view out.html` writes a viewer of every screen; `--accept` records
+  new screens (or a new stylesheet) after an intended change. Replaying needs no permission.
+  `window: true` runs in a native window with no port open.
 - **Shipping:** `helix build app.helix --app` (from a `--features desktop` helix) makes the
   platform's app bundle; its permissions are inferred from the code, printed, and enforced.
 - **Footguns:** a comparison with a `missing` field is `missing`, not `false` — give it a
@@ -151,14 +176,29 @@ cmp a.out b.out && cmp a.out c.out
 - Imports are `import lib.stats` (for `lib/stats.helix`), `import lib.stats as st`, or
   `import lib.stats.{mean, sd}` to bring names in unqualified. Not `use`, not
   `from … import …`. **Only `export fn` / `export` names can be imported**: mark what a
-  test file or another module needs (`export fn total(xs) = …`). **`import std.ui`** is built in (bound as `ui`): the app library —
+  test file or another module needs (`export fn total(xs) = …`). A module CONSTANT is
+  `export NAME = value` (`export STYLE = """…"""`, `export N = 3`), imported like a
+  function: `import lib.theme.{STYLE}`, or `th.STYLE` after `import lib.theme as th`.
+  A library from another directory or repository is a dependency, not a path: see
+  Packaging. **`import std.ui`** is built in (bound as `ui`): the app library —
   `helix describe app` for the whole surface, `examples/apps/gallery.helix` for every component.
+- **A `for` loop is a fold: only names bound before it survive it.** `for x in xs { total += x }`
+  is notation the parser turns into `xs.reduce(…)` (ADR 0066), so nothing is mutated and all
+  three engines agree. A name the body assigns that was bound BEFORE the loop — an earlier
+  line of the `do` block, a parameter — is carried from one iteration to the next and holds
+  the last value afterwards; a name FIRST bound inside the body, and the loop variable, are
+  gone after the loop (the error says so: bind it before the loop). Patterns: `for (k, v) in
+  d.items() { … }`, `for [a, b] in pairs { … }`; the sequence is an array, `range(n)`, `0..n`.
+  It is a statement with no value (`ys = xs.map(…)` builds a collection); there is no `break`
+  or `continue` (cut the sequence first: `xs.take_while(p)`, `xs.filter(p)`), no `while` (a
+  tail-recursive function is that loop), and no assignment inside `if` — write
+  `total = if x > 0 then total + x else total`. `n += 1` (also `-=`, `*=`, `/=`) is
+  `n = n + 1`, on any name already bound.
 - **`mut` is top-level only, and this is a design question, not a spelling one.** A
   function body evolves state by *rebinding* — `do { n = 0` / `n = n + 1` / `n }`, each
-  line shadowing the last — and state that crosses a sequence is *threaded*, with
-  `reduce`. Reach for `mut` only for state that must outlive a call. Deciding this after
-  writing an imperative loop means rewriting the program, which is why it is here rather
-  than left to the (very explicit) error.
+  line shadowing the last — and state that crosses a sequence is *threaded*: by a `for`
+  loop, which carries the names bound before it, or by `reduce`. Reach for `mut` only for
+  state that must outlive a call; a top-level `for` may assign only `mut` names.
 - Most things are methods on a receiver, not free functions: `x.to_json()`,
   `s.parse_json()`, `xs.join(", ")`. `helix doc <name>` answers which in one command,
   and calling a method as a function tells you so by name.
@@ -217,10 +257,37 @@ The `helix` floor is the field to always set: an older binary opening the projec
 sixty confusing ways on syntax it doesn't know. Dependencies are hash-pinned in
 `helix.lock` (`helix sync` / `helix verify`).
 
+**A library is used as a dependency — THE way, not `HELIX_PATH`.** Declare it, then sync:
+
+```toml
+[dependencies]
+rm = { path = "../rm" }               # a checkout beside this project
+# or a release on GitHub: the archive of a tag, pinned by the tarball's sha256
+# rm = { url = "https://github.com/OWNER/rm/archive/refs/tags/v0.3.0.tar.gz", sha256 = "<64 hex>" }
+```
+
+`helix add rm --path ../rm` (or `--url <tarball>`, which downloads it once and writes the
+`sha256` for you) edits the manifest; `helix sync` writes `helix.lock`. The key is the
+package's own `name` (`helix add` refuses a mismatch). It is the first segment of every
+import of the library, from any file in the project, with no environment variable:
+
+- `import rm` loads the package's `rm.helix`; `rm.button(…)`, `rm.STYLE`;
+- `import rm.widgets.button.{button}` loads `widgets/button.helix` inside it;
+- markup reads it as std.ui reads: `<rm.Button variant="primary">Save</rm.Button>`.
+
+A `url` download is refused unless its bytes match the `sha256`, and the lockfile pins
+both kinds by content, so a changed dependency is an error (`helix verify` says which)
+rather than a silently different program. A GitHub archive's single top folder
+(`rm-0.3.0/`) is the package root. `HELIX_PATH` is for developing the toolchain's
+own `std/`, not for libraries.
+
 ## For contributors
 
 - Gate before any commit: `bash scripts/gate.sh < /dev/null` (the stdin redirect is
-  mandatory). **Never run `cargo fmt`.**
+  mandatory). **Never run `cargo fmt`.** Mid-change, `bash scripts/gate.sh --quick < /dev/null`
+  runs clippy, the unit tests, `helix check`/`fmt --check` on the changed `.helix` files and
+  the CLI tests related to the changed files (by a table of name words in the script) in a
+  few minutes. It is NOT the merge bar and says so.
 - Every fix ships with a regression test confirmed to FAIL on the previous binary
   first, on all three engines.
 - Design decisions live in `docs/adr/`; read the ADR before changing a semantics.

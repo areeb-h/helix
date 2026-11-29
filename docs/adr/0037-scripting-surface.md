@@ -1,7 +1,11 @@
 # ADR 0037 — The scripting surface: a script declares its interface
 
-- **Status:** **D1 accepted and implemented** (`src/climain.rs`); D2–D6 proposed, with D6's
-  check-time refusal of an unbindable `main` parameter implemented alongside D1
+- **Status:** **D1 accepted and implemented** (`src/climain.rs`); **D3 implemented**
+  (`src/subprocess.rs`: `run`, argv only, a non-zero exit an error — though the `process`
+  grant is one coarse category, not per program name); **D6 partly implemented** (the
+  check-time refusal of an unbindable `main` parameter, and `--help` built from the
+  declaration); D2 (declared `env`), D4 (`exit`) and D5 (stdin readers) are proposed and not
+  built. *(Status corrected 2026-11-28.)*
 - **Date:** 2026-08-25, substantially revised 2026-08-27, D1 implemented 2026-08-27
 - **Revision:** D1's binding rule was rewritten. The first draft invented a mapping
   (*no default ⇒ positional, default ⇒ option*) which could not express a required named
@@ -181,6 +185,20 @@ which is what makes them safe to answer for a script whose top level has effects
 calls it currently runs its top level and nothing else (measured). After this, `main`
 runs too. That is a real behaviour change for such a program, it is detectable
 mechanically (declares `main`, never calls it), and it is the only one D1 causes.
+
+**As implemented — an unannotated parameter (2026-11-28).** D1 says the types are the
+checker's types, and did not separately decide what an UNANNOTATED parameter is. The
+first implementation bound it as a String, which contradicted that rule for
+`fn main(path, top = 10)`: the checker types `top` as Int from its default, `main()`
+binds the Int 10, and `--top 3` bound the String `"3"` — so `xs.take(top)` failed inside
+`main` with *"expected an integer, found String"*, nowhere near the command line, and
+`--help` called the option a String. Now an unannotated parameter whose default is a
+literal Int, Float or Bool (a negative literal included) is converted exactly as if it
+were annotated with that type: the same conversion, the same error naming the flag for a
+value that does not parse (*"`--top` expects an Int, but got `x`"*), the bare `--flag`
+form for a Bool, and that type in `--help`. Every other unannotated parameter — no
+default, a String default, `missing` — still binds the text as given. Nothing a program
+may do changed; only the type its argument arrives as.
 
 ### D2 — The environment is declared, not read.
 

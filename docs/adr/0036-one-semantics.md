@@ -1,7 +1,7 @@
 # ADR 0036 — One semantics: frames, arrays and scalars answer the same question
 
-- **Status:** **Accepted, implementation in progress** — the unification ADR 0034's
-  policy-1 delta list was always a promissory note for. Ships in v0.6.0, and
+- **Status:** **Accepted & implemented** (v0.6.0, 2026-08-25): all sixteen divergences closed —
+  the unification ADR 0034's policy-1 delta list was always a promissory note for. Shipped in v0.6.0, and
   deliberately BEFORE ADR 0033's Stage-4 native flip, while correcting the native
   engine's NaN order is still free rather than a breaking change to a shipped default.
 - **Date:** 2026-08-25
@@ -9,7 +9,7 @@
 - **Related:** [ADR 0034](0034-native-frame-semantics.md) (the principle this
   finishes), [ADR 0025](0025-ordering.md) (ordering doctrine, extended here to
   frames), [ADR 0001] (missing propagation — one clause of whose 2026-07-17
-  amendment this knowingly reverses), [ADR 0024](0024-total-runtime.md) (errors,
+  amendment this knowingly reverses), [ADR 0024](0024-total-runtime-no-host-panics.md) (errors,
   never aborts), [ADR 0033](0033-native-dataframe-engine.md) (the flip this precedes).
 
 ## The principle

@@ -3,7 +3,7 @@
 - **Status:** Accepted (implemented)
 - **Date:** 2026-06-29
 - **Deciders:** Areeb + Claude
-- **Related:** [ADR 0001 — Missing](0001-missing.md),
+- **Related:** [ADR 0001 — Missing](0001-missing-data.md),
   [ADR 0003 — Collection API](0003-collection-api.md)
 
 ## Context

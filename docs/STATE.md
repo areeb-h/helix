@@ -4,12 +4,20 @@ A running note so the thread is not lost between sessions. **Newest first.** Eve
 is measured or gated unless it says otherwise — a claim without a number in this file is a
 claim nobody checked.
 
-Last updated: 2026-11-06.
+Last updated: 2026-11-28 (the Released list and "In flight"; the sections below them are
+dated by the release they describe).
 
 ---
 
 ## Released
 
+- **v0.14.0** — tag `v0.14.0`, published 2026-11-21. Apps compete by being different (ADR
+  0063): a windowed app opens no port (its page talks to the app over the web view's own
+  message channel); the black box records a session that `helix replay` reproduces exactly,
+  reading, writing and sending nothing; and `helix build --app` makes the platform's app
+  bundle with permissions inferred from the code, printed and enforced. Rules written and
+  proved in Helix ship as plain Rust (`helix emit rust`, ADR 0065), with `std.model` checking
+  every reachable state. See CHANGELOG.md for the full list.
 - **v0.13.0** — tag `v0.13.0`, published 2026-11-07. The apps preview (ADR 0055): `import
   std.ui` is compiled into `helix`, so an app is three values — `init`, `update`, `view` —
   in a file anywhere. Views render and diff in Rust and patch the page in place; motion is
@@ -83,15 +91,21 @@ carries one has to be cut as `minor` by hand. This cycle is one.
 
 ## In flight for the next release
 
-- **Apps: ADR 0055, proposed with a working prototype.** Model–update–view over the existing
-  event loop (then `examples/apps/ui.helix`, now `std/ui.helix`, compiled in), and a regression
-  explorer built on it (`examples/apps/explorer.helix`), driven in Chromium: input to patched
-  DOM in 11–22 ms, springs run by the compositor, no console errors, and the replayed UI
-  byte-identical on all three engines (`an_app_replays_identically_on_every_engine`). The ADR
-  measures what the foundation lacks for desktop and mobile — a main-thread split, a native
-  window, and a WebAssembly build that today stops at `faer`/`getrandom` before reaching
-  Helix's own 48 `libc` sites — and lays out six phases with exit criteria. Gate green at
-  **1,045 tests** (612 lib + 398 CLI + 3 other + 32 dual-engine), **162** dfdiff programs.
+What is on `main` since v0.14.0, from CHANGELOG.md's "Unreleased" (it is the full list):
+
+- **`for` loops and `+=`** (ADR 0066 phase 1), as notation for the `reduce` they stand for.
+- **The black box tapes the whole program**: `main`'s startup before `ui.app`, write methods,
+  argument fingerprints and which program ran; `helix replay app.helix <folder>` gates a
+  corpus, with `--view` and `--accept`. The mobile shell's corpus (areeb-h/rust-mobile, its ADR 0069 D6) replays here.
+- **A `mobile` build profile**, held to the default build's screens and an Android size budget
+  in CI (docs/binary-size.md).
+- **The agent benchmark** (ADR 0068 Part 0), with no recorded baseline yet
+  (bench/agents/RESULTS.md).
+- **Hardening**: deep and shared values and growth past the size caps are errors, never a dead
+  process; recording never kills a program; the VM runs general code with fewer instructions,
+  and apps start faster.
+- **One behaviour change**: an unannotated `fn main` parameter with a literal default binds as
+  that default's type.
 
 ## What landed in v0.12.0
 

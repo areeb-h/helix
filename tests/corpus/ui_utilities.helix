@@ -43,6 +43,15 @@ attacks = [
 ]
 print("attacks producing CSS: {attacks.filter((a) => utility_css([a]) != "").count()} of {attacks.count()}")
 
+# `smooth:`, the smooth corner on a radius. Only one plain length reaches its `calc()`; a capsule
+# stays one; anything that is not a radius is not one.
+["smooth:rounded-[20px]", "smooth:rounded-xl", "smooth:rounded-tl-card"].map(show)
+unsmoothable = [
+  "smooth:rounded-[1px)_*_0);color:red]", "smooth:rounded-[calc(1px+2px)]", "smooth:rounded-[var(--x)]", """smooth:rounded-[1px}body{color:red]""",
+  "smooth:rounded-[50%]", "smooth:rounded-[1px_2px]", "smooth:rounded-full", "smooth:rounded-control", "smooth:rounded-none", "smooth:p-4",
+]
+print("smooth: producing CSS where it must not: {unsmoothable.filter((a) => utility_css([a]) != "").count()} of {unsmoothable.count()}")
+
 # Names that are not utilities produce nothing, as in Tailwind.
 print(["btn", "card", "p-", "p-4.3", "grid-cols-99", "bg-notacolour-500", "héllo", "text-[", ""].map((c) => utility_css([c]) == ""))
 

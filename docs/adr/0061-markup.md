@@ -59,10 +59,20 @@ No program in the repository changed meaning.
 | `<>…</>` | an array of the children |
 | `<Card title="x">kids</Card>` | `card(title: "x", children: [kids])`, or `Card(…)` if that is the name defined |
 | `<ui.Button caption="Save" />` | `ui.button(caption: "Save")` |
+| `<rm.Card title="x">kids</rm.Card>`, `rm` an imported module (a dependency or `import lib.rm as rm`) | `rm.Card(title: "x", children: [kids])` if `rm` exports `Card`, else `rm.card(…)` |
 
 A component is any function: its attributes are its named arguments, and its children are the
 argument `children`. So every existing `std.ui` component works as a tag with no change, and
 defaults fill in as for any call.
+
+A library's components work the same way, so a design system reads as std.ui does: with
+`import rm` (a `helix.toml` dependency) or `import lib.rm as rm`, `<rm.Button variant="primary">Save</rm.Button>`
+calls `rm.button(variant: "primary", children: ["Save"])`. Which spelling a module defines only
+the module loader can see, so on an imported module the tag keeps its spelling and the loader
+calls `Card` when the module exports it and `card` otherwise (added 2026-11-28: the parser
+used to snake-case every qualified tag, so a library's `fn Card` could not be a tag). A
+component imported unqualified (`import rm.{button}`) is not a tag, because a selectively
+imported function takes no named arguments; use the module's name.
 
 A child hole can hold:
 - a node;
@@ -109,6 +119,15 @@ messages:
 - `className`;
 - `onClick` (a view sends messages; it cannot carry handlers);
 - a component that is not defined.
+
+The props a node record carries are data too, so a field the renderer does not read is ignored
+silently when a view is built by hand (`ui.el("button", {aira: {label: "Close"}}, [])`).
+`helix check --lint` names each such LITERAL key — in `ui.el(tag, {…}, kids)`,
+`ui.with_props(node, {…})` and a `{tag, props, children}` record — with the correction markup
+gives for the same mistake as an attribute: a near miss of a prop (`aira` → `aria`), a handler
+name (`onclick` → `click: "save"`), `className`, `htmlFor`, and an HTML attribute that belongs
+in `attrs`. One list says what a node reads (`view::NODE_PROPS`; markup's names are derived from
+it), and a props record built at run time, or the fields a spread brings, is never judged.
 
 ### Safety
 

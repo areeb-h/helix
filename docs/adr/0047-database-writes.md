@@ -8,7 +8,7 @@
 - **Related:** [ADR 0044](0044-postgresql.md) (the read verbs: a session the SERVER holds
   read-only from its first byte, labelled `net`; it deferred writes "behind an explicit
   capability" — this is that capability), [ADR 0021](0021-capability-sandbox.md) (the label
-  must be the truth), [ADR 0037](0037-process-and-env.md) (a category that cannot be
+  must be the truth), [ADR 0037](0037-scripting-surface.md) (a category that cannot be
   granted is a wall, not a sandbox), [ADR 0038](0038-database-access.md) (parameters as
   values; injection unrepresentable).
 
