@@ -69,9 +69,29 @@ fn passes_through(name: &str) -> bool {
     matches!(
         name,
         "print" | "emit" | "write" | "elog" | "raise" | "assert" | "assert_eq" | "assert_close" | "assert_error"
-            // The tape's own controls.
-            | "session_tape"
+            // The tape's own controls, and the embedding host's link (`std.ui` asks for it
+            // before the recording starts; it is how the app is reached, not what it reads).
+            | "session_tape" | "host_link"
     )
+}
+
+thread_local! {
+    /// Where an embedded runtime's host asked this run's session to be recorded
+    /// (`helix::embed::Config::record`, ADR 0069 D6). Per thread: set only on the runtime's own
+    /// thread, before its program runs.
+    static RECORD: RefCell<Option<std::ffi::OsString>> = const { RefCell::new(None) };
+}
+
+/// Record this thread's run to `path` (an embedded runtime, `Config::record`).
+pub fn record_to(path: Option<std::ffi::OsString>) {
+    RECORD.with(|r| *r.borrow_mut() = path);
+}
+
+/// The session this run records to, if any: the command line's `HELIX_RECORD`, or what the
+/// embedding host chose for this runtime's thread. One per run, so the mode and the file come
+/// from one place.
+fn record_path() -> Option<std::ffi::OsString> {
+    crate::launch::var_os("HELIX_RECORD").or_else(|| RECORD.with(|r| r.borrow().clone()))
 }
 
 fn set_mode(mode: Mode) {
@@ -400,7 +420,7 @@ static PROGRAM: std::sync::RwLock<Option<J>> = std::sync::RwLock::new(None);
 /// Called by `helix run` on the evaluating thread (the tape is thread-local).
 pub fn begin_program(spans: &[crate::module::Span], argv: &[String]) {
     let replay = crate::launch::var_os("HELIX_REPLAY");
-    if replay.is_none() && crate::launch::var_os("HELIX_RECORD").is_none() {
+    if replay.is_none() && record_path().is_none() {
         return;
     }
     // Which program this is, so a replay can say whether it reproduces the recorded program
@@ -457,7 +477,7 @@ pub(crate) fn new_run() {
 // --- The program's side: `session_tape(op, arg?)`, used only by `std/ui.helix`. -------------
 
 /// `session_tape("mode")` — `"record"`, `"replay"`, or `missing`, from `HELIX_RECORD` /
-/// `HELIX_REPLAY` (`helix replay` sets the second).
+/// `HELIX_REPLAY` (`helix replay` sets the second), or an embedding host's `Config::record`.
 /// `session_tape("start", info)` — open the recording and write its first entry, with what
 /// the program's startup read (`effects`) and which program it is (`program`).
 /// `session_tape("started")` — on a replay, end the startup: `true` if it made exactly the
@@ -482,7 +502,7 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
     let arg = args.get(1).cloned().unwrap_or(Value::Missing);
     let io = |e: std::io::Error| HelixError::new(format!("the session recording failed: {e}"), line, col);
     match op.as_str() {
-        "mode" => Ok(match (crate::launch::var_os("HELIX_REPLAY"), crate::launch::var_os("HELIX_RECORD")) {
+        "mode" => Ok(match (crate::launch::var_os("HELIX_REPLAY"), record_path()) {
             (Some(_), _) => Value::Str(Rc::new("replay".into())),
             (None, Some(_)) => Value::Str(Rc::new("record".into())),
             _ => Value::Missing,
@@ -493,7 +513,7 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
                 Mode::Record(t) => t,
                 _ => Vec::new(),
             });
-            let Some(path) = crate::launch::var_os("HELIX_RECORD") else { return Ok(Value::Bool(false)) };
+            let Some(path) = record_path() else { return Ok(Value::Bool(false)) };
             let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&path).map_err(io)?;
             FILE.with(|c| *c.borrow_mut() = Some(f));
             let mut entry = Map::new();

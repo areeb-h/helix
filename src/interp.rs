@@ -2457,7 +2457,7 @@ mod tests;
 pub(crate) mod builtins;
 /// Re-exported for `helix test`, which fails a file that asserted nothing.
 pub(crate) use builtins::ASSERTIONS_RUN;
-pub(crate) use builtins::{capture_begin, capture_take};
+pub(crate) use builtins::{To, capture_begin, capture_take, out_text, set_sink};
 
 mod comprehensions;
 

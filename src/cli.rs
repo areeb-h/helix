@@ -3,8 +3,13 @@
 //! `src/main.rs` reads the arguments and calls the command they name; each command is here,
 //! in the library, because each is built on the interpreter's internals, which stay private to
 //! the crate. The functions `main.rs` calls are `pub`; everything else here is private to this
-//! module. None of it is a stable API, and none of it is for a host embedding Helix (that is
-//! `helix::embed`, ADR 0069 step 4).
+//! module. None of it is a stable API, the module is `#[doc(hidden)]`, and none of it is for a
+//! host embedding Helix, which uses `helix::embed` (ADR 0069 D3).
+//!
+//! **A host must never call anything here**, and above all not [`enter`]: it declares the
+//! process the `helix` command line and hands Helix its environment, which is then read as
+//! authority (`HELIX_CAP`, `HELIX_ALLOW_FS` and the rest), as code (`HELIX_PATH`) and as where to write
+//! (`HELIX_RECORD`); and in such a process no embedded app can start (`launch::Refused::CommandLine`).
 
 use std::io::{self, Write};
 use std::process::ExitCode;

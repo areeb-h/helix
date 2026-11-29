@@ -1611,6 +1611,17 @@ Under `helix run --watch`, which start of the program this is (1 for the first);
 missing
 ```
 
+### `host_link()`
+
+In an app a native shell embeds, its host's link — `{link, model}`, no port — or missing anywhere else.
+
+**Note:** ADR 0069 D3: how `ui.app` runs inside a host that links Helix as a library (`helix::embed`), as `app_window` is how it runs in a window. `link` is a listener answering the same verbs as `listen`'s (`accept_poll`, `wait`, and on a connection `poll_request`, `respond`, `sse`, `send`), fed by the host's renderer through a channel in the same process, so the app OPENS NO PORT and needs no `net` authority to show its own screen; each request carries `transport: "host"`. `model` is the model the host asked to restore (JSON text, from `App::model`), or missing. Given once: a second call answers missing. Missing in every program the `helix` command line runs. Keywords: embed, host, mobile, android, ios, library, in-process, no port, app.
+
+```
+>>> host_link()
+missing
+```
+
 ### `open_window(url, title?, width?, height?)`
 
 Show this app's own page in a native window; true if one opened, false where none can.

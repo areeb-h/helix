@@ -1,0 +1,540 @@
+//! `helix::embed` (ADR 0069 step 4), driven as a host drives it: only the public API, from a
+//! process that never entered the `helix` command line.
+//!
+//! The ADR's exit criterion is three tests here:
+//!
+//! - `the_stopwatch_sends_through_embed_the_frames_the_sse_path_sends`: the same frames, byte for
+//!   byte, as the SSE path sends for the same events (the published fixture, which
+//!   `tests/cli.rs` holds to the SSE path on every engine), every one passing the frame checker;
+//!   and while it runs, the process holds no socket and no child;
+//! - `an_app_granted_nothing_is_refused_read_text_http_get_and_run_by_name`: the capability
+//!   gate's refusals, in the command line's words;
+//! - `a_session_recorded_through_config_record_replays_with_helix_replay`: on all three engines,
+//!   every screen identical, the program recognised as the one recorded.
+//!
+//! One app runs per process and the authority is installed once for it, so every test takes
+//! [`LOCK`] and grants nothing (`Grants::none()`), except where a test is about another grant
+//! being refused. It runs in the default build and in the phone build (`--no-default-features
+//! --features mobile`, CI's `mobile` job).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use helix::embed::{App, Config, Event, Exit, Grants, ModelError, OnOutput, Program, StartError, Stream};
+
+#[path = "frames/check.rs"]
+#[allow(dead_code)]
+mod frames_check;
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+/// One app at a time, as one process runs one: a failed test must not stop the rest, so a
+/// poisoned lock is still the lock.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const STOPWATCH: &str = include_str!("../examples/apps/stopwatch.helix");
+
+fn stopwatch() -> Program {
+    Program::source("stopwatch.helix", STOPWATCH)
+}
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A fresh scratch directory for one test.
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("helix_embed_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// The host's side of the frames: everything `on_frame` was handed, in order.
+fn frames_into() -> (impl FnMut(&str) + Send + 'static, Receiver<String>) {
+    let (tx, rx) = channel();
+    (
+        move |f: &str| {
+            let _ = tx.send(f.to_string());
+        },
+        rx,
+    )
+}
+
+fn next_frame(rx: &Receiver<String>, what: &str) -> String {
+    match rx.recv_timeout(Duration::from_secs(120)) {
+        Ok(f) => f,
+        Err(RecvTimeoutError::Timeout) => panic!("no frame within two minutes: {what}"),
+        Err(RecvTimeoutError::Disconnected) => panic!("the app ended before its frame: {what}"),
+    }
+}
+
+/// The host's side of the output: each piece, with its stream.
+type Said = Arc<Mutex<Vec<(Stream, String)>>>;
+
+fn output_into() -> (OnOutput, Said) {
+    let said: Said = Arc::default();
+    let s = said.clone();
+    (Box::new(move |to, text| s.lock().unwrap().push((to, text.to_string()))), said)
+}
+
+fn stream_of(said: &Said, which: Stream) -> String {
+    said.lock().unwrap().iter().filter(|(to, _)| *to == which).map(|(_, t)| t.as_str()).collect()
+}
+
+/// Run a program that is not an app to its end, and return how it ended and what it said.
+fn run_script(name: &str, text: &str) -> (Exit, Said) {
+    let (on_output, said) = output_into();
+    let app = App::start(Config { on_output, ..Config::new(Program::source(name, text), |_: &str| {}) }).expect("the script starts");
+    while app.is_running() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (app.stop(), said)
+}
+
+/// `helix run <file>` with these variables, from the command line: `(stdout, stderr, code)`.
+fn helix(args: &[&str], env: &[(&str, &str)], dir: &Path) -> (String, String, Option<i32>) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_helix"));
+    cmd.args(args).current_dir(dir).env_remove("HELIX_CAP").env_remove("HELIX_RECORD").env_remove("HELIX_REPLAY");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run helix");
+    (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned(), out.status.code())
+}
+
+/// What this process holds that an embedded runtime must never make (D7): its open sockets,
+/// and its child processes. Linux only (`/proc`); elsewhere, nothing to count.
+fn footprint() -> (usize, usize) {
+    if !cfg!(target_os = "linux") {
+        return (0, 0);
+    }
+    let sockets = std::fs::read_dir("/proc/self/fd")
+        .map(|d| d.flatten().filter(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.to_string_lossy().starts_with("socket:"))).count())
+        .unwrap_or(0);
+    let children = std::fs::read_dir("/proc/self/task")
+        .map(|d| d.flatten().map(|t| std::fs::read_to_string(t.path().join("children")).unwrap_or_default().split_whitespace().count()).sum())
+        .unwrap_or(0);
+    (sockets, children)
+}
+
+/// A host may hold its `App` anywhere and call it from any thread, and build its `Config` on
+/// one thread to start it on another.
+#[test]
+fn an_app_is_send_and_sync() {
+    fn shared<T: Send + Sync>() {}
+    fn sent<T: Send>() {}
+    shared::<App>();
+    sent::<Config>();
+}
+
+// --- Exit criterion 1: the frames. ------------------------------------------------------------
+
+/// The events `tests/cli.rs` sends the stopwatch over its real wire, and how many frames each
+/// causes there (`stopwatch_frames_conform_on_every_engine_and_match_the_fixture`).
+const EVENTS: [&str; 9] = [
+    r#"{"mods":"","msg":"start","value":null}"#,
+    r#"{"mods":"","msg":"stop","value":null}"#,
+    r#"{"mods":"","msg":"reset","value":null}"#,
+    r#"{"msg":"tick","value":1000.0}"#,
+    r#"{"msg":"tick","value":1001.25}"#,
+    r#"{"mods":"","msg":"lap","value":null}"#,
+    r#"{"msg":"tick","value":1062.5}"#,
+    r#"{"mods":"","msg":"lap","value":null}"#,
+    r#"{"mods":"","msg":"reset","value":null}"#,
+];
+const PER_EVENT: [usize; 9] = [1, 1, 0, 0, 1, 1, 1, 1, 1];
+
+/// Every `mm:ss.cc` the frames show.
+fn clocks(frames: &[String]) -> Vec<String> {
+    let all = frames.concat();
+    let b = all.as_bytes();
+    (0..b.len().saturating_sub(7))
+        .filter(|&i| {
+            let w = &b[i..i + 8];
+            w[2] == b':' && w[5] == b'.' && [0, 1, 3, 4, 6, 7].iter().all(|&j| w[j].is_ascii_digit())
+        })
+        .map(|i| all[i..i + 8].to_string())
+        .collect()
+}
+
+/// The stopwatch through `embed`: its frames, and what the process held while it ran.
+fn embedded_stopwatch_session() -> (Vec<String>, (usize, usize), (usize, usize)) {
+    let before = footprint();
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config::new(stopwatch(), on_frame)).expect("the stopwatch starts");
+    let mut frames = vec![next_frame(&rx, "the first screen")];
+    let during = footprint();
+    // Each event's frames are waited for before the next is sent, as the SSE test waits; an
+    // event that changes nothing on the screen sends nothing, and the next one follows it.
+    for (e, n) in EVENTS.iter().zip(PER_EVENT) {
+        app.send(Event::from_json(e).expect("an event")).expect("the app runs");
+        for _ in 0..n {
+            frames.push(next_frame(&rx, e));
+        }
+    }
+    // Nothing else follows (the real timer runs only between `start` and `stop`).
+    std::thread::sleep(Duration::from_millis(300));
+    frames.extend(rx.try_iter());
+    assert_eq!(app.stop(), Exit::Stopped);
+    frames.extend(rx.try_iter());
+    // The runtime's thread is gone, and with it the host's callback: no frame can follow.
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Err(RecvTimeoutError::Disconnected), "a frame after `stop`");
+    (frames, before, during)
+}
+
+/// Exit criterion 1 (ADR 0069 step 4): the stopwatch driven through `embed` sends the frames,
+/// byte for byte, that it sends a browser over SSE for the same events — the published fixture
+/// `tests/frames/stopwatch.frames.jsonl`, which `tests/cli.rs` requires the SSE path to send on
+/// all three engines — and every one passes the frame checker (`tests/frames/check.rs`).
+///
+/// And D7: while it runs, this process holds no socket it did not hold before and has no child
+/// process — the app is served over the in-process link, and nothing is spawned. (Its real timer
+/// runs between `start` and `stop`; a run in which it ticked twice shows a clock no event
+/// explains, and is run again, as the SSE test does.)
+#[test]
+fn the_stopwatch_sends_through_embed_the_frames_the_sse_path_sends() {
+    let _one = one_at_a_time();
+    let fixture = std::fs::read_to_string(root().join("tests/frames/stopwatch.frames.jsonl")).expect("the published fixture");
+    let published: Vec<&str> = fixture.lines().collect();
+    let allowed = ["00:00.00", "00:01.25", "01:02.50"];
+    let mut runs = 0;
+    let (frames, before, during) = loop {
+        runs += 1;
+        let (frames, before, during) = embedded_stopwatch_session();
+        if frames == published {
+            break (frames, before, during);
+        }
+        let ticked = clocks(&frames).iter().any(|c| !allowed.contains(&c.as_str()));
+        if !ticked || runs == 6 {
+            let line = published.iter().zip(&frames).position(|(a, b)| a != b);
+            panic!(
+                "the embedded stopwatch's frames are not the SSE path's (first different frame: {line:?}; {} published, {} sent{})\n{}",
+                published.len(),
+                frames.len(),
+                if ticked { ", and the real timer ticked in six runs" } else { "" },
+                frames.join("\n")
+            );
+        }
+    };
+    let mut checked = frames_check::Stream::new();
+    for (i, f) in frames.iter().enumerate() {
+        checked.take(f).unwrap_or_else(|e| panic!("frame #{i}: {e}\n{f}"));
+    }
+    assert_eq!(during.0, before.0, "the embedded app opened a socket (before, during: {before:?} {during:?})");
+    assert_eq!(during.1, 0, "the embedded app started a child process");
+    // The count can fail: it sees a socket and a child when there is one.
+    if cfg!(target_os = "linux") {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a socket");
+        assert_eq!(footprint().0, before.0 + 1, "the probe does not see a socket");
+        drop(socket);
+        let mut child = Command::new("sleep").arg("30").spawn().expect("a child");
+        assert_eq!(footprint().1, 1, "the probe does not see a child process");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+// --- Exit criterion 2: authority. -------------------------------------------------------------
+
+const REFUSALS: &str = r#"r1 = try read_text("data.txt")
+print(r1.error)
+r2 = try http_get("http://127.0.0.1:9/")
+print(r2.error)
+r3 = try run("true", [])
+print(r3.error)
+"#;
+
+/// Exit criterion 2 (ADR 0069 step 4, D4): an app granted nothing is refused `read_text`,
+/// `http_get` and `run`, each by name and in exactly the words the command line's capability gate
+/// uses under `HELIX_CAP=enforce` with nothing granted. The environment is not read: this test
+/// process's own `HELIX_CAP`/`HELIX_ALLOW_*` (none is needed to show it) could not widen it.
+///
+/// Uncaught, a refusal ends the app with the command line's error, line for line, except where
+/// it names the file and the hint: an embedded app's grant is its host's (`Grants`), not a
+/// variable, so the hint says so.
+#[test]
+fn an_app_granted_nothing_is_refused_read_text_http_get_and_run_by_name() {
+    let _one = one_at_a_time();
+    let dir = scratch("refusals");
+    std::fs::write(dir.join("refusals.helix"), REFUSALS).unwrap();
+    std::fs::write(dir.join("data.txt"), "secret").unwrap();
+    let (cli, cli_err, code) = helix(&["run", "refusals.helix"], &[("HELIX_CAP", "enforce")], &dir);
+    assert_eq!(code, Some(0), "{cli_err}");
+    let (exit, said) = run_script("refusals.helix", REFUSALS);
+    assert_eq!(exit, Exit::Finished);
+    let embedded = stream_of(&said, Stream::Out);
+    assert_eq!(embedded, cli, "the embedded refusals are the command line's");
+    for (name, grant) in [("read_text", "fs-read"), ("http_get", "net"), ("run", "process")] {
+        assert!(embedded.contains(&format!("capability denied: `{name}` needs `{grant}` authority, which is not granted\n")), "{embedded}");
+    }
+
+    let uncaught = "x = read_text(\"data.txt\")\nprint(x)\n";
+    std::fs::write(dir.join("uncaught.helix"), uncaught).unwrap();
+    let (_, cli_err, code) = helix(&["run", "uncaught.helix"], &[("HELIX_CAP", "enforce")], &dir);
+    assert_eq!(code, Some(1));
+    let (exit, said) = run_script("uncaught.helix", uncaught);
+    let Exit::Failed(text) = exit else { panic!("{exit:?}") };
+    assert!(stream_of(&said, Stream::Out).is_empty(), "the refused read printed something");
+    let lines = |t: &str| t.lines().filter(|l| !l.trim_start().starts_with("-->") && !l.starts_with("help:")).map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(lines(&text), lines(&cli_err), "the uncaught refusal is the command line's error\nembedded:\n{text}\ncli:\n{cli_err}");
+    assert!(text.starts_with("error: capability denied: `read_text` needs `fs-read` authority, which is not granted\n"), "{text}");
+    assert!(text.contains("help: an embedded app has only what its host grants: `Grants::none().read_files()`"), "{text}");
+    assert!(!text.contains("HELIX_ALLOW") && cli_err.contains("HELIX_ALLOW_FS=read"), "{text}\n{cli_err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// D4: the authority is installed once for the process, before any program runs, and one app
+/// runs at a time (D3). A second start while one runs is refused, and so is a later one that
+/// asks for another grant; each is an error, not a panic, and holds nothing.
+#[test]
+fn one_app_runs_at_a_time_with_the_authority_installed_once() {
+    let _one = one_at_a_time();
+    let (on_frame, rx) = frames_into();
+    let first = App::start(Config::new(stopwatch(), on_frame)).expect("the first app starts");
+    next_frame(&rx, "the first app's screen");
+    let second = App::start(Config::new(stopwatch(), |_: &str| {}));
+    let Err(StartError::Refused(why)) = second else { panic!("a second app started: {:?}", second.err()) };
+    assert!(why.contains("already running"), "{why}");
+    assert_eq!(first.stop(), Exit::Stopped);
+    let wider = App::start(Config { authority: Grants::none().network(), ..Config::new(stopwatch(), |_: &str| {}) });
+    let Err(StartError::Refused(why)) = wider else { panic!("an app with another grant started: {:?}", wider.err()) };
+    assert!(why.contains("different authority"), "{why}");
+    // …and the process is still free for an app with the authority it has.
+    let (on_frame, rx) = frames_into();
+    let again = App::start(Config::new(stopwatch(), on_frame)).expect("a start after the first stopped runs");
+    next_frame(&rx, "a later app's screen");
+    assert_eq!(again.stop(), Exit::Stopped);
+}
+
+// --- Exit criterion 3: the black box. ---------------------------------------------------------
+
+/// Exit criterion 3 (ADR 0069 step 4, D6): a session recorded through `Config::record` is the
+/// command line's format, names its program the same way (its sources' hash, its module count and
+/// its command line), and replays with `helix replay` — the CLI binary, run from here — on all
+/// three engines, every screen identical, as the program that was recorded.
+#[test]
+fn a_session_recorded_through_config_record_replays_with_helix_replay() {
+    let _one = one_at_a_time();
+    let dir = scratch("record");
+    let session = dir.join("session.jsonl");
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config { record: Some(session.clone()), ..Config::new(stopwatch(), on_frame) }).expect("the stopwatch starts");
+    next_frame(&rx, "the first screen");
+    for (e, n) in EVENTS.iter().zip(PER_EVENT) {
+        app.send(Event::from_json(e).unwrap()).unwrap();
+        for _ in 0..n {
+            next_frame(&rx, e);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(app.stop(), Exit::Stopped);
+
+    let text = std::fs::read_to_string(&session).expect("the session was written");
+    let entries: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).expect("a line of JSON")).collect();
+    let start = &entries[0];
+    assert_eq!(start["kind"], "start");
+    let mut keys: Vec<&str> = start.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["app", "effects", "helix", "init", "kind", "program"], "{start}");
+    assert_eq!(start["app"], "Stopwatch");
+    assert_eq!(start["program"]["args"], serde_json::json!([]));
+    assert_eq!(start["program"]["modules"], 2, "the stopwatch and std.ui");
+    let events = entries.iter().filter(|e| e["kind"] == "event").count();
+    let views = entries.iter().filter(|e| e["kind"] == "view").count();
+    assert!(events >= EVENTS.len() && views >= 7, "{events} events, {views} screens:\n{text}");
+
+    let (out, err, code) = helix(&["replay", "examples/apps/stopwatch.helix", session.to_str().unwrap(), "--engines"], &[], root());
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("note: this is the program that was recorded"), "{out}");
+    assert!(out.contains(&format!("replayed {events} events: {views} of {views} screens identical")), "{out}");
+    assert!(out.contains("(3 engines agree)"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- Panics, errors and the lifecycle. --------------------------------------------------------
+
+/// A panic in the runtime's thread — here in the host's own frame callback, which the runtime
+/// calls from inside its loop, with the interpreter's frames below it — is caught at the
+/// thread's boundary and reported as `Exit::Panicked` with its message; the host goes on, and
+/// the process is free for the next app. The same for the output callback. (This test binary,
+/// like any host that wants the catch, is built with `panic = "unwind"`.)
+#[test]
+fn a_panic_in_the_runtime_is_an_exit_not_a_crash() {
+    let _one = one_at_a_time();
+    const { assert!(!cfg!(panic = "abort"), "this host must unwind for the runtime to catch a panic") };
+    let app = App::start(Config::new(stopwatch(), |_: &str| panic!("the renderer fell over"))).expect("the app starts");
+    while app.is_running() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.stop(), Exit::Panicked("the renderer fell over".to_string()));
+
+    let printing = Config {
+        on_output: Box::new(|_, text| panic!("the log sink fell over on {text:?}")),
+        ..Config::new(Program::source("loud.helix", "print(\"hello\")\n"), |_: &str| {})
+    };
+    let app = App::start(printing).expect("the script starts");
+    while app.is_running() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.stop(), Exit::Panicked("the log sink fell over on \"hello\\n\"".to_string()));
+
+    let (on_frame, rx) = frames_into();
+    let after = App::start(Config::new(stopwatch(), on_frame)).expect("an app starts after one that panicked");
+    next_frame(&rx, "the screen after a panic");
+    assert_eq!(after.stop(), Exit::Stopped);
+}
+
+/// D3: a program that does not load is `start`'s error, as the command line prints it, and
+/// nothing runs; one that fails while running ends with `Exit::Failed`; one that is not an app
+/// runs to its end, after which sending to it is an error.
+#[test]
+fn a_program_that_fails_to_load_is_starts_error_and_one_that_fails_is_its_exit() {
+    let _one = one_at_a_time();
+    let start = |name: &str, text: &str| App::start(Config::new(Program::source(name, text), |_: &str| {}));
+    let Err(StartError::Program(why)) = start("broken.helix", "x = (1 +\n") else { panic!("a syntax error started") };
+    assert!(why.starts_with("error: ") && why.contains("broken.helix:"), "{why}");
+    let Err(StartError::Program(why)) = start("typed.helix", "fn f(x: Int) = x\ny = f(\"a\")\n") else { panic!("a type error started") };
+    assert!(why.contains("typed.helix:2:"), "{why}");
+    let Err(StartError::Program(why)) = App::start(Config { args: vec!["--nope".into()], ..Config::new(stopwatch(), |_: &str| {}) }) else {
+        panic!("an argument `fn main` does not take started")
+    };
+    assert!(why.contains("`main` has no parameter `nope`"), "{why}");
+    let Err(StartError::Program(why)) = start("imports.helix", "import lib.helpers\nprint(1)\n") else { panic!("a file was imported") };
+    assert!(why.contains("lib.helpers"), "a program handed over as text imports no file: {why}");
+
+    let (exit, _) = run_script("fails.helix", "t = clock_monotonic()\nx = if t >= 0.0 then raise(\"it failed\") else 0\nprint(x)\n");
+    let Exit::Failed(text) = exit else { panic!("{exit:?}") };
+    assert!(text.starts_with("error: ") && text.contains("fails.helix:"), "{text}");
+
+    let app = App::start(Config::new(Program::source("done.helix", "x = 1\n"), |_: &str| {})).unwrap();
+    while app.is_running() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.send(Event::from_json(r#"{"msg":"late"}"#).unwrap()).is_err(), "an event to an app that ended");
+    assert_eq!(app.model(Duration::from_millis(100)), Err(ModelError::Stopped));
+    assert_eq!(app.stop(), Exit::Finished);
+    assert!(Event::from_json("[1]").is_err() && Event::from_json("{").is_err(), "an event is a JSON object");
+}
+
+/// The program's output goes to the host, in the pieces the command line writes: concatenated,
+/// one stream is the command line's stdout, the other its stderr. None of it reaches this
+/// process's own streams.
+#[test]
+fn output_goes_to_the_host_as_the_command_line_writes_it() {
+    let _one = one_at_a_time();
+    let program = "print(\"a\", 1)\nwrite(\"b\")\nemit(2)\nelog(\"c\")\nprint([1, 2])\nprint({x: 1.5})\n";
+    let dir = scratch("output");
+    std::fs::write(dir.join("out.helix"), program).unwrap();
+    let (cli_out, cli_err, code) = helix(&["run", "out.helix"], &[], &dir);
+    assert_eq!(code, Some(0));
+    let (exit, said) = run_script("out.helix", program);
+    assert_eq!(exit, Exit::Finished);
+    assert_eq!(stream_of(&said, Stream::Out), cli_out);
+    assert_eq!(stream_of(&said, Stream::Err), cli_err);
+    let pieces: Vec<(Stream, String)> = said.lock().unwrap().clone();
+    assert_eq!(pieces[0], (Stream::Out, "a 1\n".to_string()));
+    assert_eq!(pieces[1], (Stream::Out, "b".to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What an embedded runtime does not have, whatever it is granted: a listener (`listen` is
+/// refused before any grant is read), a standard input (`read_int` is an error, not a read of the
+/// host's), and a dependency fetched at run time (a `url` dependency is refused while loading).
+#[test]
+fn an_embedded_app_has_no_listener_no_stdin_and_fetches_nothing() {
+    let _one = one_at_a_time();
+    let (exit, said) = run_script("plain.helix", "l = try listen(18975)\nprint(l.error)\nn = try read_int()\nprint(n.error)\n");
+    assert_eq!(exit, Exit::Finished);
+    assert_eq!(
+        stream_of(&said, Stream::Out),
+        "an embedded app opens no port, so `listen` is not available in it\nan embedded app has no standard input, so `read_int` cannot read one\n"
+    );
+
+    let dir = scratch("urldep");
+    std::fs::write(
+        dir.join("helix.toml"),
+        format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfar = {{ url = \"https://example.invalid/far.tar.gz\", sha256 = \"{}\" }}\n", "a".repeat(64)),
+    )
+    .unwrap();
+    std::fs::write(dir.join("app.helix"), "print(1)\n").unwrap();
+    let r = App::start(Config::new(Program::File(dir.join("app.helix")), |_: &str| {}));
+    let Err(StartError::Program(why)) = r else { panic!("a `url` dependency loaded: {:?}", r.err()) };
+    assert!(why.contains("dependency `far` is a `url` source, and an embedded app fetches no dependency"), "{why}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// D4: the `[capabilities]` ceiling is write-once like the authority. Once an app without one
+/// has run in this process, a program that declares one is refused, not run under the first's.
+#[test]
+fn a_program_whose_ceiling_differs_from_the_first_apps_is_refused() {
+    let _one = one_at_a_time();
+    // Whatever ran before, an app with no ceiling runs now (it installs "none" if nothing has).
+    let (exit, said) = run_script("first.helix", "print(1)\n");
+    assert_eq!((exit, stream_of(&said, Stream::Out)), (Exit::Finished, "1\n".to_string()));
+    let dir = scratch("ceiling");
+    std::fs::write(dir.join("helix.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[capabilities]\nfs = \"read\"\n").unwrap();
+    std::fs::write(dir.join("app.helix"), "print(2)\n").unwrap();
+    let r = App::start(Config::new(Program::File(dir.join("app.helix")), |_: &str| {}));
+    let Err(StartError::Refused(why)) = r else { panic!("a program with another ceiling started: {:?}", r.err()) };
+    assert!(why.contains("ceiling"), "{why}");
+    // A file with no manifest has no ceiling either, and runs.
+    std::fs::remove_file(dir.join("helix.toml")).unwrap();
+    let (on_output, said) = output_into();
+    let app = App::start(Config { on_output, ..Config::new(Program::File(dir.join("app.helix")), |_: &str| {}) }).expect("a file without a manifest starts");
+    while app.is_running() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.stop(), Exit::Finished);
+    assert_eq!(stream_of(&said, Stream::Out), "2\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The lifecycle's minimum (ADR 0069 D3, "Lifecycle"): the host reads the model while the app
+/// runs (`App::model`), and a later process's app starts from it (`Config::restore`): its first
+/// frame is the kept screen. A kept model that is not JSON, or that the view cannot draw, leaves
+/// `init`, and the app says why.
+#[test]
+fn a_kept_model_restores_the_app_in_a_new_start() {
+    let _one = one_at_a_time();
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config::new(stopwatch(), on_frame)).expect("the stopwatch starts");
+    let first = next_frame(&rx, "the first screen");
+    for e in [r#"{"msg":"tick","value":1000.0}"#, r#"{"msg":"tick","value":1001.25}"#] {
+        app.send(Event::from_json(e).unwrap()).unwrap();
+    }
+    next_frame(&rx, "the clock");
+    app.send(Event::from_json(r#"{"mods":"","msg":"lap","value":null}"#).unwrap()).unwrap();
+    next_frame(&rx, "the lap");
+    let kept = app.model(Duration::from_secs(60)).expect("the model");
+    let model: serde_json::Value = serde_json::from_str(&kept).expect("JSON");
+    assert_eq!(model["laps"], serde_json::json!([1.25]), "{kept}");
+    assert_eq!(app.stop(), Exit::Stopped);
+
+    // The restored start is recorded: the session begins from the restored model, so it replays.
+    let dir = scratch("restore");
+    let session = dir.join("restored.jsonl");
+    let (on_frame, rx) = frames_into();
+    let restored = App::start(Config { restore: Some(kept), record: Some(session.clone()), ..Config::new(stopwatch(), on_frame) }).expect("a restored start");
+    let screen = next_frame(&rx, "the restored screen");
+    assert!(screen.contains("Lap 1") && screen.contains("00:01.25"), "{screen}");
+    restored.send(Event::from_json(r#"{"mods":"","msg":"lap","value":null}"#).unwrap()).unwrap();
+    assert!(next_frame(&rx, "a second lap").contains("Lap 2"));
+    assert_eq!(restored.stop(), Exit::Stopped);
+    let (out, err, code) = helix(&["replay", "examples/apps/stopwatch.helix", session.to_str().unwrap()], &[], root());
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 1 event: 1 of 1 screens identical"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (on_output, said) = output_into();
+    let (on_frame, rx) = frames_into();
+    let bad = App::start(Config { restore: Some("{laps".into()), on_output, ..Config::new(stopwatch(), on_frame) }).expect("a start with a broken model");
+    assert_eq!(next_frame(&rx, "the screen of init"), first, "a broken kept model leaves init");
+    assert_eq!(bad.stop(), Exit::Stopped);
+    assert!(stream_of(&said, Stream::Err).contains("restore: the host's kept model is not JSON"), "{:?}", said.lock().unwrap());
+}

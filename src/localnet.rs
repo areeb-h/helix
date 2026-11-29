@@ -12,10 +12,19 @@
 //! program needs no network authority to show its own window: these handles skip the `net`
 //! gate, because they reach nothing but the app's own page.
 //!
-//! The window side (`src/desktop.rs`) is the only producer; this side is plain std, in every
-//! build, so the loop and its tests do not depend on a window toolkit.
+//! Two producers make a link: the app's own window (`src/desktop.rs`, ADR 0063) and the host
+//! that embeds the runtime (`src/embed.rs`, ADR 0069 D3), whose renderer is native and whose
+//! requests are the subscription, the events it posts, and its own questions (`/__host/…`).
+//! This side is plain std, in every build, so the loop and its tests do not depend on a window
+//! toolkit or a host.
+//!
+//! A host's link differs from a window's in two ways only. Its requests carry
+//! `transport: "host"`, so the loop answers the host's own routes on it and on nothing else.
+//! And when the host lets go of it (`App::stop`, or the `App` dropped), the loop's next wait
+//! ends the program with [`HOST_STOPPED`] rather than idling forever: a window that closes ends
+//! its process instead (`desktop::run_main`), and an embedded runtime is a thread the host joins.
 
-// Without `desktop` nothing produces a link; the loop's side still compiles and is tested.
+// Without `desktop` the window's constructor is unused; the loop's side still compiles and is tested.
 #![cfg_attr(not(feature = "desktop"), allow(dead_code))]
 
 use std::cell::{Cell, RefCell};
@@ -24,8 +33,14 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
+use crate::error::HelixError;
 use crate::symbol::Symbol;
 use crate::value::Value;
+
+/// The error a host's link ends its app's loop with once the host has stopped it (ADR 0069 D3):
+/// the loop's next wait raises it, so the program ends at a wait, as `App::stop` promises. The
+/// embedding layer reads it as `Exit::Stopped`, not as a failure.
+pub const HOST_STOPPED: &str = "the host stopped this app";
 
 /// What a page load is answered with.
 pub struct Reply {
@@ -51,11 +66,30 @@ pub struct Link {
     /// Deliver one frame to the page; `false` once the window is gone.
     push: Box<dyn Fn(&str) -> bool>,
     open: Cell<bool>,
+    /// What its requests carry as `transport`: `"window"` or `"host"`.
+    transport: &'static str,
 }
 
 impl Link {
+    /// A window's link (ADR 0063).
     pub fn new(rx: Receiver<Incoming>, push: Box<dyn Fn(&str) -> bool>) -> Link {
-        Link { rx, held: RefCell::new(VecDeque::new()), push, open: Cell::new(true) }
+        Link { rx, held: RefCell::new(VecDeque::new()), push, open: Cell::new(true), transport: "window" }
+    }
+
+    /// An embedding host's link (ADR 0069 D3).
+    pub fn host(rx: Receiver<Incoming>, push: Box<dyn Fn(&str) -> bool>) -> Link {
+        Link { transport: "host", ..Link::new(rx, push) }
+    }
+
+    /// `"window"` or `"host"`: the `transport` of every request from this link.
+    pub fn transport(&self) -> &'static str {
+        self.transport
+    }
+
+    /// The host let go of this link: nothing more will arrive, and the app's loop is to end.
+    /// Never true of a window's, whose closing ends the process.
+    pub fn stopped_by_host(&self) -> bool {
+        self.transport == "host" && !self.open.get() && self.held.borrow().is_empty()
     }
 
     /// The next request, without waiting.
@@ -101,10 +135,11 @@ pub struct Conn {
     pub open: Cell<bool>,
 }
 
-/// The request record a socket would have produced, plus `transport: "window"`. That field is
-/// set ONLY here — a request parsed from a socket has exactly the seven HTTP fields — so the
-/// runtime can tell its own window from the network without trusting anything a peer sent.
-pub fn request_record(method: &str, path: &str, query: &str, body: &str) -> Value {
+/// The request record a socket would have produced, plus `transport` (`"window"`, or `"host"`
+/// for an embedding host's link). That field is set ONLY here — a request parsed from a socket
+/// has exactly the seven HTTP fields — so the runtime can tell its own window or host from the
+/// network without trusting anything a peer sent.
+pub fn request_record(method: &str, path: &str, query: &str, body: &str, transport: &str) -> Value {
     let s = |x: &str| Value::Str(Rc::new(x.to_string()));
     Value::record(vec![
         (Symbol::intern("method"), s(method)),
@@ -114,8 +149,46 @@ pub fn request_record(method: &str, path: &str, query: &str, body: &str) -> Valu
         (Symbol::intern("body"), s(body)),
         (Symbol::intern("peer"), Value::Missing),
         (Symbol::intern("version"), s("1.1")),
-        (Symbol::intern("transport"), s("window")),
+        (Symbol::intern("transport"), s(transport)),
     ])
+}
+
+/// What an embedding host hands its runtime's thread before the program runs (`src/embed.rs`):
+/// the requests its renderer and the host send, where frames go, and a model to restore.
+pub struct Host {
+    pub rx: Receiver<Incoming>,
+    pub push: Box<dyn Fn(&str) -> bool>,
+    /// A model the host kept (`App::model`) from an earlier run, as JSON text.
+    pub restore: Option<String>,
+}
+
+thread_local! {
+    /// The host's link, waiting for `ui.app` to take it (`host_link()`). Per thread: it is set
+    /// only on an embedded runtime's own thread, which the runtime started and nothing else
+    /// runs on, and it is taken once.
+    static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+}
+
+/// Offer the host's link to the program about to run on this thread; `None` withdraws an offer
+/// the program did not take, so the host learns at once that nothing will read it.
+pub fn offer(host: Option<Host>) {
+    HOST.with(|h| *h.borrow_mut() = host);
+}
+
+/// `host_link()` — in an app a native shell embeds (`helix::embed`, ADR 0069 D3), its host's
+/// link, once: `{link, model}`, the listener its renderer feeds (no port) and the model the
+/// host asked to restore (JSON text, or `missing`). `missing` everywhere else, and after the
+/// first call.
+pub fn host_link(args: &[Value], line: usize, col: usize) -> Result<Value, HelixError> {
+    if !args.is_empty() {
+        return Err(HelixError::new(format!("`host_link` takes no arguments, got {}", args.len()), line, col));
+    }
+    let Some(h) = HOST.with(|h| h.borrow_mut().take()) else { return Ok(Value::Missing) };
+    let link = Link::host(h.rx, h.push);
+    Ok(Value::record(vec![
+        (Symbol::intern("link"), Value::Net(Rc::new(crate::serve::NetHandle::Local(Rc::new(link))))),
+        (Symbol::intern("model"), h.restore.map(|m| Value::Str(Rc::new(m))).unwrap_or(Value::Missing)),
+    ]))
 }
 
 /// The paths a window's script may send, and how. Anything else from the page is dropped —
@@ -178,5 +251,45 @@ mod tests {
         drop(tx);
         link.wait(10);
         assert!(!link.push("after"), "a closed window takes no frames");
+        assert!(!link.stopped_by_host(), "a window's closing ends its process, not its loop");
+    }
+
+    fn field(v: &Value, name: &str) -> Option<Value> {
+        match v {
+            Value::Record(r) => r.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v.clone()),
+            _ => None,
+        }
+    }
+
+    /// An embedding host's link (ADR 0069 D3): its requests say `transport: "host"`, what it sent
+    /// before letting go is still handed over, and only then has the host stopped the app.
+    #[test]
+    fn a_hosts_link_hands_over_what_was_sent_and_then_says_it_stopped() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let link = Link::host(rx, Box::new(|_| true));
+        assert_eq!(link.transport(), "host");
+        tx.send(Incoming::Request { method: "POST".into(), path: "/event".into(), query: String::new(), body: "{}".into(), reply: None }).unwrap();
+        drop(tx);
+        link.wait(10);
+        assert!(!link.stopped_by_host(), "an event sent before the stop is still waiting");
+        assert!(link.next().is_some());
+        link.wait(10);
+        assert!(link.stopped_by_host());
+        let r = request_record("GET", "/events", "", "", link.transport());
+        assert!(matches!(field(&r, "transport"), Some(Value::Str(t)) if t.as_str() == "host"), "{r:?}");
+    }
+
+    /// `host_link()` is the host's link once, on the thread it was offered to, and `missing`
+    /// everywhere else: a program the command line runs never has one.
+    #[test]
+    fn host_link_is_given_once_and_only_where_offered() {
+        assert!(matches!(host_link(&[], 1, 1), Ok(Value::Missing)));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        offer(Some(Host { rx, push: Box::new(|_| true), restore: Some("{\"n\":1}".into()) }));
+        let got = host_link(&[], 1, 1).unwrap();
+        assert!(matches!(field(&got, "link"), Some(Value::Net(_))), "{got:?}");
+        assert!(matches!(field(&got, "model"), Some(Value::Str(m)) if m.as_str() == "{\"n\":1}"));
+        assert!(matches!(host_link(&[], 1, 1), Ok(Value::Missing)), "a second call");
+        assert!(host_link(&[Value::Int(1)], 1, 1).is_err());
     }
 }

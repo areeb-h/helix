@@ -224,7 +224,9 @@ impl RenderOpts {
     /// Detect from the environment: rich only on a TTY (or `HELIX_RICH=1`), color
     /// only when rich and not suppressed by `NO_COLOR`/`HELIX_COLOR=never`.
     fn detect() -> Self {
-        let tty = std::io::stdout().is_terminal();
+        // Only the command line's stdout is the program's. An embedded app's output goes to
+        // its host (ADR 0069 D3), plain, whatever the host process's own stdout is attached to.
+        let tty = crate::launch::is_cli() && std::io::stdout().is_terminal();
         let rich = match crate::launch::var("HELIX_RICH").as_deref() {
             Some("1") | Some("always") => true,
             Some("0") | Some("never") => false,

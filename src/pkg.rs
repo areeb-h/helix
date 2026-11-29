@@ -451,6 +451,15 @@ pub fn resolve(root_dir: &Path) -> Result<(Lockfile, BTreeMap<String, PathBuf>),
                 (canon, format!("path+{rel}"), None)
             }
             (None, Some(url)) => {
+                // An embedded app fetches nothing and has no cache in its host's home (ADR 0069
+                // D4): its `url` dependencies are resolved before it ships.
+                if crate::launch::is_embedded() {
+                    return Err(err(format!(
+                        "dependency `{name}` is a `url` source, and an embedded app fetches no dependency"
+                    ))
+                    .hint("an app a host embeds ships with its dependencies: vendor the package into the app \
+                           and depend on it by `path`."));
+                }
                 let raw = dep.sha256.as_deref().ok_or_else(|| {
                     err(format!(
                         "dependency `{name}` is a `url` source but has no `sha256`"

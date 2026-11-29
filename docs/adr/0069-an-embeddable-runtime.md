@@ -2,7 +2,7 @@
 
 - **Status:** Proposed — the plan for the Helix side of mobile apps ([areeb-h/rust-mobile]),
   in five steps, each with its own exit criterion. Step 1 (D1) is done on the Helix side;
-  steps 2 (D2) and 3 (D5) are done.
+  steps 2 (D2), 3 (D5) and 4 (D3, D4, D6: `helix::embed`) are done; step 5 is rust-mobile's.
 - **Date:** 2026-11-28
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -143,7 +143,10 @@ app.stop();                             // and `Drop` stops it too
   reported the same way — it never unwinds into the host (ADR 0024).
 - **Lifecycle.** `stop` ends the loop at its next wait; frames stop; the thread is joined.
   Pausing for the background and restoring a model after the OS kills the process are
-  specified in the API before step 4 lands, from what Android and iOS actually deliver.
+  specified in the API before step 4 lands, from what Android and iOS actually deliver —
+  specified with step 4 (see its "As implemented", *Lifecycle*): `App::model` reads the model
+  as JSON while the app runs, `Config::restore` starts a later process's app from it, and
+  pausing needs nothing from Helix.
 
 ### D4 — An embedded app has exactly the authority its host gives it
 
@@ -195,7 +198,7 @@ the same channel; a release build has no listener for it.
 | 1 | D1: `docs/frames.md`, `v` on every frame, the conformance test, the published fixture | every frame of the stopwatch, gallery and file-manager sessions passes the checker on three engines; the page script and rust-mobile's renderer accept `v: 1` — **done on the Helix side (2026-11-28):** `docs/frames.md`; `v: 1` on every frame; the page script refuses an unknown version or operation; `tests/frames/check.rs` and the three apps' wire tests in `tests/cli.rs`; `tests/frames/stopwatch.frames.jsonl`. rust-mobile's renderer accepts `v: 1` today (it ignores fields it does not know); refusing other versions is its change (see "As implemented") |
 | 2 | D2: `src/lib.rs`; `main.rs` a client of it | the gate passes unchanged; binary size within 1% — **done (2026-11-29):** the module tree is the library's, `main.rs` is the process and the command line, the commands are `helix::cli`; the gate passes with every test it ran (the unit tests now through `--lib`); stripped size +0.08% (default, `gate`) and −0.02% (`mobile`, `release`) (see "As implemented") |
 | 3 | D5: the audit, and each piece per-runtime or proven shareable | the audit table in this ADR; a test that a second `start` is refused — **done (2026-11-29):** the table (209 sites, every one classified, kept true by `scripts/process-state.py` in the gate and CI); the library reads no environment, executable or arguments but what `helix::cli::enter` hands it, so an embedded runtime reads none of the host's; `launch::start` refuses a second app, the command line's process and another authority, tested in a process of its own (see "As implemented") |
-| 4 | D3 + D4 + D6: `helix::embed` | a Rust integration test drives the stopwatch through `embed` and receives the same frames, byte for byte, that the SSE path sends for the same events; an embedded app with `Grants::none()` is refused `read_text`, `http_get`, `run` by name; a session recorded through `Config::record` replays with `helix replay` |
+| 4 | D3 + D4 + D6: `helix::embed` | a Rust integration test drives the stopwatch through `embed` and receives the same frames, byte for byte, that the SSE path sends for the same events; an embedded app with `Grants::none()` is refused `read_text`, `http_get`, `run` by name; a session recorded through `Config::record` replays with `helix replay` — **done (2026-11-29):** `pub mod embed` (`App`, `Config`, `Program`, `Grants`, `Event`, `Stream`, `Exit` and four error types; `cli` hidden); `tests/embed.rs`, from the public API only, in the default and the phone build: the stopwatch's frames are the published SSE fixture byte for byte and pass the checker, with no socket and no child process; the three refusals in the command line's words; a recorded session replays with the `helix` binary on three engines, every screen identical, as the recorded program; every step-4 row of the audit table handled (see "As implemented") |
 | 5 | rust-mobile links the library (its repo) | the Helix child process and its port are gone; tap → paint and cold start measured against today's table |
 
 Steps 1 and 3 can run alongside 2. D6's corpus copy lands with or before step 1.
@@ -516,9 +519,10 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/jit.rs:196,212` | `USABLE`, `use rustix::thread` | immutable | shared | the kernel's answer to a read-only `membarrier` query (AArch64 Linux), which does not change while the process runs |
 | `src/pathshow.rs:136` | `current_dir@shown_under_cwd` | environment | the working directory, to show a path relative to it | display only, for `helix check --lint` and `helix jit-explain`, commands |
 | `src/http.rs:167` | `AGENT` | immutable | shared | one ureq agent with Helix's fixed policy (timeouts, no redirects, `proxy(None)`); its pool holds idle connections and nothing a program set (cookies are the program's own jar) |
-| `src/capability.rs:186` | `AUTHORITY` | policy | write-once; installed by `install_authority_from_env` (command line, its environment through `launch`) or `launch::start` (exactly, refusing another) | ADR 0021, D4. *Step 4:* `current()` still falls back to unconfined when nothing is installed; only code that runs a program without either entry reaches that (the library's unit tests, a host misusing `helix::cli`), and step 4 decides it with `cli`'s visibility |
-| `src/capability.rs:195` | `CEILING` | policy | write-once; installed from the governing manifest at load (`module.rs`) or a built artifact's trailer | it only narrows. *Step 4:* a second app in one process keeps the first's ceiling; `start` must refuse a program whose declared ceiling differs from the installed one, as it refuses another authority |
-| `src/launch.rs:62,64` | `ROLE`, `RUNNING` | policy | the process's role (command line or embedded), once; whether an app runs | D3, D4: this step's seam and guard |
+| `src/capability.rs:186` | `AUTHORITY` | policy | write-once; installed by `install_authority_from_env` (command line, its environment through `launch`) or `launch::start` (exactly, refusing another) | ADR 0021, D4. *Step 4, done:* nothing installed reads as unconfined only in the command line (which installs first) and the library's unit tests; in any other process `current()` is `Authority::none()`, so no path a host reaches is ever unconfined |
+| `src/capability.rs:195` | `CEILING` | policy | write-once; installed from the governing manifest at load (`module.rs`) or a built artifact's trailer; in an embedded runtime, exactly what the program declares, `None` included (`install_ceiling_exactly`) | it only narrows. *Step 4, done:* a program whose declared ceiling differs from the one an earlier app installed is refused (`StartError::Refused`), as another authority is |
+| `src/launch.rs:64,66,69` | `ROLE`, `RUNNING`, `RAN` | policy | the process's role (command line or embedded), once; whether an app runs; whether one ever started | D3, D4: the seam and the guard. `RAN` makes a `python` build run one app in a process's life (see `GLOBALS`) |
+| `src/embed.rs:497` | `catch_unwind@run` | policy | the runtime thread's boundary: a panic in it becomes `Exit::Panicked`, never an unwind into the host | D3, ADR 0024. Needs the host's `panic = "unwind"`, which Helix cannot set for it (step 3, "Panics") |
 | `src/main.rs:23,24` | `global_allocator`, `GLOBAL` | policy | the executable's only | a host chooses its own allocator (step 2) |
 | `src/main.rs:135,136` | `mi_option_set@run_cli` | policy | the executable's only | mimalloc's options, before any thread |
 | `src/main.rs:190,196` | `libc::signal`, `set_hook@install_robustness_hooks` | policy | the executable's only | SIGPIPE and the panic hook are the process owner's |
@@ -535,16 +539,19 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/backend/native/parquet_io/pages.rs` | `rayon` | policy | as above | as above |
 | `src/backend/native/parquet_io/write.rs` | `rayon` | policy | as above | as above |
 | `src/desktop.rs:94` | `BUILT_APP` | policy | set by `run_embedded` for a `helix build --app` artifact, before its program | never set in an embedded runtime, where `built_app()` is false |
-| `src/desktop.rs:171–470` | `LINE`, `WINDOWED`, `exit@run_main` | per-run | the command line's window loop (`desktop::run_main`), which owns the main thread and exits the process | an embedded runtime never calls `run_main`: it gets the host's link (D3). *Step 4:* keep it so |
+| `src/desktop.rs:171–470` | `LINE`, `WINDOWED`, `exit@run_main` | per-run | the command line's window loop (`desktop::run_main`), which owns the main thread and exits the process | an embedded runtime never calls `run_main`: it runs on its own thread with the host's link (`host_link`, D3), and `app_window` finds no `LINE` there |
 | `src/desktop.rs:183,184` | `DISPLAY`, `WAYLAND_DISPLAY` | environment | through `launch`; unset embedded | whether a window can open; an embedded app opens none |
 | `src/module.rs:87` | `FILE_LINES` | per-run | replaced by every `run_program`, cleared by `start` | shards publish the same map; one app per process |
 | `src/module.rs:147,150` | `HELIX_PATH`, `current_exe@search_roots` | environment | through `launch`: no search roots outside the command line | a host's environment or a `std/` beside its executable must never be read as code (D4) |
 | `src/tape.rs:59–90` | `MODE`, `FILE`, `ENTRIES`, `DIVERGED`, `SEGMENT_BYTES`, `SEGMENT_FULL` | per-run | per thread | the runtime's thread is its own and new (D3) |
 | `src/tape.rs:375,393` | `SESSION_READ`, `PROGRAM` | per-run | reset by `start` (`tape::new_run`) | a second run must not report the first's program, nor count the first's session as read |
-| `src/tape.rs:380–632` | `HELIX_REPLAY`, `HELIX_RECORD`, `HELIX_REPLAY_VIEW`, `HELIX_REPLAY_ACCEPT` | environment | through `launch`: unset embedded, so an embedded app records nothing | *Step 4 (D6):* the tape's mode and session path come from a per-run setting the CLI fills from these and `start` fills from `Config::record`; replaying stays the CLI's |
-| `src/serve.rs:178` | `RERUN` | per-run | set once by the command line; read only by `listen(port, shards)` | never set embedded, so a shard request is an error there. *Step 4:* an embedded runtime opens no listener (D3, "Not doing"), so `listen` must be refused in one; shards are detached threads that would outlive `stop` |
+| `src/tape.rs:380–632` | `HELIX_REPLAY`, `HELIX_RECORD`, `HELIX_REPLAY_VIEW`, `HELIX_REPLAY_ACCEPT` | environment | through `launch`: unset embedded | *Step 4 (D6), done:* the mode and the session path come from one place, `record_path()`: `HELIX_RECORD` on the command line, `Config::record` (`RECORD`) on an embedded runtime's thread; replaying stays the CLI's |
+| `src/tape.rs:82` | `RECORD` | per-run | per thread: set by `helix::embed` on its runtime's own thread before the program runs, cleared after | D6: `Config::record` |
+| `src/localnet.rs:169` | `HOST` | per-run | per thread: the host's link, offered on the runtime's own thread before the program runs, taken once by `host_link()`, withdrawn after | D3: how `ui.app` gets the host's link, so it opens no port |
+| `src/interp/builtins/output.rs:51` | `SINK` | per-run | per thread: where an embedded runtime's `print`/`emit`/`write`/`elog` go (`Config::on_output`), set before the program runs, cleared after | D3: output goes to the host, never to the host process's own streams |
+| `src/serve.rs:178` | `RERUN` | per-run | set once by the command line; read only by `listen(port, shards)` | never set embedded. *Step 4, done:* `listen` is refused in an embedded runtime whatever it was granted (`capability::gate`), so no listener and no shard thread, which would outlive `stop`, is ever made there |
 | `src/serve.rs:188,193,198,202` | `IS_SHARD`, `SSE_PENDING`, `INBUF_PENDING`, `READ_SCRATCH` | per-run | per thread | each shard and each runtime thread has its own |
-| `src/serve.rs:226` | `HELIX_STACK_MB` | environment | through `launch`; 128 MiB embedded | *Step 4:* a `Config` field if a host needs another stack |
+| `src/serve.rs:226` | `HELIX_STACK_MB` | environment | through `launch`; the default embedded | *Step 4, done:* `Config::stack_size`, by default this function's answer without the variable (128 MiB optimised, 1 GiB debug) |
 | `src/run.rs:111,224,238` | `HELIX_DOC_EXAMPLE`, `HELIX_NOVM`, `HELIX_NOJIT` | environment | through `launch`; unset embedded (the default engine) | engine choice is the oracle's A/B, not an app's |
 | `src/cli.rs:56` | `var@install_authority_from_env` | environment | the reader of `HELIX_CAP`, `HELIX_ALLOW_FS`/`NET`/`PROCESS`/`DB`, from `launch`; refuses outside the command line | D4: a host's environment is never authority |
 | `src/cli.rs:64,2462,2463` | `current_exe@run_built_program`, `args@run_embedded`, `current_exe@run_embedded` | environment | through `launch`: a host's executable is never read as a built program or ceiling | D4 |
@@ -556,9 +563,9 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/cli.rs:1979` | `temp_dir@run_emit_rust` | environment | `TMPDIR`, for `helix emit rust`'s check | a command |
 | `src/cli.rs:3828` | `stdin@repl` | environment | the REPL's input | a command |
 | `src/pkg.rs:1151` | `current_dir@cwd` | environment | `helix new`/`add`/`sync`/`verify` start from it | commands |
-| `src/pkg.rs:832,836,838,840` | `HELIX_CACHE`, `LOCALAPPDATA`, `XDG_CACHE_HOME`, `HOME` | environment | through `launch`; no cache embedded | *Step 4:* an app with `url` dependencies resolves them before it ships (an archive, as `helix build` does); a cache is not read from a host's home |
+| `src/pkg.rs:832,836,838,840` | `HELIX_CACHE`, `LOCALAPPDATA`, `XDG_CACHE_HOME`, `HOME` | environment | through `launch`; no cache embedded | *Step 4, done:* an embedded app's `url` dependency is refused while it loads, before any cache or network is asked (`pkg::resolve`); it ships its dependencies by `path` |
 | `src/managed.rs:45,47` | `XDG_DATA_HOME`, `HOME` | environment | through `launch` | managed Python (`managed` feature), a command |
-| `src/render.rs:211–290` | `BASE`, `HELIX_RICH`, `NO_COLOR`, `HELIX_COLOR`, `HELIX_THEME`, `HELIX_BOX`, `HELIX_PLOT`, `COLUMNS`, `rustix::termios::tcgetwinsize` | environment | through `launch` (`BASE` caches them once); plain output embedded | how `print` draws on a terminal; harmless |
+| `src/render.rs:211–290` | `BASE`, `HELIX_RICH`, `NO_COLOR`, `HELIX_COLOR`, `HELIX_THEME`, `HELIX_BOX`, `HELIX_PLOT`, `COLUMNS`, `rustix::termios::tcgetwinsize` | environment | through `launch` (`BASE` caches them once); plain output embedded | how `print` draws on a terminal; harmless. Since step 4 only the command line's stdout counts as a terminal, so a host attached to one still gets its app's output plain |
 | `src/fold/mod.rs:390–863` | `HELIX_NOFOLD`, `HELIX_NOSPECIALIZE`, `HELIX_FOLD_DUMP`, `DUMPING` | environment | through `launch` (`DUMPING` caches one); unset embedded | debugging switches; the fold's default is the program every engine runs |
 | `src/backend/mod.rs:134,161` | `HELIX_DF_ENGINE` | environment | through `launch`; the native engine embedded | the dual build's oracle switch |
 | `src/devwatch.rs:58,70,75,78` | `ENV_GENERATION`, `stdin@exit_with_supervisor`, `exit@exit_with_supervisor` | environment | through `launch`: `dev_generation()` is missing and `exit_with_supervisor` does nothing embedded | only a `--watch` child, whose supervisor set the variable, reads stdin and exits with it |
@@ -569,8 +576,8 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/interp/builtins/mod.rs:14` | `ASSERTIONS_RUN` | per-run | a process-wide counter that only `helix test` reads, resetting it per file | an embedded app's assertions add to it and nothing reads it |
 | `src/interp/builtins/output.rs:20,22` | `CAPTURING`, `CAPTURE` | per-run | armed only by `helix test` | off in every other run, embedded included |
 | `src/interp/builtins/output.rs:583` | `START` | per-run | the origin of `clock_monotonic()`, once per process | its values only mean differences; a later run's are larger, which no program can tell from a long-running one |
-| `src/interp/builtins/output.rs:190` | `stdin@a_read_int` | environment | `read_int()` reads the process's stdin | *Step 4:* in an embedded runtime that is the host's stdin; `read_int` must read the runtime's own input (missing when the host gives none) |
-| `src/python.rs:227` | `GLOBALS` | per-run | the embedded CPython's `__main__` dictionary (`python` feature) | *Step 4:* shared by every run in a process, as CPython is; a second app would see the first's Python names. The `mobile` build has no `python`; `start` must refuse a second run in a `python` build, or clear it |
+| `src/interp/builtins/output.rs:190` | `stdin@a_read_int` | environment | `read_int()` reads the process's stdin, on the command line | *Step 4, done:* in an embedded runtime it is an error and reads nothing (the process's stdin is its host's; an app's input is its events) |
+| `src/python.rs:227` | `GLOBALS` | per-run | the embedded CPython's `__main__` dictionary (`python` feature) | shared by every run in a process, as CPython is. *Step 4, done:* a `python` build runs one embedded app in a process's life (`launch::Refused::PythonOnce`, `RAN`); the `mobile` build has no `python` |
 | `src/pg/connect.rs:141` | `libc::setsockopt` | per-run | per socket: keep-alive on one connection | not process state |
 | `src/pg/stream.rs:404` | `libc::poll` | per-run | per descriptor | not process state |<!-- process-state:end -->
 
@@ -583,16 +590,25 @@ until they had rows.) Changed in this step: every environment, executable and ar
 (takes the executable); `module::load_source` (takes its directory); `tape::new_run` and
 `FILE_LINES` reset by `start`; `ROLE` and `RUNNING` added.
 
+Step 4 added five sites — `launch::RAN`, the runtime thread's own `localnet::HOST`, `tape::RECORD`
+and `output::SINK`, and the thread's `catch_unwind` — and folded the tape's three `HELIX_RECORD`
+reads into one (`record_path`): 212 sites under 161 names in 77 rows. The rows step 3
+marked *Step 4* now say what was done.
+
 **Not enumerated by the script, decided here:**
 
 - *Standard output and error.* `print`, `emit`, `write` and `elog` write to the process's
   streams (`interp/builtins/output.rs`), and so would an embedded app's: on Android, nowhere.
-  *Step 4:* the runtime routes a program's output to the host (a `Config` callback, with the
-  error text of an `Exit` as D3 says), and `print` writes there.
+  *Step 4, done:* on an embedded runtime's thread they go to `Config::on_output` (`SINK`), in
+  the pieces the command line writes, and so do the app loop's logs (they are `elog`) and a
+  `--help` the program answers; an `Exit::Failed` carries the error text as D3 says. Nothing an
+  embedded app runs writes to the host's own streams (the capability gate's audit line is
+  `Audit` mode's, which an embedded app never has).
 - *Detached threads.* A shard of `listen(port, shards)` and `exit_with_supervisor`'s reader
   live as long as the process; neither runs in an embedded runtime (see `RERUN` and
-  `ENV_GENERATION` above). *Step 4:* `stop` joins the runtime's thread, so it must start no
-  thread it cannot join.
+  `ENV_GENERATION` above). *Step 4, done:* `listen` is refused there and `--watch` is the
+  command line's, so the runtime's own thread is the only one an embedded app starts, and
+  `stop` joins it.
 - *Dependencies' own reads,* outside Helix's code: ureq 3 reads `ALL_PROXY`/`HTTPS_PROXY`/
   `HTTP_PROXY`/`NO_PROXY` while building its default config, and Helix's every agent then sets
   `proxy(None)` (src/http.rs, src/net.rs), so the read decides nothing; rayon reads
@@ -601,6 +617,154 @@ until they had rows.) Changed in this step: every environment, executable and ar
   chose it); polars reads `POLARS_*` and keeps its own pool (`dataframes`, not `mobile`);
   CPython reads `PYTHON*` (`python`, not `mobile`); `std::env::temp_dir` reads `TMPDIR` (the
   commands above). None of them reaches authority, code, or where a session is written.
+
+Step 4 (D3, D4, D6, D7), where the decision above left a choice open:
+
+- **The surface: one module, and the command line hidden.** `pub mod embed` holds exactly what
+  the sketch needs, each item documented, and no signature names an internal type:
+  - `App` — `start(Config) -> Result<App, StartError>`, `send(&self, Event) -> Result<(),
+    Stopped>`, `model(&self, Duration) -> Result<String, ModelError>`, `is_running(&self)`,
+    `stop(self) -> Exit`, and `Drop`, which stops. `Send` and `Sync` (a test says so).
+  - `Config` — the sketch's `program`, `args`, `authority`, `record`, `on_frame`, plus
+    `on_output` (where output goes), `restore` (the lifecycle's) and `stack_size` (what
+    `HELIX_STACK_MB` is on the command line). Public fields, so the sketch's struct literal
+    works; `Config::new(program, on_frame)` fills in the rest (grant nothing, record nothing,
+    discard output, the command line's stack), for `Config { record, ..Config::new(…) }`.
+    `OnFrame` and `OnOutput` name the two callbacks' boxes.
+  - `Program` — `Source { name, text }` (and `Program::source`) or `File(path)`.
+  - `Grants` — `none()` (the `Default`), then `read_files`, `write_files`, `network`,
+    `processes`, `write_databases`: the command line's `HELIX_ALLOW_*` categories, each a
+    builder, private fields, so a grant is always spelled out. They become `Mode::Enforce`.
+  - `Event` — `from_json(&str)`, which refuses what is not a JSON object (the loop's own rule
+    for a body), and `as_json`.
+  - `Stream` (`Out`, `Err`), `Exit` (`Stopped`, `Finished`, `Failed(text)`,
+    `Panicked(message)`), and the errors: `StartError` (`Refused`, `Program`, `Panicked`,
+    `Thread`), `EventError`, `Stopped`, `ModelError` (`Stopped`, `Timeout`, `NotJson`).
+
+  **`helix::cli` is `#[doc(hidden)]`.** It stays public (the executable is another crate), and
+  its module doc, `lib.rs` and `embed`'s docs say a host must never call it, `cli::enter` above
+  all: entering makes the process the command line, whose environment is authority and code,
+  and `App::start` then refuses (`Refused::CommandLine`). The Risks table's "one module is
+  public" is therefore one documented module and one hidden one.
+
+- **The link: `host_link()`, a builtin, and `ui.app` takes it.** `ui.app` asks for the host's
+  link the way it asks for a window's: a new builtin, `host_link()`, answers `{link, model}`
+  on an embedded runtime's thread — a `localnet::Link` fed by `App`'s channel, given once —
+  and `missing` everywhere else, so every program the command line runs takes the path it took
+  before. Its requests carry `transport: "host"` (a window's still say `"window"`), so the
+  loop's guard skips the session for it as for a window, and answers the host's own route,
+  `GET /__host/model`, on the host's link and on nothing else. The subscription is the first
+  request `start` queues, so the first frame is the whole screen. `host_link` passes through
+  the tape (it is how the app is reached, not what it reads), is in the capability test's
+  harmless list (it reaches nothing but the host), has its docs entry, and makes the builtin
+  count 174. Alternatives decided against: a host link from `app_window` (it would need the
+  window flag set, and an app that never asked for a window would still have to), and a new
+  listener method (more surface than one builtin).
+
+- **`stop` is a closed link, and the loop ends at its wait.** Dropping `App`'s sender closes
+  the link; once the link holds nothing more, `wait` raises `the host stopped this app`
+  (`localnet::HOST_STOPPED`), so events sent before the stop are still handled, and the
+  program ends at a wait, never inside `update`. The runtime reads that error, when it asked
+  for the stop, as `Exit::Stopped`. Helix has no way to interrupt a running evaluation, so a
+  program that never waits again (a script, an `update` that never returns) is joined when it
+  ends; that is documented, not worked around. A window's link is unchanged: its closing ends
+  the process.
+
+- **Loading is `start`'s, running is the `Exit`'s.** The pipeline every way of running a
+  program shares (`run::run_entry`, which `run_file_capture_args` now calls) takes a `ready`
+  callback, called once the program is loaded, bound to its arguments, checked, folded and
+  compiled, just before the engine runs it. `start` waits for it, or for the pipeline's error
+  (`StartError::Program`, as the command line prints it). `Program::Source` loads through a
+  store of its own (`module::load_alone`): the one file in memory and the standard library
+  compiled in, and no filesystem at all, so not even the host's working directory is read as
+  code; a multi-file app is a `Program::File`.
+
+- **Authority (D4), each step-4 row.** `start` installs `Config::authority` through
+  `launch::start` before the thread exists. `capability::current()` answers
+  `Authority::none()` (enforce, nothing granted) when nothing is installed in any process but
+  the command line and the library's unit tests, so no path a host reaches is ever unconfined.
+  The ceiling cell holds `Option<Capabilities>`: an embedded runtime installs exactly what its
+  program declares, `None` included, after loading and before running
+  (`install_ceiling_exactly`), and a second app whose ceiling differs is
+  `StartError::Refused`. A refusal's message is the command line's word for word; its hint
+  names the host's grant (`Grants::none().read_files()` in `Config::authority`) instead of a
+  variable that is not read there. `listen` is refused in the gate, before any grant is read
+  (an embedded runtime has no listener, so no shard thread either). `read_int` is an error.
+  A `url` dependency is refused while the program loads, before a cache or the network is
+  asked; an app ships its dependencies by `path`. A `python` build runs one app in a process's
+  life (`Refused::PythonOnce`), since CPython's `__main__` is the process's.
+
+- **Output (D3).** A per-thread sink (`SINK`) on the runtime's thread sends `print`, `emit`,
+  `write`, `elog` and a `--help` answer to `Config::on_output`, in the pieces the command line
+  writes them, so one stream's pieces concatenated are the command line's stdout or stderr
+  (a test compares them). `print` is plain there: only the command line's stdout counts as a
+  terminal (`render.rs`).
+
+- **The black box (D6).** The tape's mode and its file come from one function,
+  `tape::record_path()`: `HELIX_RECORD` on the command line, `Config::record` (a per-thread
+  `RECORD`) on an embedded runtime. The rest of the tape is unchanged, so the session is the
+  same format and names its program the same way: the sources' hash (a `Program::Source` and
+  the same file on disk hash the same, since names are not hashed), the module count,
+  `Config::args` as its command line, the Helix version. A restored start records the restored
+  model as the session's `init`, so it replays.
+
+- **Panics.** The runtime thread's body is `catch_unwind`: a panic anywhere on it — a Helix bug,
+  or the host's own `on_frame`/`on_output`, which run on it inside the loop — ends the app with
+  `Exit::Panicked(message)`, releases the process for the next app, and never unwinds into
+  the host (ADR 0024). A panic before the program runs is `StartError::Panicked`. As step 3
+  measured, this needs the host's profile to unwind; the API docs, `docs/embedding.md` and this
+  ADR say so, and `tests/embed.rs` asserts its own build unwinds. Helix sets no panic hook.
+
+- **Lifecycle, from what the platforms deliver.** Android: an activity is told `onPause` and
+  `onStop` when it leaves the screen and `onSaveInstanceState` to keep state in a small
+  `Bundle`; a stopped app's process is cached, frozen by the cached-app freezer (Android 11+)
+  and killed by the low-memory killer when memory is short, **with no callback**; when the
+  person returns, a new process gets the saved `Bundle`. iOS: `sceneDidEnterBackground` (or
+  `applicationDidEnterBackground`) with a few seconds to finish, then suspension (no CPU at
+  all), then termination without notice; state is restored by the app at the next launch.
+  What both need from Helix is therefore two things, and both are in the API: **read the
+  model while it runs** (`App::model(timeout)`, answered on the loop between events, as hot
+  reload's `/__dev/model` answers, `ModelError::NotJson` for a model JSON cannot carry), and
+  **start from it in the next process** (`Config::restore`, adopted over `init` as hot reload
+  adopts a kept model: its fields over `init`'s, `init` if the view cannot draw it, logged).
+  **Pausing needs nothing:** an idle app sleeps in its wait, and the OS's freeze or suspension
+  stops the runtime's thread with the process. Deferred, each with its reason: telling the app
+  it went to the background (`ui.lifecycle(msg)` beside `ui.environment(msg)`, a std.ui and
+  frames.md addition no consumer needs yet: a host can stop and restore instead); a whole
+  screen on demand for a renderer that lost its tree (rust-mobile's tree lives in the process,
+  as long as the app does); several apps per process (D3).
+
+- **D7, shown.** `cargo build --lib --no-default-features --features mobile` builds `embed`,
+  and `tests/embed.rs` passes in that build and in the default one; CI's `mobile` job runs it
+  (`cargo test --profile gate --no-default-features --features mobile --test embed`). The
+  stopwatch test counts this process's sockets and child processes (Linux, `/proc`) before the
+  app starts and while it runs: no socket is opened and no process started — the app is
+  served over the link, and nothing in the embedded path spawns.
+
+- **The exit criterion, proven** by `tests/embed.rs`, which uses only `helix::embed` and runs
+  in a process that never entered the command line:
+  - `the_stopwatch_sends_through_embed_the_frames_the_sse_path_sends`: the nine events of the
+    SSE test, each one's frames awaited as that test awaits them; the stream equals
+    `tests/frames/stopwatch.frames.jsonl` byte for byte — the fixture `tests/cli.rs` requires
+    the SSE path to send on all three engines — and every frame passes `tests/frames/check.rs`.
+  - `an_app_granted_nothing_is_refused_read_text_http_get_and_run_by_name`: the three refusals,
+    caught and printed, are the command line's stdout under `HELIX_CAP=enforce` byte for byte;
+    uncaught, the `Exit::Failed` text is the command line's error line for line but the hint.
+  - `a_session_recorded_through_config_record_replays_with_helix_replay`: the session's start
+    entry has the command line's fields; `helix replay examples/apps/stopwatch.helix … --engines`
+    (the binary) exits 0 with "this is the program that was recorded", every screen identical,
+    and "3 engines agree".
+  - And beside them: one app at a time and the authority once; a panic in either callback is an
+    `Exit`, and the next app starts; load errors are `start`'s; output is the command line's;
+    no listener, no stdin, no fetch; the ceiling refused; a kept model restored.
+
+- **What rust-mobile does on its side** (step 5): link `helix` with `default-features = false,
+  features = ["mobile"]`, keep `panic = "unwind"` in the workspace profile it builds its native
+  library with, start the app with `App::start` (the app's text as `Program::Source`, the
+  grants its manifest declares, `record` where its black box goes), hand `on_frame`'s frames to
+  the renderer it already has (the same frames it reads from SSE today), post its events with
+  `send`, keep `App::model` in `onSaveInstanceState` and pass it back as `Config::restore`, and
+  delete the child process, its port and its token. Its JNI bridge stays in `crates/native`.
 
 ## Not doing
 
@@ -614,7 +778,7 @@ until they had rows.) Changed in this step: every environment, executable and ar
 
 | Risk | Mitigation |
 |---|---|
-| The library surface grows into a second language API to keep stable | one module, `helix::embed`, is public; everything else stays crate-private |
+| The library surface grows into a second language API to keep stable | one module, `helix::embed`, is the API; `helix::cli` is public only for the executable, `#[doc(hidden)]`, and documented as never for a host; everything else stays crate-private |
 | A host gets the authority default wrong | there is no default but `none`; the CLI's env-driven authority is not reachable from `embed` |
 | Process-wide state leaks between runs, or one run's tape reaches another | one app per process; the audit (D5) before step 4 |
 | The frame spec drifts from what the page script and the native renderer accept | the checker, the version and the fixture are one source, tested on every PR |

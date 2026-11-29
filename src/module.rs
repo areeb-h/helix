@@ -54,6 +54,10 @@ pub struct Loaded {
     /// It has to be the entry's specifically, not "any module's": an imported library
     /// declaring `fn main` must not become the program's entry point.
     pub entry_prefix: Option<String>,
+    /// The `[capabilities]` ceiling the governing manifest declares (`None`: no manifest, or
+    /// none declared). The command line installs it while loading (`project_context`); an
+    /// embedded runtime installs exactly this, refusing another (ADR 0069 D4).
+    pub ceiling: Option<crate::pkg::Capabilities>,
 }
 
 /// Resolve a (global) error line to the file it belongs to and the line within that
@@ -181,7 +185,7 @@ fn project_context(entry: &Path) -> Result<ProjectContext, String> {
     }
     let Some(near) = near else {
         // No manifest: the entry file's directory is the project root.
-        return Ok(ProjectContext { deps: BTreeMap::new(), root: entry_dir, from_manifest: false });
+        return Ok(ProjectContext { deps: BTreeMap::new(), root: entry_dir, from_manifest: false, ceiling: None });
     };
 
     // THE DECLARED AUTHORITY CEILING, INSTALLED FROM THE MANIFEST THAT GOVERNS THIS
@@ -198,10 +202,17 @@ fn project_context(entry: &Path) -> Result<ProjectContext, String> {
     // itself authority the program that imports it did not declare, which is the whole
     // point of a ceiling; the reverse — a dependency NARROWING the program — is a real
     // idea and a different feature (per-evaluation attenuation, ADR 0021).
-    if let Ok(Some(m)) = crate::pkg::Manifest::load(&near)
-        && let Some(caps) = m.capabilities.clone()
+    //
+    // An embedded runtime installs it later, exactly (`capability::install_ceiling_exactly`):
+    // a second app in one process must not run under the first's ceiling (ADR 0069 D4).
+    let ceiling = match crate::pkg::Manifest::load(&near) {
+        Ok(Some(m)) => m.capabilities.clone(),
+        _ => None,
+    };
+    if let Some(caps) = &ceiling
+        && !crate::launch::is_embedded()
     {
-        crate::capability::install_ceiling(caps);
+        crate::capability::install_ceiling(caps.clone());
     }
 
     // …then one further question: is this package a MEMBER of a workspace above it? If so
@@ -211,7 +222,7 @@ fn project_context(entry: &Path) -> Result<ProjectContext, String> {
 
     // Resolve, and (if locked) verify the sources still match `helix.lock`.
     let dirs = crate::pkg::resolve_for_run(&root).map_err(manifest_err)?;
-    Ok(ProjectContext { deps: dirs, root, from_manifest: true })
+    Ok(ProjectContext { deps: dirs, root, from_manifest: true, ceiling })
 }
 
 /// Render a manifest failure the way `project_context`'s caller expects.
@@ -303,6 +314,8 @@ struct ProjectContext {
     /// True when a `helix.toml` in `root` set it; false when `root` is just the entry
     /// file's own directory because no manifest was found above it.
     from_manifest: bool,
+    /// The governing manifest's `[capabilities]`, if it declares any.
+    ceiling: Option<crate::pkg::Capabilities>,
 }
 
 /// Build the relative file path an import resolves to: `import a.b.c` → `a/b/c.helix`.
@@ -387,7 +400,7 @@ pub fn load(entry: &Path) -> Result<Loaded, String> {
 
 /// Load a program, keeping the structure of a failure (`helix check --json`).
 pub fn load_diag(entry: &Path) -> Result<Loaded, Diag> {
-    let ProjectContext { deps, root: project_root, from_manifest } = project_context(entry)?;
+    let ProjectContext { deps, root: project_root, from_manifest, ceiling } = project_context(entry)?;
     // Resolution order for an import: the importing file's own directory (local siblings),
     // then the project root, then the stdlib / `HELIX_PATH` search roots, and last the
     // standard library compiled into this binary (`EMBED_ROOT`).
@@ -412,6 +425,25 @@ pub fn load_diag(entry: &Path) -> Result<Loaded, Diag> {
             entry.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "main.helix".into())
         });
     loader.load_file(entry, entry_key, true)?;
+    let mut loaded = assemble(loader)?;
+    loaded.ceiling = ceiling;
+    Ok(loaded)
+}
+
+/// Load a program a host handed over as text (`helix::embed::Program::Source`, ADR 0069 D3):
+/// `name` is what its errors call it, and it can import the standard library compiled in and
+/// nothing else. It has no directory, so no file anywhere is read as code — not the host's
+/// working directory, not a `std/` beside its executable — and no manifest, so no ceiling and
+/// no dependencies. A multi-file app is a `Program::File`.
+pub fn load_alone(code: &str, name: &str) -> Result<Loaded, Diag> {
+    let entry = normalize(Path::new(name));
+    let mut loader = Loader {
+        roots: vec![PathBuf::from(EMBED_ROOT)],
+        project_root: PathBuf::new(),
+        store: Store::Alone(entry.clone(), code.to_string()),
+        ..Loader::default()
+    };
+    loader.load_file(&entry, name.to_string(), true)?;
     assemble(loader)
 }
 
@@ -470,6 +502,7 @@ fn assemble(loader: Loader) -> Result<Loaded, Diag> {
             spans: vec![span],
             multi_module: false,
             entry_prefix: None,
+            ceiling: None,
         });
     }
     // Modules are in post-order (each dependency before the module that imports it,
@@ -498,7 +531,7 @@ fn assemble(loader: Loader) -> Result<Loaded, Diag> {
     // Post-order: dependencies first, ENTRY LAST — the same ordering the loop above
     // relies on for define-before-use.
     let entry_prefix = Some(format!("m{}", loader.modules.len() - 1));
-    Ok(Loaded { stmts: out, spans, multi_module: true, entry_prefix })
+    Ok(Loaded { stmts: out, spans, multi_module: true, entry_prefix, ceiling: None })
 }
 
 struct Module {
@@ -540,6 +573,9 @@ enum Store {
     /// given, as if it were a file in the current directory, so its imports resolve as that
     /// file's would.
     Overlay(PathBuf, String),
+    /// One file in memory and the standard library compiled in, and NO filesystem: a program
+    /// an embedding host handed over as text (`load_alone`).
+    Alone(PathBuf, String),
 }
 
 /// Resolve `.` and `..` lexically. An archive has no symlinks and no working directory,
@@ -593,8 +629,9 @@ fn embedded(p: &Path) -> Option<&'static str> {
 impl Store {
     fn is_file(&self, p: &Path) -> bool {
         match self {
-            Store::Overlay(at, _) if normalize(p) == *at => true,
-            Store::Fs | Store::Overlay(..) if p.starts_with(EMBED_ROOT) => embedded(p).is_some(),
+            Store::Overlay(at, _) | Store::Alone(at, _) if normalize(p) == *at => true,
+            Store::Fs | Store::Overlay(..) | Store::Alone(..) if p.starts_with(EMBED_ROOT) => embedded(p).is_some(),
+            Store::Alone(..) => false,
             Store::Fs | Store::Overlay(..) => p.is_file(),
             Store::Archive(m) => m.contains_key(&normalize(p)),
         }
@@ -602,8 +639,9 @@ impl Store {
 
     fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf> {
         match self {
-            Store::Overlay(at, _) if normalize(p) == *at => Ok(at.clone()),
-            Store::Fs | Store::Overlay(..) if p.starts_with(EMBED_ROOT) => Ok(normalize(p)),
+            Store::Overlay(at, _) | Store::Alone(at, _) if normalize(p) == *at => Ok(at.clone()),
+            Store::Fs | Store::Overlay(..) | Store::Alone(..) if p.starts_with(EMBED_ROOT) => Ok(normalize(p)),
+            Store::Alone(..) => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "a program handed over as text reads no file")),
             Store::Fs | Store::Overlay(..) => p.canonicalize(),
             Store::Archive(_) => Ok(normalize(p)),
         }
@@ -611,11 +649,12 @@ impl Store {
 
     fn read_to_string(&self, p: &Path) -> std::io::Result<String> {
         match self {
-            Store::Overlay(at, src) if normalize(p) == *at => Ok(src.clone()),
-            Store::Fs | Store::Overlay(..) if p.starts_with(EMBED_ROOT) => embedded(p).map(str::to_string).ok_or_else(|| {
+            Store::Overlay(at, src) | Store::Alone(at, src) if normalize(p) == *at => Ok(src.clone()),
+            Store::Fs | Store::Overlay(..) | Store::Alone(..) if p.starts_with(EMBED_ROOT) => embedded(p).map(str::to_string).ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "not in Helix's built-in standard library")
             }),
             Store::Fs | Store::Overlay(..) => std::fs::read_to_string(p),
+            Store::Alone(..) => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "a program handed over as text reads no file")),
             Store::Archive(m) => m.get(&normalize(p)).cloned().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "not in this program's archive")
             }),

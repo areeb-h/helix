@@ -7,24 +7,31 @@
 //! it (ADR 0069 D2): it owns the process — the global allocator, the panic hook, the SIGPIPE
 //! disposition, the size of rayon's pool — and the command line, and calls the commands here.
 //!
-//! # The public surface, which is NOT a stable API
+//! # The public surface
 //!
-//! One module is public: [`cli`], the commands of the `helix` command line, each a function
-//! of the arguments `helix` was given that returns the process's exit code. It is public
-//! because the executable is another crate, and for no other reason: it is not an embedding
-//! API, it may change in any release, and a host embedding Helix must not build on it. The
-//! embedding API is ADR 0069 step 4 (`helix::embed`), and it does not exist yet.
+//! [`embed`] is the library's API: how a host — a native shell on Android or iOS, or any Rust
+//! program — runs one Helix app in its own process, with frames out and events in, the
+//! authority it grants and nothing else, and the black box (ADR 0069 D3, D4, D6, D7). Its
+//! guide is `docs/embedding.md`.
+//!
+//! `cli` is public too, and hidden from the documentation: the commands of the `helix`
+//! command line, each a function of the arguments `helix` was given that returns the process's
+//! exit code. It is public because the executable is another crate, and for no other reason: it
+//! is not an API, it may change in any release, and **a host must never call it** — least of
+//! all `cli::enter`, which makes the process the command line, whose environment is read as
+//! authority and code, and in which no embedded app can start.
 //!
 //! Every other module is private to the crate (a `mod` at the crate root is `pub(crate)`),
-//! so the interpreter's internals are not a contract.
+//! so the interpreter's internals are not a contract, and no signature of [`embed`] names one.
 //!
 //! A library sets nothing process-wide that a host chooses for itself: no global allocator
 //! (the executable installs mimalloc; a host picks its own), no panic hook, no signal
 //! disposition, no thread-pool size. Nor does it read the process it runs in: its environment,
 //! its executable's path and its arguments reach Helix only when the executable hands them over
-//! with [`cli::enter`], so a host's are never read as authority, as code or as a place to write
+//! with `cli::enter`, so a host's are never read as authority, as code or as a place to write
 //! (ADR 0069 D4, `src/launch.rs`).
 
+#[doc(hidden)]
 pub mod cli;
 mod align;
 mod ast;
@@ -148,6 +155,7 @@ mod style;
 mod style_palette;
 mod devwatch;
 mod desktop;
+pub mod embed;
 mod strfmt;
 mod suggest;
 mod symbol;
