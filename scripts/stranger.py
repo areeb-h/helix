@@ -63,6 +63,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASELINE = os.path.join(REPO, "scripts", "stranger-baseline.json")
@@ -437,6 +438,14 @@ CSV_USES = [
 ]
 
 
+def lit(path):
+    """`path` inside a Helix string literal: a Windows path's backslashes are escapes there,
+    and a brace would start an interpolation. The identity on a Unix path."""
+    for ch in '\\"{}':
+        path = path.replace(ch, "\\" + ch)
+    return path
+
+
 def csv_programs(datadir):
     out = []
     for cname, blob in CSVS:
@@ -444,24 +453,25 @@ def csv_programs(datadir):
         with open(path, "wb") as fh:
             fh.write(blob)
         for uname, use in CSV_USES:
-            body = 'd = read_csv("%s")\n%s\n' % (path, use)
+            body = 'd = read_csv("%s")\n%s\n' % (lit(path), use)
             out.append(("csv/%s/%s" % (cname, uname), body.encode()))
     # A frame is not the only thing a file becomes.
     for cname, _ in CSVS:
         path = os.path.join(datadir, "%s.csv" % cname)
-        out.append(("file/%s/read_text" % cname, ('print(read_text("%s"))\n' % path).encode()))
-        out.append(("file/%s/read_json" % cname, ('print(read_json("%s"))\n' % path).encode()))
-        out.append(("file/%s/read_parquet" % cname, ('print(read_parquet("%s"))\n' % path).encode()))
-        out.append(("file/%s/read_fasta" % cname, ('print(read_fasta("%s"))\n' % path).encode()))
+        out.append(("file/%s/read_text" % cname, ('print(read_text("%s"))\n' % lit(path)).encode()))
+        out.append(("file/%s/read_json" % cname, ('print(read_json("%s"))\n' % lit(path)).encode()))
+        out.append(("file/%s/read_parquet" % cname, ('print(read_parquet("%s"))\n' % lit(path)).encode()))
+        out.append(("file/%s/read_fasta" % cname, ('print(read_fasta("%s"))\n' % lit(path)).encode()))
     # Paths that are not files at all.
     for pname, p in [
         ("missing", os.path.join(datadir, "does-not-exist.csv")),
         ("dir", datadir),
         ("empty-str", ""),
-        ("dev-null", "/dev/null"),
+        # The platform's null device: `/dev/null`, or `nul` on Windows.
+        ("dev-null", os.devnull),
     ]:
-        out.append(("path/%s/read_csv" % pname, ('print(read_csv("%s"))\n' % p).encode()))
-        out.append(("path/%s/read_text" % pname, ('print(read_text("%s"))\n' % p).encode()))
+        out.append(("path/%s/read_csv" % pname, ('print(read_csv("%s"))\n' % lit(p)).encode()))
+        out.append(("path/%s/read_text" % pname, ('print(read_text("%s"))\n' % lit(p)).encode()))
     return out
 
 
@@ -633,7 +643,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--bin", default=os.path.join(REPO, "target", "gate", "helix"))
     ap.add_argument("--jobs", type=int, default=min(8, (os.cpu_count() or 4)))
-    ap.add_argument("--sandbox", default="/tmp/helix-stranger")
+    ap.add_argument("--sandbox", default=os.path.join(tempfile.gettempdir(), "helix-stranger"))
     ap.add_argument("--filter", default=None, help="only run programs whose name contains this")
     ap.add_argument("--list", action="store_true", help="print the corpus and exit")
     ap.add_argument("--bless", action="store_true", help="rewrite the oracle-4 baseline")

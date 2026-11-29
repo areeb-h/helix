@@ -25,10 +25,13 @@ a reduce, a tail loop, a mixed-parameter function, or none of them.
 
 Exit status is non-zero if anything is found, so this can gate.
 """
-import io, itertools, os, subprocess, sys
+import io, itertools, os, subprocess, sys, tempfile
 
 HELIX = sys.argv[1] if len(sys.argv) > 1 else "target/release/helix"
-PROG = "/tmp/helix_opfuzz.helix"
+# The system's temporary directory, not a literal `/tmp`: this also runs on Windows (the
+# `jit-platforms` CI job), where there is no such path. The process id keeps two runs on
+# one machine from overwriting each other's program.
+PROG = os.path.join(tempfile.gettempdir(), "helix_opfuzz_%d.helix" % os.getpid())
 
 OPERANDS = ["3", "0", "-1", "-3", "64", "63", "-9223372036854775808", "9223372036854775807"]
 OPS = ["%", "//", "<<", ">>", "/", "*", "+", "-", "&", "|", "^"]
@@ -84,6 +87,10 @@ def main():
         print("   %s  `%s`  operand %s" % (shape, op, r))
         for k, v in outs.items():
             print("        %-3s %s" % (k, v))
+    try:
+        os.remove(PROG)
+    except OSError:
+        pass
     return 1 if (aborts or diverge) else 0
 
 

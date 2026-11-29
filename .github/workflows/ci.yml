@@ -10,8 +10,9 @@ name: ci
 # the two ever disagree, the local gate is the one people actually run, so this file
 # follows it.
 #
-# ALL NINE JOBS BLOCK (`ui` drives the app gallery in Chromium; `desktop`, a native window;
-# `mobile` holds the phone build to std.ui parity and an Android size budget). Three
+# ALL TEN JOBS BLOCK (`ui` drives the app gallery in Chromium; `desktop`, a native window;
+# `mobile` holds the phone build to std.ui parity and an Android size budget;
+# `jit-platforms` runs the JIT on every released target). Three
 # shipped advisory — clippy on 9 warnings, MSRV unverified, `cargo audit` on 6 advisories
 # — each with a written condition for promotion, because asserting an unchecked claim as
 # a gate is how a badge starts lying. Those conditions have been met: the clippy warnings
@@ -225,6 +226,189 @@ jobs:
       # longer say no, is caught on the PR rather than in the next paid run.
       - name: Agent benchmark checks (selftest, no agent)
         run: python3 scripts/agentbench.py --bin ./target/gate/helix --selftest
+
+  # THE JIT ON EVERY RELEASED TARGET, ON REAL HARDWARE. Until this job the JIT generated
+  # native code on x86-64 Linux only: the VM calls generated code through an `extern "C"`
+  # function type, and the code was built with the System V convention whatever the
+  # target, so everywhere else it had to be off (docs/audit.md item 6). It is on now for
+  # every target release.yml ships — five architectures and systems, and the static musl
+  # build of x86-64 Linux — each of which has a leg here, because none of what makes that
+  # sound can be checked from one machine: the calling convention, how the system maps
+  # executable memory, how a static binary resolves a symbol, and what the CPU does with a
+  # NaN are all properties of the platform.
+  #
+  # ORDER MATTERS. Falling off the JIT is silent — same answers, slower — so every parity
+  # check below passes on a platform where the JIT never produced an instruction. That is
+  # this project's recurring failure (a gate that cannot fail: `dfcheck.sh`, the 28
+  # `native-df` tests, `vmparity.sh`'s exit status), so the FIRST check after the build is
+  # `jitlive.py`: it fails unless `jit-explain` reports native code for known kernels on
+  # this runner, and its `--selftest` proves that by running the same check with the JIT
+  # switched off and requiring a failure. Only then do the three-engine checks mean
+  # "native code agrees with the interpreter here".
+  #
+  # NO STEP IS SKIPPED ON A LEG WITHOUT ITS REASON BESIDE IT, and none of the reasons is
+  # "the JIT is not checked there". The `if:` conditions below are: the hardened-runtime
+  # signature (macOS only exists there), the kernel's write-then-execute switch (Linux only),
+  # and `vmparity.sh` (bash and /tmp; on Windows `engineparity.py` asks the same of every
+  # example, and names the one that cannot run there).
+  #
+  # RUNNERS. `ubuntu-latest` is the control: x86-64 Linux, where the JIT has always run, so
+  # a failure on every leg including this one is the scripts and a failure on the others
+  # is the platform. `macos-15-intel` is the last Intel macOS image GitHub hosts (macos-13
+  # is retired; this one is scheduled to go in 2027) — when it does, x86-64 macOS loses its
+  # leg and the release job's cross-built binary for it is unverified again; say so in
+  # docs/testing.md rather than deleting the row quietly. `macos-latest` is Apple Silicon.
+  # The musl leg builds the static binary release.yml ships (`build-musl`): there the JIT
+  # cannot find a function in the process by name, so anything it needs and Helix did not
+  # register (the rounding libcalls, say) is a panic only this leg can see.
+  #
+  # Default features and one build per leg: no Polars, no Postgres — neither touches the
+  # JIT, and Polars alone would double the build.
+  jit-platforms:
+    name: JIT on ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      # One platform failing says nothing about the others; let each finish and report.
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "Linux x86-64 (control)",   os: ubuntu-latest,    exe: "",     target: "" }
+          - { name: "Linux x86-64 static musl", os: ubuntu-latest,    exe: "",     target: x86_64-unknown-linux-musl }
+          - { name: "Linux arm64",              os: ubuntu-24.04-arm, exe: "",     target: "" }
+          - { name: "macOS arm64",              os: macos-latest,     exe: "",     target: "" }
+          - { name: "macOS x86-64",             os: macos-15-intel,   exe: "",     target: "" }
+          - { name: "Windows x86-64",           os: windows-latest,   exe: ".exe", target: "" }
+    # Git Bash on Windows, so one script text runs on every leg.
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Empty for the runner's own target; set, cargo builds for it and puts it under its name.
+      TARGET: ${{ matrix.target }}
+      BIN: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}gate/helix${{ matrix.exe }}
+    steps:
+      # Git for Windows rewrites LF to CRLF on checkout by default. The programs under test
+      # should be the bytes that are committed, on every leg.
+      - name: Check files out with the line ends they were committed with
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust (the version in rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          if [ -n "$TARGET" ]; then rustup target add "$TARGET"; fi
+      - name: Install the musl C toolchain (the C in the tree, as release.yml builds it)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: helix-jit-${{ matrix.os }}-${{ matrix.target }}
+      # `python3` is the Microsoft Store stub on a Windows runner; `python` is the real one.
+      - name: Pick the Python
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then echo "PY=python" >> "$GITHUB_ENV"; else echo "PY=python3" >> "$GITHUB_ENV"; fi
+      - name: Build the binary
+        run: cargo build --profile gate --bin helix ${TARGET:+--target "$TARGET"}
+      - name: What this leg is
+        run: |
+          uname -a
+          "$BIN" version
+      # The musl leg is only worth its minutes if the binary really is static.
+      - name: The static build is static
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          file "$BIN"
+          out="$(ldd "$BIN" 2>&1 || true)"
+          case "$out" in
+            *"not a dynamic executable"*|*"statically linked"*) echo "static: ok" ;;
+            *) echo "musl build is NOT static:" >&2; echo "$out" >&2; exit 1 ;;
+          esac
+      # THE GATE THAT MAKES THE REST MEAN ANYTHING: native code is generated here, or fail.
+      - name: Native code is generated on this platform (and the check can fail)
+        run: |
+          "$PY" scripts/jitlive.py --bin "$BIN" --selftest
+          "$PY" scripts/jitlive.py --bin "$BIN"
+      # The JIT's own tests: every runner type in jit/ffi.rs against generated code
+      # (`runner_types_match_on_this_target`), the differential fuzzers, the kernels' edge
+      # cases. They assert the JIT ENGAGED, so they too fail where it is off. A filter that
+      # matches nothing passes, so the tests this job exists for are then required BY NAME
+      # in the log: moving them (to the library, say) fails the step instead of emptying it.
+      - name: JIT and VM unit tests (differential fuzzers, runner types)
+        run: |
+          cargo test --profile gate --lib ${TARGET:+--target "$TARGET"} -- vm::tests:: jit:: jitexplain:: simd:: pathshow:: 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          for t in runner_types_match_on_this_target \
+                   the_diagnostic_line_shows_the_path_a_person_would_type \
+                   the_jit_backend_is_ready_exactly_where_the_target_is_supported \
+                   generated_code_uses_this_targets_c_convention \
+                   the_target_gate_and_the_convention_table_name_the_same_targets \
+                   a_backend_that_cannot_compile_is_not_a_declined_shape; do
+            grep -qE "^test .*::$t \.\.\. .*ok" "$RUNNER_TEMP/unit.log" || { echo "FAIL: \`$t\` did not run and pass"; exit 1; }
+          done
+          if [ "$(uname -m)" = "x86_64" ] || [ "$(uname -m)" = "amd64" ]; then
+            grep -qE "^test .*::rounders_agree_without_sse41 \.\.\. .*ok" "$RUNNER_TEMP/unit.log" || { echo "FAIL: rounders_agree_without_sse41 did not run"; exit 1; }
+          fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            grep -qE "^test .*::a_canonical_path_on_windows_is_shown_without_the_prefix \.\.\. .*ok" "$RUNNER_TEMP/unit.log" || { echo "FAIL: a_canonical_path_on_windows_is_shown_without_the_prefix did not run"; exit 1; }
+          fi
+      # The tests that drive the binary, on every leg (Windows included: the two tests in
+      # tests/cli.rs that make symbolic links are `cfg(unix)`, so the file builds there), and
+      # required by name for the same reason as above. `paths_are_shown` (and `pathshow::` in
+      # the unit tests) ride along because this job is the only one that runs on Windows,
+      # where a canonical path is verbatim (`\\?\C:\…`) and must not be what an error shows.
+      - name: JIT tests through the binary
+        run: |
+          cargo test --profile gate ${TARGET:+--target "$TARGET"} --test cli -- jit paths_are_shown 2>&1 | tee "$RUNNER_TEMP/cli.log"
+          for t in jit_explain_reports_which_kernels_compiled jit_explain_lists_any_and_all_sites paths_are_shown_as_a_person_would_type_them; do
+            grep -qE "^test $t \.\.\. .*ok" "$RUNNER_TEMP/cli.log" || { echo "FAIL: \`$t\` did not run and pass"; exit 1; }
+          done
+      # Every example and every pinned corpus program, on the JIT, the VM and the
+      # tree-walker: exit status, stdout and stderr byte-identical; every corpus program
+      # printing exactly its `.expected` golden; and every example SUCCEEDING, except any
+      # that `ALLOWED_TO_FAIL` in the script names for this platform with its reason (none).
+      - name: Three-engine parity (examples and corpus)
+        run: |
+          "$PY" scripts/engineparity.py --selftest
+          "$PY" scripts/engineparity.py --bin "$BIN" examples/language examples/numerics examples/dataframes examples/statistics examples/bio tests/corpus
+      # ...and where bash and /tmp exist, the gate's own script as well (it is what the
+      # `test` job and scripts/gate.sh run), so this job and the gate cannot drift apart.
+      - name: Example parity, every example succeeding (scripts/vmparity.sh)
+        if: runner.os != 'Windows'
+        run: bash scripts/vmparity.sh
+      # Operators against their guards — zero and negative divisors, i64::MIN, shift counts
+      # at and past 63 — in every compiled shape, on all three engines. The division and
+      # shift instructions behind those guards are the ones that differ between x86-64
+      # and AArch64 when a guard is missing.
+      - name: Operator fuzz (no abort, engines agree)
+        run: |
+          "$PY" scripts/opfuzz.py "$BIN"
+      - name: Deep values (never-abort / engines-agree / in-time / as-expected)
+        run: |
+          "$PY" scripts/deepvalues.py --bin "$BIN" --selftest
+          "$PY" scripts/deepvalues.py --bin "$BIN"
+      # A SIGNED APP. `helix build --app` makes a bundle for the user to sign, and a signature
+      # with the hardened runtime (which notarization requires) forbids unsigned executable
+      # memory unless an entitlement allows it — one Helix does not put in the bundle's
+      # entitlements file, because it weakens the protection the runtime is there to give.
+      # So in such an app the JIT must decline and the VM must run everything; what it must
+      # never do is crash. This signs the binary that way (ad hoc) and requires exactly
+      # that: live or cleanly refused, the same answer on all three engines either way.
+      - name: Hardened runtime (macOS) — the JIT works or declines, never crashes
+        if: runner.os == 'macOS'
+        run: |
+          cp "$BIN" "$RUNNER_TEMP/helix-hardened"
+          codesign --force --sign - --options runtime "$RUNNER_TEMP/helix-hardened"
+          # The signature must really carry the runtime flag, or the rest checks nothing.
+          codesign --display --verbose=2 "$RUNNER_TEMP/helix-hardened" 2>&1 | tee /dev/stderr | grep -E "flags=.*runtime"
+          "$PY" scripts/jitlive.py --bin "$RUNNER_TEMP/helix-hardened" --allow-refused
+          "$PY" scripts/opfuzz.py "$RUNNER_TEMP/helix-hardened"
+      # The same refusal, made certain, on Linux: the kernel is told to deny turning a
+      # writable page executable (PR_SET_MDWE) before each run of the binary, which is what
+      # SELinux `execmem` and systemd's MemoryDenyWriteExecute do to a service. Here the JIT
+      # MUST decline — "live" fails the step, because then nothing about a refusal was checked.
+      - name: Executable memory refused (Linux) — the JIT declines, never crashes
+        if: runner.os == 'Linux'
+        run: |
+          "$PY" scripts/jitlive.py --bin "$BIN" --simulate-refusal
 
   # The project's stated minimum supported Rust version must actually compile, or the
   # claim in Cargo.toml is decoration. Check only — the suite runs on stable above.

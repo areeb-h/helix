@@ -1,7 +1,8 @@
 # Performance roadmap
 
 > **Status dateline 2026-09-01 (v0.9.0).** Track B is landed: the Cranelift JIT is the
-> shipped tier (cargo feature `jit`, on by default since v0.4.0; x86-64 Linux;
+> shipped tier (cargo feature `jit`, on by default since v0.4.0; x86-64 Linux at this
+> dateline, every released target since 2026-11;
 > bytecode identical with or without it). Current cross-language numbers live in
 > [`bench/kernels/RESULTS.md`](../bench/kernels/RESULTS.md), not in the tables
 > below. **Helix's own DataFrame engine is now the default** (ADR 0033 Stage 4) and
@@ -218,7 +219,7 @@ The Cranelift tier compiles each to a native `extern "C" fn(i64,i64,i64)->i64`
 register loop (reusing `gen_value`). The VM takes the native path **only when start,
 end, and init are all `Int` within the 100M cap**; otherwise it falls through to the
 *unchanged* bytecode loop, so floats, over-cap ranges (which must error), and
-non-x86 or `HELIX_NOJIT` builds all retain the oracle-matched path. The compiler is
+targets without native code or `HELIX_NOJIT` runs all retain the oracle-matched path. The compiler is
 the **single source of truth**: it determines eligibility and hands the request list
 to `jit::build`, with no two-pass coupling.
 

@@ -656,16 +656,11 @@ pub fn cli_jit_explain(args: &[String]) -> ExitCode {
             )
         };
         // Three states, kept apart so the report never blames a shape for something
-        // else: the switch, an absent codegen backend, and a real per-site refusal.
-        // `jit.is_some()` alone conflates all three — and would have told every reader
-        // on aarch64 or macOS that their loops are shaped wrong.
-        let engine = if !cfg!(feature = "jit") || nojit {
-            jitexplain::Engine::Off
-        } else if jit.is_none() {
-            jitexplain::Engine::NothingBuilt
-        } else {
-            jitexplain::Engine::Live
-        };
+        // else: the switch, a backend that cannot produce native code here (the target,
+        // or an operating system that refused executable memory), and a real per-site
+        // refusal. `jit.is_some()` alone conflates all three. Asked AFTER the build,
+        // because a refusal of executable memory is only known once it has been tried.
+        let engine = jitexplain::Engine::of(nojit, jit.is_some());
         let sites = jitexplain::sites(&prog, jit.as_ref());
         // Whole compiled functions are a SECOND family, invisible to a `TryJit*` walk.
         let fns = jitexplain::functions(&prog, jit.as_ref());
@@ -2481,7 +2476,7 @@ fn run_embedded(emb: bundle::Embedded) -> ExitCode {
 fn diag_json(severity: &str, file: &str, d: &module::Diag) -> serde_json::Value {
     let mut v = serde_json::json!({
         "severity": severity,
-        "file": d.filename.clone().unwrap_or_else(|| file.to_string()),
+        "file": d.filename.as_deref().map(|f| crate::pathshow::shown_str(f).into_owned()).unwrap_or_else(|| file.to_string()),
         "rendered": d.rendered,
     });
     if let Some(e) = &d.err {
@@ -2591,7 +2586,6 @@ fn lint_units(
     shown: &str,
     seen: &mut std::collections::HashSet<String>,
 ) -> Vec<(String, String)> {
-    let cwd = std::env::current_dir().ok();
     // The loader emits spans in post-order with the entry LAST (see `load_diag`), which
     // is also the order a reader wants: a library's notes before the file that imports it.
     let entry = loaded.spans.len().saturating_sub(1);
@@ -2609,13 +2603,7 @@ fn lint_units(
         let name = if i == entry {
             shown.to_string()
         } else {
-            match &cwd {
-                Some(c) => std::path::Path::new(&sp.filename)
-                    .strip_prefix(c)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| sp.filename.clone()),
-                None => sp.filename.clone(),
-            }
+            crate::pathshow::shown_under_cwd(&sp.filename)
         };
         out.push((name, sp.source.clone()));
     }

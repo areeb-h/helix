@@ -48,7 +48,44 @@ JIT-generated machine code is inherently unsafe, so it is confined to typed runn
 functions guarded by the VM's runtime representation check, so the native ABI contract
 (`extern "C" fn(*const i64, …)`) always holds. Those calls deal in packed `i64`/`f64`
 buffers — no heap graph, no `Rc` — so they add **no leak surface**, and the JIT's owning
-module outlives every call. The parser, type checker, interpreter and value model contain
+module outlives every call.
+
+**What "the ABI contract holds" rests on, per platform** (2026-11-26, when the JIT stopped
+being x86-64-Linux-only; the counts above did not change — no `unsafe` was added):
+
+- *The type.* Each runner transmutes a code pointer to an `extern "C" fn` type, and the code
+  behind it is generated with the target's C calling convention (`codegen::c_abi`), which
+  is what `extern "C"` names on that target. `make_module` compares Cranelift's choice
+  with a per-target table written independently of it (`extern_c_call_conv`) and declines
+  on a mismatch, so a change in Cranelift or target-lexicon cannot silently become
+  undefined behaviour. A type that is merely *compatible* on one platform is not enough:
+  System V passes integers and floats in separate register sequences, Windows x64 by
+  position with a stack beyond the fourth, so each type matches its signature parameter
+  for parameter, and `runner_types_match_on_this_target` checks every one of them against
+  generated code on each platform CI runs.
+- *Executable memory.* cranelift-jit maps code pages read-write, writes and relocates the
+  code, then changes them to read-execute and never writes them again. On Linux and macOS
+  the pages are never executable before that change. On Windows its allocator (memmap2)
+  creates the mapping with execute permission and reduces it to read-write in the next
+  system call, before a byte of code is written, so there is an instant in which empty
+  pages are writable and executable; Windows permits that, and nothing an attacker could
+  write in that instant could not also be written during the read-write phase that every
+  JIT of this design has. Stating it anyway: a stricter provider (reserve no-access, then
+  read-write, then read-execute) is possible and is not what ships.
+- *A system that says no.* If the operating system refuses to make the pages executable,
+  `build` returns nothing and the VM runs everything. Helix requests no exemption: the
+  entitlements file `helix build --app` writes for macOS has neither
+  `com.apple.security.cs.allow-jit` nor `allow-unsigned-executable-memory`, so a
+  hardened-runtime app has no JIT rather than a weaker runtime.
+- *Faults.* Generated code contains no reachable trap: divisions and shifts are guarded,
+  conversions saturate, and every load and store is inside a buffer the VM sized and
+  bounds-checked before the call. Frames larger than a page probe each page on the way
+  down (`enable_probestack`), so a large frame cannot step over the stack's guard page.
+  No unwind tables are registered for generated code, on any platform: nothing unwinds
+  through it (the host functions it calls are `extern "C"`, where a panic aborts), and a
+  fault inside it ends the process rather than being caught.
+
+The parser, type checker, interpreter and value model contain
 no `unsafe`,
 `forget`, `leak`, `into_raw`, and `ManuallyDrop`.
 

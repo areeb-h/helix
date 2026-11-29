@@ -8566,3 +8566,174 @@ fn dd(i: Int, d: Int, acc: Float) = if i >= 1 then acc else dd(i + 1, d, acc + t
         assert_eq!(run_vm("{...{k: 2}, ...{\"k\": 1}}.k").as_deref(), Ok("1"));
         assert!(run_vm("a = {x: 1}\n{...a, ...[1]}").unwrap_err().contains("needs a record"));
     }
+
+    /// The CLI's own pipeline — check, fold, receiver rewrite, typed compile — with or
+    /// without the JIT, so what a test sees is what `helix file.helix` runs. The untyped
+    /// `run_vm_jit` above skips the fold, and a fold decides whether a call exists at all.
+    fn run_as_the_cli_does(src: &str, with_jit: bool) -> Result<String, String> {
+        let toks = lexer::lex(src).map_err(|e| e.message.clone())?;
+        let mut ast = parser::parse(toks).map_err(|e| e.message.clone())?;
+        let mut types = crate::types::check(&ast).map_err(|e| format!("typecheck: {}", e.message))?;
+        crate::fold::fold_program(&mut ast, &mut types).map_err(|e| e.message.clone())?;
+        crate::ufcs::resolve_by_type(&mut ast, &types);
+        let mut prog = bytecode::compile_with_types(&ast, Some(types))
+            .map_err(|_| String::from("unsupported by the bytecode compiler"))?;
+        if matches!(prog.funcs[0].code.last(), Some(Op::Pop)) {
+            prog.funcs[0].code.pop();
+            prog.funcs[0].pos.pop();
+        }
+        let jit = if with_jit {
+            crate::jit::build(
+                &ast,
+                &prog.reduce_loops,
+                &prog.map_kernels,
+                &prog.filter_kernels,
+                &prog.search_kernels,
+                &prog.fused_kernels,
+                &prog.scan_loops,
+            )
+        } else {
+            None
+        };
+        match exec(&prog, jit.as_ref()) {
+            Ok(mut s) => Ok(format!("{}", s.pop().unwrap_or(Value::Unit))),
+            Err(e) => Err(e.message),
+        }
+    }
+
+    /// Every runner in `jit/ffi.rs` carries real arguments to real generated code ON THIS
+    /// TARGET and brings back the interpreter's answer.
+    ///
+    /// The runners transmute a code pointer to an `extern "C"` type. That is sound only if the
+    /// type is the generated code's signature exactly — parameter for parameter, in order and
+    /// in class — and whether a near-miss shows depends on the platform: System V passes
+    /// integers and floats in separate register sequences, so two types that differ only in
+    /// where an `f64` stands receive identical arguments on Linux and DIFFERENT ones on
+    /// Windows x64, which assigns its four register slots by position and passes a fifth
+    /// argument on the stack. "It works on Linux" was the whole of the evidence while the JIT
+    /// ran only there; this is the check that runs wherever the JIT does.
+    ///
+    /// The programs are `tests/corpus/jit_runner_abi.helix` — one per runner, each giving
+    /// every argument a different value and using it asymmetrically, so a swapped, missing or
+    /// mis-classed one changes the answer, with the tree-walker (which never touches generated
+    /// code) as the oracle. Being a corpus program, the same file is also pinned to a golden
+    /// and run on three engines by the CLI wherever the binary is. What this test adds is the
+    /// proof that those programs reach what they claim to: the runners that actually ran are
+    /// compared with `ffi::RUNNERS`, and one that nothing reached fails by name — so a runner
+    /// cannot be added, or a program quietly stop engaging, without this saying so.
+    #[test]
+    fn runner_types_match_on_this_target() {
+        if crate::jit::backend() == crate::jit::Backend::FeatureOff || !crate::jit::target_supported() {
+            return; // no native code in this build or on this target: no runner to check
+        }
+        let file = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/jit_runner_abi.helix"));
+        // A Windows checkout may hold CRLF; the program is the same either way.
+        let file = file.replace("\r\n", "\n");
+        let body = file
+            .strip_suffix("print(results)\n")
+            .expect("tests/corpus/jit_runner_abi.helix must end with `print(results)`");
+        let src = format!("{body}results");
+
+        crate::jit::reset_runners_called();
+        let want = run_tw(&src);
+        assert!(want.is_ok(), "the program itself must run: {want:?}");
+        assert_eq!(run_as_the_cli_does(&src, false), want, "vm vs tree-walker");
+        assert!(crate::jit::runners_called().is_empty(), "a run without the JIT called a runner");
+        assert_eq!(run_as_the_cli_does(&src, true), want, "jit vs tree-walker");
+
+        // What the fold always removes: a call with no arguments, and one with literals only.
+        for raw in ["fn f0() = 6 * 7\nf0()", "fn f1(a) = a * 3 + 1\nf1(5)"] {
+            assert_eq!(run_vm_jit(raw), run_tw(raw), "jit vs tree-walker: {raw}");
+        }
+
+        let called = crate::jit::runners_called();
+        let missing: Vec<&str> = crate::jit::RUNNERS
+            .iter()
+            .copied()
+            .filter(|r| !called.contains(r))
+            // The dormant `f64` function specialization (see `jit.rs`): nothing emits it.
+            .filter(|r| *r != "call_f64")
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "no program in tests/corpus/jit_runner_abi.helix reached these runners: {missing:?}\n\
+             (reached: {called:?})"
+        );
+    }
+
+    /// Where the target is supported, the backend is ready in the test process — so the
+    /// engagement assertions above are checking a JIT that is really on — and where it is
+    /// not, `build` declines and says which reason applies.
+    #[test]
+    fn the_jit_backend_is_ready_exactly_where_the_target_is_supported() {
+        use crate::jit::Backend;
+        let src = "(0..64).map(it * 2).sum()";
+        if !cfg!(feature = "jit") {
+            assert_eq!(crate::jit::backend(), Backend::FeatureOff);
+            crate::jit::reset_native_call_count();
+            assert_eq!(run_vm_jit(src), run_tw(src));
+            assert_eq!(crate::jit::native_call_count(), 0, "native code ran in a build without the JIT");
+        } else if crate::jit::target_supported() {
+            assert_eq!(crate::jit::backend(), Backend::Ready);
+            crate::jit::reset_native_call_count();
+            assert_eq!(run_vm_jit(src), run_tw(src));
+            assert!(crate::jit::native_call_count() > 0, "a supported target did not engage the JIT");
+        } else {
+            assert_eq!(crate::jit::backend(), Backend::UnsupportedTarget);
+            crate::jit::reset_native_call_count();
+            assert_eq!(run_vm_jit(src), run_tw(src));
+            assert_eq!(crate::jit::native_call_count(), 0, "native code ran on an unsupported target");
+        }
+    }
+
+    /// The rounders on an x86-64 CPU WITHOUT SSE4.1. There Cranelift has no instruction for
+    /// `floor`/`ceil`/`trunc` and emits a call to a runtime function instead; cranelift-jit
+    /// would look `floor` up in the process by name and PANIC if it is not there (it is not,
+    /// in a statically linked binary), so `make_module` registers Helix's own. No machine in
+    /// CI is that old, so the path had never run: this builds the kernels as such a CPU would
+    /// and holds them to the tree-walker, ties, negative zero, NaN and the poison cases
+    /// included.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn rounders_agree_without_sse41() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::jit::TEST_NO_SSE41.with(|c| c.set(false));
+            }
+        }
+        let _restore = Restore;
+        crate::jit::TEST_NO_SSE41.with(|c| c.set(true));
+        let xs = "[0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 0.49999999999999994, -0.0, 7.0, 1e15, -1e15, 4503599627370497.5]";
+        for f in ["floor", "ceil", "trunc", "round"] {
+            for src in [
+                format!("xs = {xs}\nxs.map({f}(it))"),
+                format!("xs = {xs}\nxs.map(to_float({f}(it * 1.5)) * 0.5)"),
+                format!("(0..40).map({f}(to_float(it) * 0.37 - 5.0))"),
+                // Out of the i64 range, and NaN: the kernel poisons and the bytecode loop raises.
+                format!("xs = [1.5, 1e300]\nxs.map({f}(it))"),
+                format!("xs = [1.5, 0.0 / 0.0]\nxs.map({f}(it))"),
+            ] {
+                crate::jit::reset_native_call_count();
+                assert_eq!(run_vm_jit(&src), run_tw(&src), "jit (no SSE4.1) vs tree-walker: {src}");
+                assert_eq!(run_vm_jit(&src), run_vm(&src), "jit (no SSE4.1) vs vm: {src}");
+                assert!(crate::jit::native_call_count() > 0, "did not engage: {src}");
+            }
+        }
+    }
+
+    /// The question asked of the kernel before the JIT builds on AArch64 Linux (`membarrier`)
+    /// is answered without failing, on every Linux target — x86-64 never acts on the answer,
+    /// but it is the only place most contributors can run the code.
+    #[cfg(all(feature = "jit", target_os = "linux"))]
+    #[test]
+    fn the_membarrier_question_has_an_answer() {
+        let usable = crate::jit::membarrier_usable();
+        // x86-64 publishes code without it, whatever the kernel said.
+        assert!(cfg!(target_arch = "aarch64") || crate::jit::code_publication_available());
+        // On AArch64 the JIT is ready exactly when the kernel offers it.
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(crate::jit::backend() == crate::jit::Backend::Ready, usable);
+        }
+    }
+

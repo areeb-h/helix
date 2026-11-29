@@ -46,3 +46,4 @@ test doing its job.
 | `r1*`, `t3*`–`t8*` | Recursion: tail-call optimization, the shared depth budget and its exact boundary, lexical scoping, `fn`-rebind rejection |
 | `t9*`–`t11*` | Three-valued equality, tuple ordering, duplicate-field rejection, diagnostics |
 | `i1*`, `l1*`–`l10*` | Lexer/parser diagnostics: escapes, chained comparisons, literal traps, BOM, interpolation-hole positions |
+| `jit_runner_abi` | One program per `extern "C"` runner the VM calls JIT code through (`src/jit/ffi.rs`), each argument a different value used asymmetrically, so a calling-convention mismatch on any platform changes a number. `runner_types_match_on_this_target` fails if a runner is not reached |

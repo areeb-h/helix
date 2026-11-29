@@ -2756,9 +2756,13 @@ fn capability_gate_covers_write_methods() {
     // The `write_to` STRING METHOD is `fs-write` authority — a hole until phase 1b, since the
     // builtin gate only saw the `read_*` builtins. Writing to a path must be denied under
     // enforce without the grant, and allowed with it.
-    let path = "/tmp/helix_cap_write_probe.txt";
+    // The system's temporary directory, not `/tmp`: this test is not Unix-specific. In the
+    // Helix string a Windows path's backslashes are escaped.
+    let probe = std::env::temp_dir().join(format!("helix_cap_write_probe_{}.txt", std::process::id()));
+    let path = probe.as_path();
     let _ = std::fs::remove_file(path);
-    let src = format!("x = \"capdata\".write_to(\"{path}\")\nprint(\"wrote\")\n");
+    let lit = probe.to_str().unwrap().replace('\\', "\\\\");
+    let src = format!("x = \"capdata\".write_to(\"{lit}\")\nprint(\"wrote\")\n");
 
     // Enforce, no grant: the write is denied (fs-write), nothing is written.
     let (_out, err, code) = run_source(&src, &[("HELIX_CAP", "enforce")], "cap_w_deny");
@@ -3889,6 +3893,65 @@ fn test_runner_skips_generated_directories_but_says_so() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every path Helix shows is one a person could type, and names the file it means. The loader
+/// keeps modules under their canonical paths, which on Windows are verbatim (`\\?\C:\…`): every
+/// error there began `--> \\?\D:\a\…` until the shown form was split from the compared one
+/// (`src/pathshow.rs`). On Unix this holds trivially, and the same assertions run; on the
+/// Windows CI leg it is the check that would have failed.
+#[test]
+fn paths_are_shown_as_a_person_would_type_them() {
+    let dir = std::env::temp_dir().join(format!("helix_shown_paths_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let w = |name: &str, src: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, src).unwrap();
+        p
+    };
+    let bad = w("bad.helix", "x = True\n");
+    w("lib.helix", "export fn f(x) = x + y_is_not_defined\n");
+    let main = w("main.helix", "import lib\nprint(lib.f(1))\n");
+    let missing = w("missing.helix", "import nowhere\nprint(1)\n");
+    let same = |shown: &str, file: &std::path::Path| {
+        assert!(!shown.contains(r"\\?\"), "a verbatim path was shown: {shown}");
+        assert_eq!(
+            std::fs::canonicalize(shown).ok(),
+            std::fs::canonicalize(file).ok(),
+            "`{shown}` does not name {}",
+            file.display()
+        );
+    };
+    // The `-->` line names the file, of the entry and of an imported module.
+    let arrow = |err: &str| -> String {
+        let line = err.lines().find_map(|l| l.trim_start().strip_prefix("--> ")).unwrap_or_else(|| panic!("no `-->` line: {err}"));
+        // `<path>:<line>:<col>`; a drive letter has a colon of its own.
+        let mut parts = line.rsplitn(3, ':');
+        let (_, _) = (parts.next(), parts.next());
+        parts.next().unwrap().to_string()
+    };
+    for engine in [&[][..], &[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+        let (_, err, code) = run(&[bad.to_str().unwrap()], engine, "");
+        assert_eq!(code, Some(1), "{err}");
+        same(&arrow(&err), &bad);
+        let (_, err, code) = run(&[main.to_str().unwrap()], engine, "");
+        assert_eq!(code, Some(1), "{err}");
+        same(&arrow(&err), &dir.join("lib.helix"));
+    }
+    // `helix check --json` gives an editor the file to open.
+    let (out, _, _) = run(&["check", "--json", main.to_str().unwrap()], &[], "");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+    let d = &v["files"][0]["diagnostics"][0];
+    same(d["file"].as_str().unwrap(), &dir.join("lib.helix"));
+    same(&arrow(d["rendered"].as_str().unwrap()), &dir.join("lib.helix"));
+    // The loader's own messages: a missing module names the project root it looked under.
+    let (_, err, code) = run(&["check", missing.to_str().unwrap()], &[], "");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(!err.contains(r"\\?\"), "a verbatim path was shown: {err}");
+    let root = err.split("the project root is `").nth(1).and_then(|r| r.split('`').next()).unwrap_or_else(|| panic!("no project root named: {err}"));
+    same(root, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `helix jit-explain` — is my hot loop actually compiled?
 ///
 /// AGENTS.md footgun #5: falling off a JIT kernel is SILENT. The answer stays correct
@@ -3897,10 +3960,10 @@ fn test_runner_skips_generated_directories_but_says_so() {
 /// "planned" — an unimplemented promise sitting in the documentation.
 ///
 /// What it must never do is blame a shape for something else. Three states are kept
-/// apart deliberately: the JIT switched off, the JIT on but with no codegen for this
-/// target (x86-64 Linux only, which excludes both aarch64 release builds and macOS), and
-/// a genuine per-site refusal. Only the third is about the loop, and only the third
-/// prints DECLINED.
+/// apart deliberately: the JIT switched off, the JIT in the build but unable to produce
+/// native code here (a target it does not generate for, or a system that refuses
+/// executable memory), and a genuine per-site refusal. Only the third is about the loop,
+/// and only the third prints DECLINED.
 #[test]
 fn jit_explain_reports_which_kernels_compiled() {
     let dir = std::env::temp_dir().join("helix_jitexplain");
@@ -3942,25 +4005,32 @@ fn jit_explain_reports_which_kernels_compiled() {
     sorted.sort_unstable();
     assert_eq!(lines, sorted, "sites must be in source order: {lines:?}");
 
-    // On a machine where codegen runs, these compile; where it does not, the engine
-    // reports itself as such rather than marking the shapes declined. Both are correct
-    // answers — asserting "compiled" unconditionally would make this test a platform
-    // assertion instead of a behaviour one.
-    match v["engine"].as_str().unwrap() {
-        "live" => {
-            assert_eq!(v["compiled"], 3, "all three should compile here: {out}");
-            let (human, _, _) = run(&["jit-explain", &hot], &[], "");
-            assert!(human.contains("compiled"), "{human}");
-            assert!(!human.contains("DECLINED"), "nothing here should be refused: {human}");
-        }
-        "nothing-built" => {
-            assert_eq!(v["compiled"], 0);
-            let (human, _, _) = run(&["jit-explain", &hot], &[], "");
-            assert!(human.contains("x86-64 Linux only"), "must name the real reason: {human}");
-            assert!(!human.contains("DECLINED"), "must not blame the shapes: {human}");
-        }
-        other => panic!("unexpected engine `{other}` with the JIT enabled"),
+    // Which answer is right is decided by the BUILD, not by what the binary reports: on a
+    // target the JIT generates code for, these three compile, and "it said unavailable" is
+    // a failure — a test that accepted either answer from the binary is how the JIT could
+    // be off on a platform with every test green. Off those targets the engine must say
+    // so, name the reason, and not mark the shapes declined.
+    let (hf, _, _) = run(&["eval", "print(has_feature(\"jit\"))"], &[], "");
+    let native = hf.trim() == "true";
+    assert_eq!(v["target_supported"], native, "{out}");
+    if native {
+        assert_eq!(v["engine"], "live", "native code must be generated on this target: {out}");
+        assert_eq!(v["jit_available"], true, "{out}");
+        assert_eq!(v["unavailable_reason"], serde_json::Value::Null, "{out}");
+        assert_eq!(v["compiled"], 3, "all three should compile here: {out}");
+        let (human, _, _) = run(&["jit-explain", &hot], &[], "");
+        assert!(human.contains("compiled"), "{human}");
+        assert!(!human.contains("DECLINED"), "nothing here should be refused: {human}");
+    } else {
+        assert_eq!(v["engine"], "unavailable", "{out}");
+        assert_eq!(v["jit_available"], false, "{out}");
+        assert_eq!(v["unavailable_reason"], "unsupported-target", "{out}");
+        assert_eq!(v["compiled"], 0);
+        let (human, _, _) = run(&["jit-explain", &hot], &[], "");
+        assert!(human.contains("no native code generation for its target"), "must name the real reason: {human}");
+        assert!(!human.contains("DECLINED"), "must not blame the shapes: {human}");
     }
+    assert!(v["target"].as_str().is_some_and(|t| t.contains('-')), "{out}");
 
     // The switch is reported as the switch: `off`, no site marked declined.
     let (out, _, code) = run(&["jit-explain", "--json", &hot], &[("HELIX_NOJIT", "1")], "");
@@ -4027,6 +4097,42 @@ fn jit_explain_reports_which_kernels_compiled() {
     assert!(err.contains("needs a script path"), "{err}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When the operating system refuses to make generated code executable, Helix has no JIT
+/// and says so — it does not crash, and it does not give a different answer.
+///
+/// That refusal is what a macOS app signed with the hardened runtime gets (so, every
+/// notarized app `helix build --app` produces), and SELinux and systemd's
+/// `MemoryDenyWriteExecute` give it on Linux. It could not be tested where the JIT ran,
+/// because nothing there refused; Linux 6.3 added a per-process switch that does
+/// (`PR_SET_MDWE`), and `scripts/jitlive.py --simulate-refusal` sets it before each run of
+/// the binary. The script then REQUIRES the clean refusal: `engine: unavailable`, reason
+/// `os-refused-executable-memory`, nothing compiled, and the pinned answer on all three
+/// engines. "Live" fails it too — that would mean the switch did not take and nothing
+/// about a refusal was checked.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_jit_declines_cleanly_when_the_system_refuses_executable_memory() {
+    let out = Command::new("python3")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["scripts/jitlive.py", "--bin", env!("CARGO_BIN_EXE_helix"), "--simulate-refusal"])
+        .output()
+        .expect("python3 is needed to run scripts/jitlive.py");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // Exit 77 is a kernel older than 6.3, with no switch to make it refuse. That is a FAILURE
+    // here, not a skip: a test that passes without checking anything is how this claim would
+    // go unverified on a machine nobody looks at. Run the gate on a newer kernel.
+    assert_ne!(
+        out.status.code(),
+        Some(77),
+        "this kernel has no PR_SET_MDWE (Linux 6.3), so a refusal of executable memory cannot \
+         be produced and nothing was checked: {text}"
+    );
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("refused executable memory and Helix declined cleanly"), "{text}");
+    assert!(text.contains("not built (no codegen)"), "{text}");
+    assert!(!text.contains("DECLINED"), "a refusal by the system must not read as a shape's: {text}");
 }
 
 /// `helix check --json` — the diagnostics as data, WITHOUT losing the prose.
@@ -4783,7 +4889,10 @@ fn std_ui_is_built_in_and_importable_from_anywhere() {
     let exe = dir.join("counter-app");
     let (out, err, code) = run(&["build", app_s, "-o", exe.to_str().unwrap()], &[], "");
     assert_eq!(code, Some(0), "build: {out}{err}");
-    let res = Command::new(&exe).current_dir("/").stdin(Stdio::null()).output().expect("run the built app");
+    // From an empty directory of its own (not `/`, which is not a directory name on Windows).
+    let bare = dir.join("nowhere");
+    std::fs::create_dir_all(&bare).unwrap();
+    let res = Command::new(&exe).current_dir(&bare).stdin(Stdio::null()).output().expect("run the built app");
     assert_eq!(res.status.code(), Some(0), "{}", String::from_utf8_lossy(&res.stderr));
     assert_eq!(String::from_utf8_lossy(&res.stdout).lines().last(), Some(want));
     let _ = std::fs::remove_dir_all(&dir);
@@ -4846,6 +4955,9 @@ fn a_subscribed_app_replays_identically_on_every_engine() {
 /// Trash and brings it back. The screens must agree on every engine, and the DISK must show
 /// exactly that: the folder outside untouched, nothing made outside the root, the Trash empty
 /// again. Read-only, the same session changes nothing at all.
+// Symbolic links are made with `std::os::unix::fs::symlink`; Windows needs a privilege for
+// them. The file manager's confinement is checked on the Unix legs.
+#[cfg(unix)]
 #[test]
 fn the_file_manager_stays_in_its_root_and_changes_only_what_it_should() {
     use std::fs;
@@ -4942,6 +5054,8 @@ fn the_file_manager_stays_in_its_root_and_changes_only_what_it_should() {
 /// - a folder made in a folder that has become a link;
 /// - a `.trash` that is a link to outside;
 /// - the palette's recent folders asked for a folder it never visited.
+// As above: the races it stages are made of symbolic links (`std::os::unix::fs::symlink`).
+#[cfg(unix)]
 #[test]
 fn the_file_manager_asks_the_disk_again_before_it_acts() {
     use std::fs;
@@ -8875,6 +8989,8 @@ fn no_new_panicking_calls_on_user_reachable_paths() {
         ("src/strfmt.rs", 0),
         ("src/module.rs", 2),
         ("src/sam.rs", 0),
+        // Every error's `-->` line goes through it.
+        ("src/pathshow.rs", 0),
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut over: Vec<String> = Vec::new();
@@ -18555,7 +18671,20 @@ fn has_feature_answers_for_the_build_it_is_in() {
         ("default", cfg!(feature = "default")),
         ("desktop", cfg!(feature = "desktop")),
         ("http", cfg!(feature = "http")),
-        ("jit", cfg!(feature = "jit")),
+        // The one answer that also depends on the TARGET: the feature compiles Cranelift in
+        // everywhere, but native code is generated only on the targets written out here —
+        // independently of `jit::target_supported`, which this test thereby checks.
+        (
+            "jit",
+            cfg!(feature = "jit")
+                && cfg!(any(
+                    all(
+                        target_arch = "x86_64",
+                        any(target_os = "linux", target_os = "macos", target_os = "windows")
+                    ),
+                    all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")),
+                )),
+        ),
         ("managed", cfg!(feature = "managed")),
         ("mimalloc", cfg!(feature = "mimalloc")),
         ("mobile", cfg!(feature = "mobile")),

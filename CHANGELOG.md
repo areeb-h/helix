@@ -40,6 +40,52 @@
   `tests/corpus/j17_int_arg_float_helper.helix` pins the three engines on overflow, rounding
   above 2^53, inf/NaN and a raising callee.
 
+- **On Windows, every error named its file as `\\?\C:\…`.** The loader keeps each module under
+  its canonical path, which is how two spellings of one file stay one module, and on Windows
+  `std::fs::canonicalize` answers in the verbatim form: `--> \\?\D:\proj\app.helix:1:5`, which
+  is not what anyone types or what Explorer shows. A path is now shown without the prefix
+  wherever that names exactly the same file (`\\?\C:\…` as `C:\…`, `\\?\UNC\server\share\…` as
+  `\\server\share\…`) and verbatim where it would not (260 UTF-16 units or more, a component
+  Win32 would rewrite, a device name such as `NUL`): in the `-->` line of every error, `helix
+  check --json`'s `file`, the loader's and the package manager's messages, `helix jit-explain`
+  and lint notes, which also show a module relative to the working directory on Windows now,
+  as they always did elsewhere. `source_path` answers in the same form, so a path built onto
+  its answer with `/` works there (a verbatim path takes `/` literally). The canonical path is
+  still what every comparison uses: module identity, de-duplication, confinement. Nothing
+  changes on Linux or macOS. `src/pathshow.rs` has the rule and a test for each form, run on
+  every platform; CI's Windows leg runs them and a CLI test of each place a path is shown.
+
+### Changed
+
+- **The JIT runs on every released platform, not only x86-64 Linux.** On an Apple Silicon or
+  Intel Mac, on arm64 Linux and on Windows, numeric `map`/`filter`/`reduce`/`scan` kernels and
+  tail-recursive numeric functions ran in the bytecode loop — the same answers, many times
+  slower — and nothing said so: `has_feature("jit")` answered `true` there, and `helix
+  jit-explain` listed every site as "not built". They now compile to native code on every
+  target Helix ships for (the static musl build of x86-64 Linux included). The reason they did
+  not was the calling convention: the VM calls generated code as an `extern "C"` function, and
+  the code was generated with the System V convention whatever the target, which is only the
+  same thing on x86-64 Linux. It is now generated with each target's own C convention, and
+  Helix declines if Cranelift's choice ever differs from the one that target's `extern "C"`
+  means. Any other target (arm64 Windows, RISC-V, the BSDs) still runs the VM, and
+  `has_feature("jit")` is `false` there. Where the operating system forbids generated code — a
+  macOS app signed with the hardened runtime, which is what a notarized app built with `helix
+  build --app` is; SELinux `execmem`; an arm64 Linux sandbox without the `membarrier` system
+  call — Helix generates none and runs the VM, and asks for no exemption. `helix jit-explain`
+  names which of these applies (`"engine": "unavailable"` with an `unavailable_reason`, and
+  `"target"`), `jit_available` in its JSON is now true only when native code can be generated,
+  and a program whose every site was refused for its shape reads DECLINED rather than "no
+  codegen". Three hardening changes ride along, on Linux too: a compiled function with a frame
+  larger than a page probes the stack on the way down, the rounding functions a pre-2008
+  x86-64 CPU needs are supplied by Helix instead of looked up in the process (the lookup fails
+  in a static binary, and the JIT library panics), and a refusal of executable memory is
+  remembered for the process instead of recompiling on every run. CI's new `jit-platforms` job
+  runs on each of those targets and fails on any where native code is not generated. The phone
+  build (`--features mobile`) has no JIT, as before: the feature is not in that profile, and
+  Android is not a target the JIT generates code for. Its dependency tree and every crate's
+  features are what they were: the one addition the JIT needs from rustix (`thread`) comes
+  with the `jit` feature.
+
 ## v0.15.0 — 2026-11-29
 
 ### Added
