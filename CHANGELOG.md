@@ -396,6 +396,18 @@
 - **The selected command-palette row failed contrast.** Its footnote text was drawn at 85%
   opacity on the accent colour, under 4.5:1; it is full strength now (the icon keeps the
   softer look, which needs only 3:1). Found by a newer axe-core in CI.
+- **A numeric helper called with an Int fell off the JIT.** `fn f(x) = x * x * 0.5 + x` read
+  its parameter as a Float (the `0.5` says so) and got only that specialization, so
+  `range(n).reduce(0.0, (acc, i) => acc + f(i))` — an Int counter — was never offered to the
+  JIT: 0 kernel sites, 0.85–1.0 s at n = 5M against 0.02 s for a Float argument (8.64 G
+  instructions against 0.15 G under callgrind; `range(n).map(f)` 8.46 G → 0.33 G). Promoting
+  the Int at the call would be wrong — the walker multiplies `x * x` as a wrapping Int and
+  promotes only at the `0.5` — so an unannotated helper now also gets its all-Int reading, the
+  one `fn f(x: Int)` always had, and a call takes the reading whose kinds equal its arguments'.
+  `helix jit-explain` lists each function's readings (`f   mixed: (Float) -> Float, (Int) ->
+  Float`; `mixed_readings` in `--json`), which is what says why a call did not compile.
+  `tests/corpus/j17_int_arg_float_helper.helix` pins the three engines on overflow, rounding
+  above 2^53, inf/NaN and a raising callee.
 
 ### Changed
 

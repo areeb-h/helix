@@ -19543,6 +19543,53 @@ fn a_bound_argument_reaches_a_function_value_as_the_value() {
     }
 }
 
+/// An unannotated numeric helper called with an INT argument inside a kernel compiles. `fn
+/// f(x) = x * x * 0.5 + x` infers `x: Float` from its own body, and that was its only
+/// specialization, so `range(n).reduce(0.0, (acc, i) => acc + f(i))` — an Int range counter —
+/// matched none and the reduce was never offered to the JIT: "0 kernel site(s)", ~0.85 s at
+/// n = 5M against ~0.02 s for the Float call. The helper now holds its all-`Int` reading too,
+/// and `jit-explain` names the readings, which is what says why an Int call would not have
+/// compiled. The three engines agree on the values a wrong reading would change (wrapping
+/// `x * x` past 3037000499; one rounding above 2^53, not two); `tests/corpus/
+/// j17_int_arg_float_helper.helix` pins the rest.
+#[test]
+fn an_unannotated_float_helper_called_with_an_int_compiles_in_a_kernel() {
+    let dir = std::env::temp_dir().join("helix_jit_int_arg_helper");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let prog = dir.join("hot.helix");
+    std::fs::write(
+        &prog,
+        "fn f(x) = x * x * 0.5 + x\n\
+         print(range(2000).reduce(0.0, (acc, i) => acc + f(i)))\n\
+         print(range(3037000498, 3037000502).reduce(0.0, (acc, i) => acc + f(i)))\n\
+         print(range(9007199254740993, 9007199254740995).map(f))\n",
+    )
+    .unwrap();
+    let p = prog.to_str().unwrap();
+    // The last line is what wrapping Int arithmetic gives; squaring the promoted Floats would
+    // print `[4.056481920730335e31, 4.056481920730337e31]`.
+    let want = "1334332500.0\n6364950528.0\n[1.8014398509481984e16, 2.7021597764222976e16]\n";
+    for env in [&[][..], &[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+        let (out, err, code) = run(&[p], env, "");
+        assert_eq!(code, Some(0), "{env:?}: {err}");
+        assert_eq!(out, want, "{env:?}");
+    }
+    let (out, err, code) = run(&["jit-explain", p], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    if !out.contains("produced no native code") {
+        assert!(out.contains("3 kernel site(s) offered to the JIT, 3 compiled"), "{out}");
+        assert!(out.contains("  f   mixed: (Float) -> Float, (Int) -> Float\n"), "{out}");
+        assert!(out.contains("2:18  reduce         compiled\n"), "{out}");
+        assert!(out.contains("3:36  reduce         compiled\n"), "{out}");
+        assert!(out.contains("4:48  map            compiled (mixed, f64-typed)\n"), "{out}");
+        let (j, _, _) = run(&["jit-explain", "--json", p], &[], "");
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        assert_eq!(v["functions"][0]["mixed_readings"], serde_json::json!(["(Float) -> Float", "(Int) -> Float"]), "{j}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A bare bound function is the argument of EVERY verb that takes one — `filter`/`where`/
 /// `count_where`, `flat_map`, `take_while`/`drop_while`/`position`, `sort_by`/`min_by`/
 /// `max_by`, `zipmap` — with the reading `map`/`any`/`all` had. `xs.filter(pos)` was refused

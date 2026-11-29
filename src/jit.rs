@@ -48,6 +48,10 @@ pub use ffi::*;
 
 const MAX_ARITY: usize = 6;
 
+/// How many mixed READINGS one function can hold: the signature its body implies, and the
+/// all-`Int` one an unannotated helper gets beside it (see `mixed_fn_readings`).
+pub const MAX_MIXED_READINGS: usize = 2;
+
 /// The two scalar specializations. `pub` because [`mixed_fn_sigs`] hands its table to the
 /// bytecode compiler, which types calls by these kinds.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -98,9 +102,30 @@ pub struct MixedFn {
 pub struct NativeFn {
     pub i64_ptr: Option<*const u8>,
     pub f64_ptr: Option<*const u8>,
-    /// The annotated mixed-parameter tail-loop specialization, if one compiled.
-    pub mixed: Option<MixedFn>,
+    /// The mixed-parameter specializations that compiled, one per READING (parameter-kind
+    /// pattern), in table order. [`NativeFn::mixed_for`] picks the one a call can take.
+    pub mixed: [Option<MixedFn>; MAX_MIXED_READINGS],
     pub arity: usize,
+}
+
+impl NativeFn {
+    /// The mixed specialization compiled for exactly these arguments' RUNTIME types — every
+    /// `Float` argument where its mask bit is set and an `Int` everywhere else — or `None`, in
+    /// which case the caller runs the bytecode. Never a promotion: an `Int` argument does not
+    /// take a `Float` reading, because the two compute different things (`x * x` wraps as an
+    /// `i64` and rounds as an `f64`).
+    pub fn mixed_for(&self, args: &[crate::value::Value]) -> Option<MixedFn> {
+        use crate::value::Value;
+        self.mixed.iter().flatten().copied().find(|m| {
+            args.iter().enumerate().all(|(j, v)| {
+                if m.float_mask >> j & 1 == 1 {
+                    matches!(v, Value::Float(_))
+                } else {
+                    matches!(v, Value::Int(_))
+                }
+            })
+        })
+    }
 }
 
 /// Owns the JIT module (and thus the executable code) plus the name → entry-point
