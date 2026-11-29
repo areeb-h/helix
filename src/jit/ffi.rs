@@ -45,33 +45,7 @@ fn note_native_call() {}
 // then requires every name in `RUNNERS` to have been called, so on each platform CI runs on,
 // every `extern "C"` type in this file has carried real arguments to real generated code and
 // brought back the right answer. A runner added without a program there fails that test.
-// A module, not loose `#[cfg(test)]` items, so the panicking-call ratchet in tests/cli.rs
-// (which skips an inline test module's span, and nothing else) sees it as the test code it is.
-#[cfg(test)]
-mod runner_record {
-    use std::cell::RefCell;
-    use std::collections::BTreeSet;
-
-    thread_local! {
-        static RUNNERS_CALLED: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
-    }
-
-    pub(super) fn note_runner(name: &'static str) {
-        assert!(super::RUNNERS.contains(&name), "`{name}` is missing from ffi::RUNNERS");
-        RUNNERS_CALLED.with(|r| {
-            r.borrow_mut().insert(name);
-        });
-    }
-
-    /// The runners called on this thread since the last [`reset_runners_called`] (test-only).
-    pub fn runners_called() -> BTreeSet<&'static str> {
-        RUNNERS_CALLED.with(|r| r.borrow().clone())
-    }
-
-    pub fn reset_runners_called() {
-        RUNNERS_CALLED.with(|r| r.borrow_mut().clear());
-    }
-}
+// The record itself is `mod runner_record`, at the end of this file.
 #[cfg(test)]
 use runner_record::note_runner;
 #[cfg(test)]
@@ -1330,4 +1304,33 @@ pub unsafe fn run_fused_reduce_f64_from_ints(ptr: *const u8, src: &[i64], init: 
     // reads.
     let f: extern "C" fn(*const i64, i64, f64) -> f64 = unsafe { std::mem::transmute(ptr) };
     f(src.as_ptr(), src.len() as i64, init)
+}
+
+// The test-only record of which runners ran. A module, not loose `#[cfg(test)]` items, so the
+// panicking-call ratchet in tests/cli.rs (which skips an inline test module's span, and nothing
+// else) sees it as the test code it is; last in the file, as clippy wants a test module.
+#[cfg(test)]
+mod runner_record {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    thread_local! {
+        static RUNNERS_CALLED: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
+    }
+
+    pub(super) fn note_runner(name: &'static str) {
+        assert!(super::RUNNERS.contains(&name), "`{name}` is missing from ffi::RUNNERS");
+        RUNNERS_CALLED.with(|r| {
+            r.borrow_mut().insert(name);
+        });
+    }
+
+    /// The runners called on this thread since the last [`reset_runners_called`] (test-only).
+    pub fn runners_called() -> BTreeSet<&'static str> {
+        RUNNERS_CALLED.with(|r| r.borrow().clone())
+    }
+
+    pub fn reset_runners_called() {
+        RUNNERS_CALLED.with(|r| r.borrow_mut().clear());
+    }
 }
