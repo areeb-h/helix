@@ -829,15 +829,15 @@ fn cache_root() -> Result<PathBuf, HelixError> {
     if let Some(dir) = TEST_CACHE.with(|c| c.borrow().clone()) {
         return Ok(dir);
     }
-    if let Some(dir) = std::env::var_os("HELIX_CACHE").filter(|d| !d.is_empty()) {
+    if let Some(dir) = crate::launch::var_os("HELIX_CACHE").filter(|d| !d.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
     let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        crate::launch::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
-        std::env::var_os("XDG_CACHE_HOME")
+        crate::launch::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            .or_else(|| crate::launch::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
     };
     let base = base
         .ok_or_else(|| err("could not determine a cache directory; set HELIX_CACHE".to_string()))?;

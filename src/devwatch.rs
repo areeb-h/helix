@@ -55,7 +55,7 @@ pub fn dev_generation(args: &[Value], line: usize, col: usize) -> Result<Value, 
     if !args.is_empty() {
         return Err(HelixError::new(format!("`dev_generation` takes no arguments, got {}", args.len()), line, col));
     }
-    Ok(match std::env::var(ENV_GENERATION).ok().and_then(|g| g.parse::<i64>().ok()) {
+    Ok(match crate::launch::var(ENV_GENERATION).and_then(|g| g.parse::<i64>().ok()) {
         Some(g) if g >= 1 => Value::Int(g),
         _ => Value::Missing,
     })
@@ -67,7 +67,7 @@ pub fn dev_generation(args: &[Value], line: usize, col: usize) -> Result<Value, 
 /// outlives a supervisor stopped by an editor's stop button and keeps the port, and the next
 /// `--watch` cannot listen. An ordinary run is untouched: no thread, stdin unread.
 pub fn exit_with_supervisor() {
-    if std::env::var_os(ENV_GENERATION).is_none() {
+    if crate::launch::var_os(ENV_GENERATION).is_none() {
         return;
     }
     std::thread::spawn(|| {
@@ -159,7 +159,7 @@ fn ask(link: &Link, method: &str, path: &str, body: &str) -> Option<(u16, String
 /// `helix run --watch <script> [args…]`. `check` is `helix check` for one path; it is passed
 /// in so this module does not reach into the command-line front end.
 pub fn run_watch(script: &Path, argv: &[String], check: &dyn Fn(&Path) -> Check) -> ExitCode {
-    let exe = match std::env::current_exe() {
+    let exe = match crate::launch::current_exe() {
         Ok(e) => e,
         Err(e) => {
             eprintln!("error: cannot find this helix executable to restart the app: {e}");

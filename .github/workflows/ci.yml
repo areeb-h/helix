@@ -71,6 +71,12 @@ jobs:
         run: cargo fmt --all --check || true
       - name: clippy
         run: cargo clippy --all-targets --features postgres -- -D warnings
+      # Every static, thread-local, environment read and process-wide call in src/ is in ADR
+      # 0069's audit table, and outside src/main.rs nothing reads the environment, the executable
+      # or the arguments but through src/launch.rs (an embedded runtime reads none of them).
+      # Stdlib Python over the source, ~0.2 s.
+      - name: process-wide state matches ADR 0069's audit
+        run: python3 scripts/process-state.py
 
   # The real gate. `--profile gate` is opt-level 3 without LTO: the differential fuzzers
   # and perf-sensitive tests run at full speed, but a rebuild does not pay the ~20-minute

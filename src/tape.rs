@@ -377,7 +377,7 @@ static SESSION_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// `helix replay` ran a program that finished without replaying the session: it never
 /// started an app (`ui.app`).
 pub fn replay_never_started() -> bool {
-    std::env::var_os("HELIX_REPLAY").is_some() && !SESSION_READ.load(std::sync::atomic::Ordering::Relaxed)
+    crate::launch::var_os("HELIX_REPLAY").is_some() && !SESSION_READ.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Why the replay went another way, if it did.
@@ -399,8 +399,8 @@ static PROGRAM: std::sync::RwLock<Option<J>> = std::sync::RwLock::new(None);
 ///
 /// Called by `helix run` on the evaluating thread (the tape is thread-local).
 pub fn begin_program(spans: &[crate::module::Span], argv: &[String]) {
-    let replay = std::env::var_os("HELIX_REPLAY");
-    if replay.is_none() && std::env::var_os("HELIX_RECORD").is_none() {
+    let replay = crate::launch::var_os("HELIX_REPLAY");
+    if replay.is_none() && crate::launch::var_os("HELIX_RECORD").is_none() {
         return;
     }
     // Which program this is, so a replay can say whether it reproduces the recorded program
@@ -442,6 +442,18 @@ fn program() -> Option<J> {
     PROGRAM.read().ok().and_then(|p| p.clone())
 }
 
+/// Forget the last run's process-wide tape state, its identity and whether it read its session,
+/// as a new runtime starts in a process that already ran one (`launch::start`, ADR 0069 D5).
+/// The command line runs one program per recorded process and never calls this; the tape's
+/// thread-locals are the runtime's own thread's, which is new.
+#[cfg_attr(not(test), allow(dead_code))] // called by `launch::start`, whose caller is step 4's
+pub(crate) fn new_run() {
+    if let Ok(mut p) = PROGRAM.write() {
+        *p = None;
+    }
+    SESSION_READ.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 // --- The program's side: `session_tape(op, arg?)`, used only by `std/ui.helix`. -------------
 
 /// `session_tape("mode")` — `"record"`, `"replay"`, or `missing`, from `HELIX_RECORD` /
@@ -470,7 +482,7 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
     let arg = args.get(1).cloned().unwrap_or(Value::Missing);
     let io = |e: std::io::Error| HelixError::new(format!("the session recording failed: {e}"), line, col);
     match op.as_str() {
-        "mode" => Ok(match (std::env::var_os("HELIX_REPLAY"), std::env::var_os("HELIX_RECORD")) {
+        "mode" => Ok(match (crate::launch::var_os("HELIX_REPLAY"), crate::launch::var_os("HELIX_RECORD")) {
             (Some(_), _) => Value::Str(Rc::new("replay".into())),
             (None, Some(_)) => Value::Str(Rc::new("record".into())),
             _ => Value::Missing,
@@ -481,7 +493,7 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
                 Mode::Record(t) => t,
                 _ => Vec::new(),
             });
-            let Some(path) = std::env::var_os("HELIX_RECORD") else { return Ok(Value::Bool(false)) };
+            let Some(path) = crate::launch::var_os("HELIX_RECORD") else { return Ok(Value::Bool(false)) };
             let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&path).map_err(io)?;
             FILE.with(|c| *c.borrow_mut() = Some(f));
             let mut entry = Map::new();
@@ -511,10 +523,10 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
         }
         // `--view` and `--accept`, which `helix replay` passes to the replaying run.
         "options" => {
-            let view = std::env::var_os("HELIX_REPLAY_VIEW").is_some_and(|v| !v.is_empty());
+            let view = crate::launch::var_os("HELIX_REPLAY_VIEW").is_some_and(|v| !v.is_empty());
             Ok(Value::record(vec![
                 (Symbol::intern("view"), Value::Bool(view)),
-                (Symbol::intern("accept"), Value::Bool(std::env::var_os("HELIX_REPLAY_ACCEPT").is_some())),
+                (Symbol::intern("accept"), Value::Bool(crate::launch::var_os("HELIX_REPLAY_ACCEPT").is_some())),
             ]))
         }
         // `--view`: write the viewer page where the person running `helix replay` asked. The
@@ -524,7 +536,7 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
             let Value::Str(page) = &arg else {
                 return Err(HelixError::new("`session_tape(\"viewer\", page)` takes the page as a string", line, col));
             };
-            let path = std::env::var_os("HELIX_REPLAY_VIEW").filter(|v| !v.is_empty()).ok_or_else(|| HelixError::new("no viewer was asked for (`helix replay --view`)", line, col))?;
+            let path = crate::launch::var_os("HELIX_REPLAY_VIEW").filter(|v| !v.is_empty()).ok_or_else(|| HelixError::new("no viewer was asked for (`helix replay --view`)", line, col))?;
             std::fs::write(&path, page.as_bytes()).map_err(io)?;
             Ok(Value::Str(Rc::new(std::path::Path::new(&path).display().to_string())))
         }
@@ -540,7 +552,7 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
                     .ok_or_else(|| HelixError::new("`session_tape(\"accept\", screens)` takes the screens as strings or `{screen, tree, style}` records", line, col))?,
                 _ => return Err(HelixError::new("`session_tape(\"accept\", screens)` takes a list of screens", line, col)),
             };
-            let path = std::env::var_os("HELIX_REPLAY").ok_or_else(|| HelixError::new("no session to accept (HELIX_REPLAY is not set)", line, col))?;
+            let path = crate::launch::var_os("HELIX_REPLAY").ok_or_else(|| HelixError::new("no session to accept (HELIX_REPLAY is not set)", line, col))?;
             let mut entries = ENTRIES.with(|e| e.borrow().clone()).ok_or_else(|| HelixError::new("the session has not been read", line, col))?;
             let views = entries.iter().filter(|j| j.get("kind").and_then(J::as_str) == Some("view")).count();
             if views != screens.len() {
@@ -617,7 +629,7 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
             Ok(Value::Unit)
         }
         "entries" => {
-            let path = std::env::var_os("HELIX_REPLAY").ok_or_else(|| HelixError::new("no session to replay (HELIX_REPLAY is not set)", line, col))?;
+            let path = crate::launch::var_os("HELIX_REPLAY").ok_or_else(|| HelixError::new("no session to replay (HELIX_REPLAY is not set)", line, col))?;
             let text = std::fs::read_to_string(&path).map_err(|e| HelixError::new(format!("cannot read the session `{}`: {e}", std::path::Path::new(&path).display()), line, col))?;
             let mut parsed = Vec::new();
             for (i, l) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {

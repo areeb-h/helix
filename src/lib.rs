@@ -20,7 +20,10 @@
 //!
 //! A library sets nothing process-wide that a host chooses for itself: no global allocator
 //! (the executable installs mimalloc; a host picks its own), no panic hook, no signal
-//! disposition, no thread-pool size.
+//! disposition, no thread-pool size. Nor does it read the process it runs in: its environment,
+//! its executable's path and its arguments reach Helix only when the executable hands them over
+//! with [`cli::enter`], so a host's are never read as authority, as code or as a place to write
+//! (ADR 0069 D4, `src/launch.rs`).
 
 pub mod cli;
 mod align;
@@ -89,6 +92,7 @@ mod db;
 mod deep;
 mod pg;
 mod jitexplain;
+mod launch;
 mod json;
 mod lattice;
 mod lexer;

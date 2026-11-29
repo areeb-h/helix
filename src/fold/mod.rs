@@ -387,10 +387,10 @@ fn lambda_bodies(e: &Expr) -> Vec<Rc<Expr>> {
 /// program would meet unconditionally at the top level.
 pub fn fold_program(stmts: &mut Vec<Stmt>, types: &mut TypeMap) -> Result<(), HelixError> {
     // `HELIX_NOFOLD=1` runs every call at run time, for an A/B — `HELIX_NOJIT`'s twin.
-    if std::env::var_os("HELIX_NOFOLD").is_some() {
+    if crate::launch::var_os("HELIX_NOFOLD").is_some() {
         return Ok(());
     }
-    fold_program_with(stmts, types, std::env::var_os("HELIX_NOSPECIALIZE").is_none())
+    fold_program_with(stmts, types, crate::launch::var_os("HELIX_NOSPECIALIZE").is_none())
 }
 
 pub(crate) fn fold_program_with(stmts: &mut Vec<Stmt>, types: &mut TypeMap, specialize: bool) -> Result<(), HelixError> {
@@ -413,7 +413,7 @@ pub(crate) fn fold_program_budgeted(
         sp.set_budget(nodes);
     }
     let mut sb = Sandbox::new(stmts, &mut sp);
-    let dumping = std::env::var_os("HELIX_FOLD_DUMP").is_some();
+    let dumping = crate::launch::var_os("HELIX_FOLD_DUMP").is_some();
     let mut made: Vec<String> = Vec::new();
     let mut i = 0;
     // Clones are appended as they are made and folded when the walk reaches them.
@@ -487,7 +487,7 @@ fn stmt_name(s: &Stmt) -> Option<String> {
 /// tree the compiler will see. The developer's view of what a call site's knowledge
 /// produced; `jit-explain`'s twin for this pass.
 fn dump(stmts: &[Stmt], made: &[String]) {
-    let want = std::env::var_os("HELIX_FOLD_DUMP").unwrap_or_default().to_string_lossy().into_owned();
+    let want = crate::launch::var_os("HELIX_FOLD_DUMP").unwrap_or_default().to_string_lossy().into_owned();
     for s in stmts {
         let (name, body): (&str, &Expr) = match s {
             Stmt::Func { name, body, .. } => (name, body),
@@ -860,7 +860,7 @@ pub(super) fn closed_literal(e: &Expr, sb: &mut Sandbox, bound: &[String], done:
 /// Whether `HELIX_FOLD_DUMP` is set — read once.
 fn dumping() -> bool {
     static DUMPING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DUMPING.get_or_init(|| std::env::var_os("HELIX_FOLD_DUMP").is_some())
+    *DUMPING.get_or_init(|| crate::launch::var_os("HELIX_FOLD_DUMP").is_some())
 }
 
 /// An expression the sandbox can evaluate: no column reference, no free name it does not

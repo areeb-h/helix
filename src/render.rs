@@ -225,18 +225,18 @@ impl RenderOpts {
     /// only when rich and not suppressed by `NO_COLOR`/`HELIX_COLOR=never`.
     fn detect() -> Self {
         let tty = std::io::stdout().is_terminal();
-        let rich = match std::env::var("HELIX_RICH").ok().as_deref() {
+        let rich = match crate::launch::var("HELIX_RICH").as_deref() {
             Some("1") | Some("always") => true,
             Some("0") | Some("never") => false,
             _ => tty,
         };
         let color = rich
-            && std::env::var_os("NO_COLOR").is_none()
-            && std::env::var("HELIX_COLOR").ok().as_deref() != Some("never");
-        let theme = Theme::named(std::env::var("HELIX_THEME").as_deref().unwrap_or("default"));
-        let boxes = BoxStyle::named(std::env::var("HELIX_BOX").as_deref().unwrap_or("rounded"));
+            && crate::launch::var_os("NO_COLOR").is_none()
+            && crate::launch::var("HELIX_COLOR").as_deref() != Some("never");
+        let theme = Theme::named(crate::launch::var("HELIX_THEME").as_deref().unwrap_or("default"));
+        let boxes = BoxStyle::named(crate::launch::var("HELIX_BOX").as_deref().unwrap_or("rounded"));
         let plot = crate::chart::PlotGlyphs::named(
-            std::env::var("HELIX_PLOT").as_deref().unwrap_or("braille"),
+            crate::launch::var("HELIX_PLOT").as_deref().unwrap_or("braille"),
         );
         RenderOpts { rich, color, width: term_width(), max_rows: 20, theme, boxes, plot }
     }
@@ -287,7 +287,7 @@ fn term_width() -> usize {
 }
 
 fn env_cols() -> Option<usize> {
-    std::env::var("COLUMNS").ok()?.parse().ok()
+    crate::launch::var("COLUMNS")?.parse().ok()
 }
 
 /// Render the arguments of one `print(...)` call into the string to emit. The plain

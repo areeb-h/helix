@@ -108,7 +108,7 @@ pub(crate) fn run_file_capture_args(
     // catches, correctly: `MainSig` has no destructor and dropping it means nothing.)
     // A doc example (`helix test`) is the file plus the example: the file's `main` is its own
     // business, and calling it would fail every example of a tool whose main takes arguments.
-    let doc_example = std::env::var_os("HELIX_DOC_EXAMPLE").is_some();
+    let doc_example = crate::launch::var_os("HELIX_DOC_EXAMPLE").is_some();
     let appended = match climain::find(&stmts, entry_prefix.as_deref()).filter(|_| !doc_example) {
         Some(sig) => {
             // `--help` is answered from the DECLARATION, without running anything. A
@@ -221,7 +221,7 @@ pub(crate) fn run_program(program: &mut Vec<ast::Stmt>, spans: &[module::Span], 
     // it lose the VM/JIT/memoization and the heap-recursion depth limit — but error
     // recovery is now native in the VM (`Op::TryBegin`/`TryOk`/`TryErr` + the handler
     // unwind), so a `try` anywhere no longer demotes the program.
-    if std::env::var_os("HELIX_NOVM").is_some() {
+    if crate::launch::var_os("HELIX_NOVM").is_some() {
         // Already on the 2 GiB-stack thread (every caller wraps the pipeline in
         // `run_on_big_stack`), so the tree-walker's native-stack recursion has
         // headroom; run it directly rather than nesting another big-stack thread.
@@ -235,7 +235,7 @@ pub(crate) fn run_program(program: &mut Vec<ast::Stmt>, spans: &[module::Span], 
     match bytecode::compile_with_types(program, Some(types)) {
         Ok(prog) => {
             // `HELIX_NOJIT=1` disables native compilation (keeps the VM) for A/B.
-            let jit = if std::env::var_os("HELIX_NOJIT").is_some() {
+            let jit = if crate::launch::var_os("HELIX_NOJIT").is_some() {
                 None
             } else {
                 jit::build(

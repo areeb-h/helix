@@ -138,12 +138,16 @@ pub fn describe_line(line: usize) -> String {
 /// order after the importing file's own directory: every `HELIX_PATH` entry, then the
 /// install-relative standard-library locations beside the executable. A stdlib module
 /// `std/stats.helix` is found because some root *contains* a `std/` directory.
-fn search_roots() -> Vec<PathBuf> {
+///
+/// Both are the `helix` command line's (`launch`, ADR 0069 D4): in any other process — an
+/// embedded runtime, a host's — there are none, so neither the host's environment nor a
+/// directory planted beside its executable is ever read as Helix code.
+pub(crate) fn search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(p) = std::env::var_os("HELIX_PATH") {
+    if let Some(p) = crate::launch::var_os("HELIX_PATH") {
         roots.extend(std::env::split_paths(&p));
     }
-    if let Ok(exe) = std::env::current_exe()
+    if let Ok(exe) = crate::launch::current_exe()
         && let Some(dir) = exe.parent()
     {
         roots.push(dir.to_path_buf()); // <exe_dir>/std/...
@@ -412,9 +416,11 @@ pub fn load_diag(entry: &Path) -> Result<Loaded, Diag> {
 }
 
 /// Load a program from source that is not in a file (`helix eval`), as if it were `name` in
-/// the current directory: its imports resolve as that file's would, `import std.ui` included.
-pub fn load_source(code: &str, name: &str) -> Result<Loaded, Diag> {
-    let cwd = std::env::current_dir().unwrap_or_default();
+/// the directory `dir` (the command line's current one): its imports resolve as that file's
+/// would, `import std.ui` included. The directory is the caller's to name, so the loader never
+/// reads a process's working directory as a place to find code.
+pub fn load_source(code: &str, name: &str, dir: &Path) -> Result<Loaded, Diag> {
+    let cwd = dir.to_path_buf();
     let entry = normalize(&cwd.join(name));
     let mut roots = vec![cwd.clone()];
     roots.extend(search_roots());

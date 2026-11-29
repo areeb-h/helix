@@ -4,7 +4,8 @@
 //! what belongs to a process and its command line, never to a library a host links: the
 //! global allocator and mimalloc's options, the SIGPIPE disposition, the panic hook, the size
 //! of rayon's pool, the last flush of stdout, which command the arguments name, and the help
-//! text. Every command is a function of `helix::cli`.
+//! text — and the process itself: its environment, executable and arguments reach the library
+//! only through `helix::cli::enter`. Every command is a function of `helix::cli`.
 //!
 //! Usage:
 //!     helix path/to/script.helix      run a file
@@ -25,8 +26,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::process::ExitCode;
 
 use helix::cli::{
-    check_engine_selection, cli_describe, cli_doc, cli_jit_explain, cli_search, cli_test,
-    install_authority_from_env, repl, run_add, run_build, run_built_program, run_check,
+    Process, check_engine_selection, cli_describe, cli_doc, cli_jit_explain, cli_search, cli_test,
+    enter, install_authority_from_env, repl, run_add, run_build, run_built_program, run_check,
     run_effects, run_emit_hbc, run_emit_rust, run_eval, run_file_with_args, run_fmt, run_new,
     run_on_big_stack, run_python_cli, run_replay, run_sync, run_verify, run_watch,
 };
@@ -55,6 +56,20 @@ fn main() -> ExitCode {
 }
 
 fn run_cli() -> ExitCode {
+    // THIS PROCESS IS THE COMMAND LINE, AND ONLY IT SAYS SO. The library reads nothing of a
+    // process -- no environment variable, not the executable's path, not the arguments --
+    // except what is handed to it here (ADR 0069 D4), so a host that links Helix is never read
+    // as authority (`HELIX_CAP`), as code (`HELIX_PATH`, a `std/` beside its executable, a
+    // `helix build` trailer) or as where to write a session (`HELIX_RECORD`). These are the
+    // standard library's own functions, called when the library asks, as it called them itself.
+    if let Err(msg) = enter(Process {
+        var_os: |name| std::env::var_os(name),
+        current_exe: std::env::current_exe,
+        args: std::env::args,
+    }) {
+        eprint!("{msg}");
+        return ExitCode::from(2);
+    }
     install_robustness_hooks();
     // Before any work: a DataFrame engine this build does not have is an error, not
     // a silently different answer (see `backend::check_engine_selection`).

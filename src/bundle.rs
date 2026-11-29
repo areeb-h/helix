@@ -138,16 +138,18 @@ fn parse_v3(b: &[u8]) -> Option<Embedded> {
     Some(Embedded { modules, entry, capabilities, app })
 }
 
-/// If the running executable carries an embedded program (it was produced by
+/// If the executable at `exe` carries an embedded program (it was produced by
 /// `helix build`), return its `(source, filename)`. A plain `helix` binary — whose
 /// final bytes are not the magic — returns `None`, so the normal CLI runs.
 ///
 /// This is checked once at process start, before argument parsing, so it must be
 /// cheap and infallible-by-falling-back: any I/O hiccup or malformed tail yields
 /// `None` (run as the ordinary interpreter) rather than an error.
-pub fn embedded() -> Option<Embedded> {
-    let exe = std::env::current_exe().ok()?;
-    let mut f = std::fs::File::open(&exe).ok()?;
+///
+/// `exe` is the running `helix` executable, which only the command line can name
+/// (`launch::current_exe`, ADR 0069 D4): a host's own executable is never read here.
+pub fn embedded(exe: &std::path::Path) -> Option<Embedded> {
+    let mut f = std::fs::File::open(exe).ok()?;
     let total = f.metadata().ok()?.len();
     if total < TRAILER_V3_LEN {
         return None;
@@ -378,7 +380,7 @@ fn build_with(
     // two payloads and run the inner one, which is a confusing way to ship the wrong program.
     let me = match runtime {
         Some(p) => p.to_path_buf(),
-        None => std::env::current_exe()
+        None => crate::launch::current_exe()
             .map_err(|e| mkerr(format!("cannot locate the running `helix` binary: {e}")))?,
     };
     let mut image = std::fs::read(&me)

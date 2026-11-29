@@ -42,9 +42,9 @@ mod imp {
     /// `~/.local/share/helix/python`). ADR 0010 dir conventions; Windows/macOS
     /// equivalents come with the cross-platform manifest.
     fn data_dir() -> PathBuf {
-        std::env::var_os("XDG_DATA_HOME")
+        crate::launch::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .or_else(|| crate::launch::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .unwrap_or_else(|| PathBuf::from("."))
             .join("helix")
             .join("python")
