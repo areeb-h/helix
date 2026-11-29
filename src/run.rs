@@ -142,7 +142,10 @@ pub(crate) fn run_entry(
                     (None, Some(p)) => std::fs::read_to_string(p).unwrap_or_default(),
                     (None, None) => String::new(),
                 };
-                crate::interp::out_text(&climain::help(&sig, &src, tool));
+                let help = climain::help(&sig, &src, tool);
+                if !crate::interp::out_text(&help) {
+                    print!("{help}");
+                }
                 return Ok(());
             }
 

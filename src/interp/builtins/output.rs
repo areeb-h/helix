@@ -57,37 +57,44 @@ thread_local! {
 /// Send this thread's program output to `sink` (an embedded runtime), or, with `None`, to the
 /// process's streams again.
 pub(crate) fn set_sink(sink: Option<Sink>) {
-    SINK.with(|k| *k.borrow_mut() = sink);
+    SINK.with(|k| {
+        if let Ok(mut c) = k.try_borrow_mut() {
+            *c = sink;
+        }
+    });
 }
 
 /// True and handed to this thread's host, or false and the caller writes to the real stream.
+///
+/// The cell is borrowed only while the host's callback runs, and that callback cannot reach
+/// back into Helix, so it is never busy here; if it were, the output is still the host's, and is
+/// dropped rather than written to the host process's own stream.
 fn sunk(to: To, s: &str) -> bool {
-    SINK.with(|k| match k.borrow_mut().as_mut() {
-        Some(f) => {
-            f(to, s);
-            true
-        }
-        None => false,
+    SINK.with(|k| match k.try_borrow_mut() {
+        Ok(mut f) => match f.as_mut() {
+            Some(f) => {
+                f(to, s);
+                true
+            }
+            None => false,
+        },
+        Err(_) => true,
     })
 }
 
 /// [`sunk`] for one line: `s`, then a newline, in one piece.
 fn sunk_line(to: To, s: &str) -> bool {
-    SINK.with(|k| match k.borrow_mut().as_mut() {
-        Some(f) => {
-            f(to, &format!("{s}\n"));
-            true
-        }
-        None => false,
-    })
+    let sinking = SINK.with(|k| match k.try_borrow() {
+        Ok(f) => f.is_some(),
+        Err(_) => true,
+    });
+    sinking && sunk(to, &format!("{s}\n"))
 }
 
-/// Text for standard output that is not a builtin's (a script's `--help`): to the host when one
-/// takes this thread's output, else to stdout.
-pub(crate) fn out_text(s: &str) {
-    if !sunk(To::Out, s) {
-        print!("{s}");
-    }
+/// Text for standard output that is not a builtin's (a script's `--help`): `true` once handed to
+/// the host that takes this thread's output; `false` when there is none, and the caller prints.
+pub(crate) fn out_text(s: &str) -> bool {
+    sunk(To::Out, s)
 }
 
 /// True and captured, or false and the caller writes to the real stream.
