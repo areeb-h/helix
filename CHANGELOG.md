@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Fixed
+
+- **The Python bridge refused the frames its own build makes.** `--features python` is a build
+  with both DataFrame engines, where the native one answers, and the bridge handed Python only a
+  polars frame: `examples/python/dataframe.helix` stopped at its first hand-off with "the Python
+  bridge requires the Polars DataFrame backend". A frame of either engine now crosses exactly —
+  `Int`/`Float`/`Bool`/`String` and an all-missing column become polars `Int64`/`Float64`/
+  `Boolean`/`String`/`Null` with the same values and nulls (NaN stays a value, -0.0 its sign) —
+  and `to_dataframe` brings a Python frame back onto the engine the run uses, not always polars.
+  A Python column no Helix frame can hold exactly (`Date`, `UInt64`, …) is an error naming the
+  column and the cast that fixes it; narrower integers and `Float32` widen, losing nothing.
+  The python build no longer changes engine to make this work (ADR 0033, Stage 4 correction).
+  CI's python job builds and runs now, where it only type-checked: the python tests with
+  `polars`, its runtime and `numpy` installed from `ci/python-requirements.txt`, every wheel at
+  an exact version and sha256 with no dependency resolution (a missing package fails rather than
+  skips), and the example itself.
+- **A numeric helper called with an Int fell off the JIT.** `fn f(x) = x * x * 0.5 + x` read
+  its parameter as a Float (the `0.5` says so) and got only that specialization, so
+  `range(n).reduce(0.0, (acc, i) => acc + f(i))` — an Int counter — was never offered to the
+  JIT: 0 kernel sites, 0.85–1.0 s at n = 5M against 0.02 s for a Float argument (8.64 G
+  instructions against 0.15 G under callgrind; `range(n).map(f)` 8.46 G → 0.33 G). Promoting
+  the Int at the call would be wrong — the walker multiplies `x * x` as a wrapping Int and
+  promotes only at the `0.5` — so an unannotated helper now also gets its all-Int reading, the
+  one `fn f(x: Int)` always had, and a call takes the reading whose kinds equal its arguments'.
+  `helix jit-explain` lists each function's readings (`f   mixed: (Float) -> Float, (Int) ->
+  Float`; `mixed_readings` in `--json`), which is what says why a call did not compile.
+  `tests/corpus/j17_int_arg_float_helper.helix` pins the three engines on overflow, rounding
+  above 2^53, inf/NaN and a raising callee.
+
 ## v0.15.0 — 2026-11-29
 
 ### Added

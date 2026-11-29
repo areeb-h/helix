@@ -211,6 +211,22 @@ specifically; it is not taken here because it needs either the arrow stack this
 ADR's Stage 2 deliberately avoided, or a hand-written C Data Interface, in exchange
 for removing a dependency from a feature nobody gets unless they ask for it.
 
+> **Correction (after v0.15.0).** The flip broke the bridge in the one build it exists in, and
+> nothing noticed: `--features python` is a build with both engines, so its frames are native
+> ones, and `src/python.rs` handed Python only a polars frame — refusing every other with "the
+> Python bridge requires the Polars DataFrame backend". `examples/python/dataframe.helix`
+> failed at its first line that crosses, and CI only type-checked the feature. Two fixes were
+> open: make a python build answer with polars, or make the bridge carry a native frame. The
+> first is the mistake this section names in "A dual build must default to native too" — one
+> feature flag silently changing every frame's semantics — so the bridge converts instead,
+> exactly: a native frame's `Int`/`Float`/`Bool`/`String`/`Null` columns become the polars
+> columns of those dtypes with the same values and nulls (one copy, into Arrow buffers), and a
+> Python frame comes back onto the engine the run answers with, refusing a column no Helix
+> frame can hold (`Date`, `UInt64`, …) with the cast that fixes it. polars stays the bridge's
+> Arrow CARRIER, not its engine; the PyCapsule route above would remove the carrier and keep
+> the same conversion. CI's python step now builds, runs every python test with the packages
+> pinned, and runs the example.
+
 ## Honest costs, stated up front
 
 - **4-6k LOC and a multi-week campaign** (the audits' 2.2-3.6k LOC is the code; the

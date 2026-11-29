@@ -468,11 +468,7 @@ fn infer_reduce_f64_kind<'e>(
                 }
                 return Some(NumKind::Int);
             }
-            let (params, ret) = msigs.get(name.as_str())?;
-            if kinds.len() != params.len() || kinds.iter().zip(params).any(|(k, w)| k != w) {
-                return None;
-            }
-            Some(*ret)
+            mixed_reading(msigs, name, &kinds).map(|(_, ret)| ret)
         }
         Expr::Float(_) => Some(NumKind::Float),
         Expr::Ident { name, .. } => {
@@ -2060,11 +2056,7 @@ fn infer_mixed_kind(
             // The MIXED specialization — the `Float`-parameter callee. The kernel marshals
             // to the bits ABI and shares its poison cell, so a NaN-compare or `/0` inside
             // the callee bails the whole map exactly as it bails a mixed function.
-            let (params, ret) = msigs.get(name.as_str())?;
-            if kinds.len() != params.len() || kinds.iter().zip(params).any(|(k, w)| k != w) {
-                return None;
-            }
-            Some(*ret)
+            mixed_reading(msigs, name, &kinds).map(|(_, ret)| ret)
         }
         Expr::Call { name, args, .. } if !user_fns.contains(name.as_str()) => {
             match (name.as_str(), args.len()) {
@@ -2553,20 +2545,17 @@ fn infer_mixed_kind_indexed(
             if kinds.iter().all(|k| *k == MixT::Int) && fns.contains(name.as_str()) {
                 return jit_builtin_arity_ok(name, args.len()).then_some(MixT::Int);
             }
-            let (params, ret) = msigs.get(name.as_str())?;
-            if kinds.len() != params.len() {
-                return None;
-            }
-            for (k, want) in kinds.iter().zip(params) {
-                let ok = match want {
-                    NumKind::Int => *k == MixT::Int,
-                    // NEVER `SFloat` — see above.
-                    NumKind::Float => *k == MixT::GFloat,
-                };
-                if !ok {
-                    return None;
-                }
-            }
+            // An `Int` argument matches an `Int` parameter, a genuine float a `Float` one —
+            // NEVER `SFloat` (see above), which therefore matches no reading at all.
+            let want: Vec<NumKind> = kinds
+                .iter()
+                .map(|k| match k {
+                    MixT::Int => Some(NumKind::Int),
+                    MixT::GFloat => Some(NumKind::Float),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            let (_, ret) = mixed_reading(msigs, name, &want)?;
             Some(match ret {
                 NumKind::Int => MixT::Int,
                 NumKind::Float => MixT::GFloat,
@@ -3329,7 +3318,35 @@ pub(crate) struct MixedSig {
 /// Program order matters and is preserved: each accepted signature is visible to LATER
 /// functions, so `fn escape(...) = step(...)` sees `step` (the define-before-use rule
 /// guarantees callees precede callers).
-pub type MixedSigTable = std::collections::HashMap<String, (Vec<NumKind>, NumKind)>;
+///
+/// A name maps to its READINGS — one specialization per parameter-kind pattern, in the order
+/// [`mixed_fn_readings`] produces them (index = reading, the same index `build` keys its
+/// `FuncId`s by). A call site picks the reading whose parameter kinds EQUAL its argument
+/// kinds ([`mixed_reading`]); there is never promotion at the boundary.
+pub type MixedSigTable = std::collections::HashMap<String, Vec<(Vec<NumKind>, NumKind)>>;
+
+/// The reading of `name` compiled for exactly the argument kinds `kinds`: its index in the
+/// table and its result kind. `None` when the function has no mixed form, or none for these
+/// kinds — the caller then declines (a different reading would compute a different thing:
+/// `x * x` is a WRAPPING `i64` multiply on an Int `x` and a rounded `f64` one on a Float).
+pub(crate) fn mixed_reading(msigs: &MixedSigTable, name: &str, kinds: &[NumKind]) -> Option<(usize, NumKind)> {
+    msigs
+        .get(name)?
+        .iter()
+        .position(|(params, _)| params.as_slice() == kinds)
+        .map(|r| (r, msigs[name][r].1))
+}
+
+/// The same choice over the in-build table (`MixedSig`s keyed by borrowed names), which
+/// [`infer_typed_env`] and the mixed-body codegen read.
+pub(crate) fn sig_reading<'s>(
+    sigs: &'s HashMap<&str, Vec<MixedSig>>,
+    name: &str,
+    kinds: &[NumKind],
+) -> Option<(usize, &'s MixedSig)> {
+    let rs = sigs.get(name)?;
+    rs.iter().position(|s| s.params.as_slice() == kinds).map(|r| (r, &rs[r]))
+}
 
 pub fn mixed_fn_sigs(program: &[Stmt]) -> MixedSigTable {
     let funcs: Vec<FnDef> = program
@@ -3343,19 +3360,24 @@ pub fn mixed_fn_sigs(program: &[Stmt]) -> MixedSigTable {
     let tail_loop = tail_loopable_set(&funcs);
     let recursive = recursive_funcs(&funcs);
     let user_fns: HashSet<&str> = funcs.iter().map(|f| f.name).collect();
-    let mut sigs: HashMap<&str, MixedSig> = HashMap::new();
+    let mut sigs: HashMap<&str, Vec<MixedSig>> = HashMap::new();
     let mut out = std::collections::HashMap::new();
     for f in &funcs {
-        let Some((_, params, ret)) =
-            mixed_fn_sig(f, &tail_loop, &recursive, &int_eligible, &sigs, &user_fns)
-        else {
+        let readings = mixed_fn_readings(f, &tail_loop, &recursive, &int_eligible, &sigs, &user_fns);
+        if readings.is_empty() {
             continue;
-        };
+        }
         // A body whose every path re-loops never returns; `Int` is the same placeholder
         // `build` uses, so the two tables agree.
-        let ret = ret.unwrap_or(NumKind::Int);
-        sigs.insert(f.name, MixedSig { params: params.clone(), ret });
-        out.insert(f.name.to_string(), (params, ret));
+        let readings: Vec<(Vec<NumKind>, NumKind)> = readings
+            .into_iter()
+            .map(|(_, params, ret)| (params, ret.unwrap_or(NumKind::Int)))
+            .collect();
+        sigs.insert(
+            f.name,
+            readings.iter().map(|(p, r)| MixedSig { params: p.clone(), ret: *r }).collect(),
+        );
+        out.insert(f.name.to_string(), readings);
     }
     out
 }
@@ -3378,7 +3400,7 @@ pub fn mixed_fn_sigs(program: &[Stmt]) -> MixedSigTable {
 fn infer_typed_env(
     e: &Expr,
     env: &HashMap<&str, NumKind>,
-    sigs: &HashMap<&str, MixedSig>,
+    sigs: &HashMap<&str, Vec<MixedSig>>,
     user_fns: &impl FnNames,
 ) -> Option<NumKind> {
     match e {
@@ -3431,18 +3453,14 @@ fn infer_typed_env(
         }
         Expr::Unary { op: UnOp::Neg, expr, .. } => infer_typed_env(expr, env, sigs, user_fns),
         Expr::Call { name, args, .. } => {
-            if let Some(sig) = sigs.get(name.as_str()) {
-                // A mixed sibling: strict per-param kind equality (no promotion — the
-                // callee's specialization is compiled for exactly these kinds).
-                if args.len() != sig.params.len() {
-                    return None;
+            if sigs.contains_key(name.as_str()) {
+                // A mixed sibling: the reading whose parameter kinds EQUAL the argument
+                // kinds (no promotion — each reading is compiled for exactly its kinds).
+                let mut kinds = Vec::with_capacity(args.len());
+                for a in args {
+                    kinds.push(infer_typed_env(a, env, sigs, user_fns)?);
                 }
-                for (a, &k) in args.iter().zip(&sig.params) {
-                    if infer_typed_env(a, env, sigs, user_fns)? != k {
-                        return None;
-                    }
-                }
-                return Some(sig.ret);
+                return sig_reading(sigs, name, &kinds).map(|(_, sig)| sig.ret);
             }
             if user_fns.contains(name.as_str()) {
                 // A user function without a mixed form (or shadowing a builtin name):
@@ -3496,7 +3514,7 @@ fn infer_typed_env(
 fn cond_typed_ok(
     e: &Expr,
     env: &HashMap<&str, NumKind>,
-    sigs: &HashMap<&str, MixedSig>,
+    sigs: &HashMap<&str, Vec<MixedSig>>,
     user_fns: &impl FnNames,
 ) -> bool {
     match e {
@@ -3528,7 +3546,7 @@ fn mixed_tail_ret_kind<'a>(
     env: &mut HashMap<&'a str, NumKind>,
     self_name: &str,
     param_kinds: &[NumKind],
-    sigs: &HashMap<&str, MixedSig>,
+    sigs: &HashMap<&str, Vec<MixedSig>>,
     user_fns: &impl FnNames,
 ) -> Option<Option<NumKind>> {
     match e {
@@ -3840,7 +3858,7 @@ pub(crate) fn mixed_fn_sig(
     tail_loop: &HashSet<&str>,
     recursive: &HashSet<&str>,
     int_eligible: &HashSet<&str>,
-    sigs: &HashMap<&str, MixedSig>,
+    sigs: &HashMap<&str, Vec<MixedSig>>,
     user_fns: &impl FnNames,
 ) -> Option<(u16, Vec<NumKind>, Option<NumKind>)> {
     // Recursive functions qualify only in the tail-loopable shape; NON-recursive ones
@@ -3933,6 +3951,69 @@ pub(crate) fn mixed_fn_sig(
         f.params.iter().zip(&kinds).map(|((n, _), &k)| (n.as_str(), k)).collect();
     let ret = mixed_tail_ret_kind(f.body, &mut env, f.name, &kinds, sigs, user_fns)?;
     Some((mask, kinds, ret))
+}
+
+/// Every mixed READING of `f`, in table order: the signature [`mixed_fn_sig`] gives, then —
+/// for a function whose parameters are ALL unannotated — the all-`Int` reading, when the
+/// body types under it and the first reading is not already that.
+///
+/// WHY A SECOND READING. `infer_param_kinds` reads the function's own body, never its call
+/// sites, and float taint wins: in `fn f(x) = x * x * 0.5 + x` the `0.5` makes `x` a Float,
+/// so the one reading this used to produce was `(Float) -> Float`. A call with an `Int`
+/// argument then matched no reading, and the kernel around it declined whole. Measured on
+/// `range(n).reduce(0.0, (acc, i) => acc + f(i))` at n = 5M: 0 kernel sites offered and
+/// about 0.85 s, against about 0.02 s for the same loop over Floats.
+///
+/// Promoting the `Int` argument at the boundary would be WRONG, not just slower: the
+/// interpreter evaluates `x * x` on an `Int` as a wrapping `i64` multiply (exact below
+/// overflow, wrapped above it) and only then promotes at the `0.5`, while the `Float`
+/// reading promotes `x` first and multiplies `f64`s. They differ once the product wraps
+/// (`x` past 3037000499, where the walker's answer turns negative), once `x` itself is past
+/// 2^53 (promoting it rounds before anything is computed), and wherever a chain of Int
+/// operations is exact past 2^53 where the f64 chain rounds at each step (`x * x * x`). So
+/// the call needs a specialization compiled for an `Int` `x` — which is exactly what an
+/// annotated `fn f(x: Int)` already gets from [`mixed_fn_sig`] (the "Int state, float
+/// intermediates" shape): every node typed as the walker types it, `i64` arithmetic
+/// wrapping, the promotion an `fcvt_from_sint` (round-to-nearest, as `i64 as f64` is), and
+/// the same poison bail for `/0` and NaN compares. This builds that reading for the
+/// unannotated function too. It is validated by the same `mixed_tail_ret_kind`, and every
+/// caller still selects by EQUAL kinds ([`mixed_reading`]), so it can only fill a gap.
+///
+/// ONLY when every parameter is unannotated, for the reason the generic-helper branch in
+/// [`mixed_fn_sig`] gives: a written `Float` is the author's word, an absent one is not. And
+/// not for an `i64`-closed body (`int_eligible`): its all-`Int` calls already take the
+/// plain `i64` specialization, which every caller tries first.
+pub(crate) fn mixed_fn_readings(
+    f: &FnDef,
+    tail_loop: &HashSet<&str>,
+    recursive: &HashSet<&str>,
+    int_eligible: &HashSet<&str>,
+    sigs: &HashMap<&str, Vec<MixedSig>>,
+    user_fns: &impl FnNames,
+) -> Vec<(u16, Vec<NumKind>, Option<NumKind>)> {
+    let mut out: Vec<(u16, Vec<NumKind>, Option<NumKind>)> = Vec::new();
+    if let Some(first) = mixed_fn_sig(f, tail_loop, recursive, int_eligible, sigs, user_fns) {
+        out.push(first);
+    }
+    // The same gates `mixed_fn_sig` applies before reading anything.
+    if (recursive.contains(f.name) && !tail_loop.contains(f.name))
+        || f.params.is_empty()
+        || f.params.len() > MAX_ARITY
+        || int_eligible.contains(f.name)
+        || f.params.iter().any(|(_, a)| a.is_some())
+    {
+        return out;
+    }
+    let ikinds = vec![NumKind::Int; f.params.len()];
+    if out.iter().any(|(_, k, _)| *k == ikinds) {
+        return out;
+    }
+    let mut ienv: HashMap<&str, NumKind> =
+        f.params.iter().map(|(n, _)| (n.as_str(), NumKind::Int)).collect();
+    if let Some(iret) = mixed_tail_ret_kind(f.body, &mut ienv, f.name, &ikinds, sigs, user_fns) {
+        out.push((0, ikinds, iret));
+    }
+    out
 }
 
 /// Pure scalar builtins the `i64` kernel codegen emits inline, matching the interpreter
