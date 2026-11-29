@@ -3799,7 +3799,7 @@ fn guard(spec, st, c, req) = do {
   # A request from the app's own window (ADR 0063), or from the host that embeds the runtime
   # (ADR 0069 D3), came through no socket: `transport` is set only by their link, never parsed
   # from anything a peer sent, and such an app has no port open at all. The session below
-  # defends a port; there is none to defend. The host's own questions (`/__host/…`) are
+  # defends a port; there is none to defend. The host's own requests (`/__host/…`) are
   # answered only on the host's link.
   transport = req.get("transport") ?? ""
   if transport == "host" and req.path.starts_with("/__host/") then host_route(spec, st, c, req) else if transport == "window" or transport == "host" then route(spec, st, c, req) else if not local_host(rt, req) then refuse(st, c, 421, "this app answers only on 127.0.0.1") else if req.method != "GET" and not same_origin(req) then refuse(st, c, 403, "this app takes changes only from its own page") else if same_token(rt, cookie_token(rt, req)) then (if rt.dev and req.path.starts_with("/__dev/") then dev_route(spec, st, c, req) else route(spec, st, c, req)) else if req.method == "GET" and same_token(rt, query_token(req.query)) then do {
@@ -4242,7 +4242,7 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
   ready = l.wait(conns.concat(streams), sleep_ms(timers, clock_monotonic(), rt.get("transport") ?? ""))
   fresh = l.accept_poll()
   live = if fresh.is_missing() then conns else conns.concat([fresh])
-  st = live.reduce({model: model, rt: rt, keep: [], streams: [], changed: false, acks: []}, (s, c) => handle(spec, s, c))
+  st = live.reduce({model: model, rt: rt, keep: [], streams: [], changed: false, acks: [], resubscribed: false}, (s, c) => handle(spec, s, c))
   t = clock_monotonic()
   due = timers.filter((x) => x.due <= t and not x.fired)
   ticked = due.reduce(st.model, (m, x) => step(spec, m, {msg: x.msg, value: now()}))
@@ -4265,9 +4265,13 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
   rt1 = if restyled then {...st.rt, design: d_now, css: css_with(spec, d_now)} else st.rt
   cl = if changed then with_classes(rt1, next) else {rt: rt1, util: missing}
   rt2 = cl.rt
-  kept = if ops.count() == 0 and not restyled and st.acks.count() == 0 and cl.util.is_missing() then streams else do {
+  # A host that asked for the whole screen (`GET /__host/screen`) has its subscription replaced
+  # by a new one this round: the old one gets no patch, so the host is sent exactly one frame
+  # for the round, the new subscriber's whole screen, with the round's acks on it.
+  prior = if st.resubscribed then [] else streams
+  kept = if ops.count() == 0 and not restyled and st.acks.count() == 0 and cl.util.is_missing() then prior else do {
     f = frame(ops, theme, rt2, restyled, st.acks, cl.util)
-    streams.filter((s) => s.send(f))
+    prior.filter((s) => s.send(f))
   }
   first = if st.streams.count() == 0 then [] else do {
     f = first_frame(view_diff(missing, next), theme, rt2, st.acks)
@@ -4334,6 +4338,16 @@ fn adopt(spec, kept, said = "hot reload") = if kept.is_missing() then spec.init 
 # kept model is adopted over `init` as a hot reload adopts one: its fields over init's, and init
 # if the view cannot draw it. The host asks for the model with `GET /__host/model`, on its own
 # link only, and is answered as hot reload's `/__dev/model` answers.
+#
+# `GET /__host/screen` (`App::resend`) is the host's renderer starting over — Android recreated
+# the activity, and the new one has no tree. It is a new subscription that REPLACES the host's
+# old one: in the round that takes it, the old subscription is sent nothing and this one the
+# whole screen, as any new subscriber is (`first_frame`: the stylesheets and their hashes, the
+# title, the client, the round's acks). It changes no model and draws no new screen, so a
+# recording holds nothing of it and a replay is the same either way. Every request on the link
+# is one round of the loop, in the order the host sent it, so the screen it shows is the one
+# after every event sent before it. On the host's link only: over TCP and in a window it is
+# the 404 of any unknown path.
 fn restored(spec, text) = if text.is_missing() then spec.init else do {
   p = try text.parse_json()
   if p.ok then adopt(spec, p.value, "restore") else do {
@@ -4347,6 +4361,10 @@ fn host_route(spec, st, c, req) = match "{req.method} {req.path}" {
     json = try st.model.to_json()
     sent = if json.ok then c.respond({status: 200, text: json.value}) else c.respond({status: 409, text: "this model is not JSON, so it cannot be kept: {json.error}"})
     {...st, keep: st.keep.concat([c])}
+  },
+  "GET /__host/screen" => do {
+    opened = c.sse()
+    {...st, streams: st.streams.concat([c]), resubscribed: true}
   },
   _ => refuse(st, c, 404, "not found"),
 }

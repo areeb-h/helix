@@ -12,6 +12,10 @@
 //! - `a_session_recorded_through_config_record_replays_with_helix_replay`: on all three engines,
 //!   every screen identical, the program recognised as the one recorded.
 //!
+//! Beside them, `App::resend` (the whole screen again, for a renderer that was recreated): it is
+//! the first frame a new subscriber gets, in the loop's order, and the black box keeps nothing
+//! of it.
+//!
 //! One app runs per process and the authority is installed once for it, so every test takes
 //! [`LOCK`] and grants nothing (`Grants::none()`), except where a test is about another grant
 //! being refused. It runs in the default build and in the phone build (`--no-default-features
@@ -355,6 +359,166 @@ fn a_session_recorded_through_config_record_replays_with_helix_replay() {
     assert!(out.contains(&format!("replayed {events} events: {views} of {views} screens identical")), "{out}");
     assert!(out.contains("(3 engines agree)"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- The whole screen again (`App::resend`). ----------------------------------------------------
+
+/// Whether a frame is a whole screen: only a first frame carries `client` (docs/frames.md).
+fn whole(frame: &str) -> bool {
+    let f: serde_json::Value = serde_json::from_str(frame).expect("a frame is JSON");
+    f.get("client").is_some()
+}
+
+fn acks(frame: &str) -> serde_json::Value {
+    let f: serde_json::Value = serde_json::from_str(frame).expect("a frame is JSON");
+    f.get("acks").cloned().unwrap_or(serde_json::Value::Null)
+}
+
+/// `App::resend` (ADR 0069 step 4, "Lifecycle"): a renderer recreated while the app runs (Android
+/// recreating the activity) asks for the whole screen and gets, through `on_frame`, exactly the
+/// first frame a new subscriber gets for the model at that point — the stylesheet with its hash,
+/// the title and the client included — byte for byte:
+///
+/// - at once, the first frame the SSE path sends for `init` (the published fixture's first line);
+/// - after events, the first frame of an app started from that model (`Config::restore`): what a
+///   new subscriber to that screen is sent.
+///
+/// It is applied in the loop's order: an event sent just before it is in the screen it sends, and
+/// that event's frame, with its `acks`, comes first and is not repeated. Every frame passes the
+/// checker as one stream, a resend's frame starts a stream of its own that passes too, and the
+/// patches after it build the screen the next resend shows. No frame but the first and the
+/// resends' carries `client`, which is how a renderer starting over knows its frame.
+#[test]
+fn resend_sends_the_first_frame_a_new_subscriber_gets_and_patches_follow_from_it() {
+    let _one = one_at_a_time();
+    let fixture = std::fs::read_to_string(root().join("tests/frames/stopwatch.frames.jsonl")).expect("the published fixture");
+    let sse_first = fixture.lines().next().expect("the fixture's first frame");
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config::new(stopwatch(), on_frame)).expect("the stopwatch starts");
+    let send = |e: &str| app.send(Event::from_json(e).expect("an event")).expect("the app runs");
+    let mut all = vec![next_frame(&rx, "the first screen")];
+    app.resend().expect("the app runs");
+    let r0 = next_frame(&rx, "the whole screen, at once");
+    assert_eq!(r0, sse_first, "a resend of init is the SSE path's first frame");
+    all.push(r0);
+
+    // Time is an event here (no `start`, so no real timer): every frame is deterministic.
+    send(r#"{"msg":"tick","value":1000.0}"#);
+    send(r#"{"msg":"tick","value":1001.25}"#);
+    all.push(next_frame(&rx, "the clock"));
+    send(r#"{"mods":"","msg":"lap","value":null}"#);
+    all.push(next_frame(&rx, "the lap"));
+    // An event with a `seq`, and the resend straight after it, without waiting.
+    send(r#"{"msg":"tick","value":1062.5,"seq":"f1:1"}"#);
+    app.resend().expect("the app runs");
+    let acked = next_frame(&rx, "the acknowledged tick");
+    let r1 = next_frame(&rx, "the whole screen, after the tick");
+    assert!(!whole(&acked) && acks(&acked) == serde_json::json!(["f1:1"]), "the event's own frame comes first, with its ack: {acked}");
+    assert!(whole(&r1) && acks(&r1).is_null(), "the resend is a whole screen, and the ack is not sent twice: {r1}");
+    assert!(r1.contains("01:02.50") && r1.contains("Lap 1"), "the resend shows the events sent before it: {r1}");
+    all.extend([acked, r1.clone()]);
+
+    // The patches after a resend apply to the screen it sent.
+    let mut fresh = frames_check::Stream::new();
+    fresh.take(&r1).unwrap_or_else(|e| panic!("a resend's frame is a first frame: {e}\n{r1}"));
+    send(r#"{"mods":"","msg":"lap","value":null}"#);
+    let patch = next_frame(&rx, "the second lap");
+    fresh.take(&patch).unwrap_or_else(|e| panic!("a patch after a resend: {e}\n{patch}"));
+    app.resend().expect("the app runs");
+    let r2 = next_frame(&rx, "the whole screen, after the second lap");
+    let mut again = frames_check::Stream::new();
+    again.take(&r2).unwrap_or_else(|e| panic!("{e}\n{r2}"));
+    assert!(fresh.tree().unwrap().same(again.tree().unwrap()), "the patches after a resend built another screen than the app's");
+    all.extend([patch, r2.clone()]);
+
+    let kept = app.model(Duration::from_secs(60)).expect("the model");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&kept).unwrap()["laps"], serde_json::json!([62.5, 1.25]), "resend changed the model: {kept}");
+    std::thread::sleep(Duration::from_millis(300));
+    all.extend(rx.try_iter());
+    assert_eq!(app.stop(), Exit::Stopped);
+    assert_eq!(all.len(), 8, "one frame per resend, and nothing else:\n{}", all.join("\n"));
+    let wholes: Vec<usize> = all.iter().enumerate().filter(|(_, f)| whole(f)).map(|(i, _)| i).collect();
+    assert_eq!(wholes, [0, 1, 5, 7], "only the first frame and the resends carry `client`");
+    let mut checked = frames_check::Stream::new();
+    for (i, f) in all.iter().enumerate() {
+        checked.take(f).unwrap_or_else(|e| panic!("frame #{i}: {e}\n{f}"));
+    }
+
+    // A new subscriber to that model: an app started from it.
+    let (on_frame, rx) = frames_into();
+    let restored = App::start(Config { restore: Some(kept), ..Config::new(stopwatch(), on_frame) }).expect("a restored start");
+    let first = next_frame(&rx, "the restored screen");
+    assert_eq!(r2, first, "a resend is the first frame a new subscriber gets for that model");
+    assert_eq!(restored.stop(), Exit::Stopped);
+}
+
+/// A resend is not an event and changes nothing the black box keeps (ADR 0069 step 4, "The black
+/// box"): a session with resends among its events is recorded byte for byte as the same session
+/// without them, and it replays with `helix replay` on all three engines, every screen identical.
+#[test]
+fn a_resend_is_not_recorded_and_the_session_replays_identically() {
+    let _one = one_at_a_time();
+    let dir = scratch("resend_record");
+    // No `start`: no real timer, so the two recordings can be compared byte for byte.
+    let events: [(&str, bool); 6] = [
+        (r#"{"msg":"tick","value":1000.0}"#, false),
+        (r#"{"msg":"tick","value":1001.25}"#, true),
+        (r#"{"mods":"","msg":"lap","value":null}"#, true),
+        (r#"{"msg":"tick","value":1062.5,"seq":"f1:1"}"#, true),
+        (r#"{"mods":"","msg":"lap","value":null}"#, true),
+        (r#"{"mods":"","msg":"reset","value":null}"#, true),
+    ];
+    let record = |name: &str, resends: bool| -> String {
+        let session = dir.join(name);
+        let (on_frame, rx) = frames_into();
+        let app = App::start(Config { record: Some(session.clone()), ..Config::new(stopwatch(), on_frame) }).expect("the stopwatch starts");
+        next_frame(&rx, "the first screen");
+        for (e, draws) in events {
+            app.send(Event::from_json(e).unwrap()).unwrap();
+            if draws {
+                next_frame(&rx, e);
+            }
+            if resends {
+                app.resend().unwrap();
+                assert!(whole(&next_frame(&rx, "a resend")));
+            }
+        }
+        assert_eq!(app.stop(), Exit::Stopped);
+        std::fs::read_to_string(&session).expect("the session was written")
+    };
+    let plain = record("plain.jsonl", false);
+    let resent = record("resent.jsonl", true);
+    assert_eq!(resent, plain, "a resend left something in the recording");
+    let views = resent.lines().filter(|l| l.contains(r#""kind":"view""#)).count();
+    assert_eq!(views, events.len(), "{resent}");
+    let session = dir.join("resent.jsonl");
+    let (out, err, code) = helix(&["replay", "examples/apps/stopwatch.helix", session.to_str().unwrap(), "--engines"], &[], root());
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("note: this is the program that was recorded"), "{out}");
+    assert!(out.contains(&format!("replayed {views} events: {views} of {views} screens identical")), "{out}");
+    assert!(out.contains("(3 engines agree)"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `resend` once the app has ended is `Err(Stopped)`, as `send` is: after the program ended by
+/// itself, and after a panic ended it. (After `stop` there is no `App` to call it on: `stop` takes
+/// it, and `App::resend`'s docs hold a `compile_fail` example that says so.)
+#[test]
+fn resend_after_the_app_ended_is_stopped() {
+    let _one = one_at_a_time();
+    let app = App::start(Config::new(Program::source("done.helix", "x = 1\n"), |_: &str| {})).unwrap();
+    while app.is_running() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.resend(), Err(helix::embed::Stopped));
+    assert_eq!(app.stop(), Exit::Finished);
+
+    let app = App::start(Config::new(stopwatch(), |_: &str| panic!("the renderer fell over"))).expect("the app starts");
+    while app.is_running() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.resend(), Err(helix::embed::Stopped));
+    assert_eq!(app.stop(), Exit::Panicked("the renderer fell over".to_string()));
 }
 
 // --- Panics, errors and the lifecycle. --------------------------------------------------------

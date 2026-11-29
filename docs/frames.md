@@ -70,7 +70,13 @@ link's only producer: its subscription is opened when the app starts, so the fir
 host's `on_frame` receives is the whole screen and every later one a patch, exactly as on a
 subscription over TCP; `App::send` posts an event's body as `/event` does. Its requests carry
 `transport: "host"`, and it alone may ask `GET /__host/model` (the app's model as JSON, for
-the host to keep). The frames are the same bytes as over SSE: `tests/embed.rs` holds the
+the host to keep) and `GET /__host/screen` (`App::resend`: the whole screen again, for a
+renderer that lost its tree while the app ran — Android recreating the activity). The latter is
+a new subscription that replaces the host's: in the round of the loop that takes it, the host is
+sent one frame, the first frame a new subscriber gets for the screen as it then is, with that
+round's `acks`, and no patch; the patches after it are against it. It is the first frame's
+shape exactly, so nothing on the wire is new. Over TCP and in a window both paths are the `404`
+of any unknown path. The frames are the same bytes as over SSE: `tests/embed.rs` holds the
 embedded stopwatch to the published fixture below.
 
 `/__dev/model` and `/__dev/adopt` exist only under `helix run --watch` (hot reload's handover
@@ -97,7 +103,10 @@ A frame is a JSON object. Its fields, in the order a renderer should apply them:
 
 The **first frame** of a subscription is the whole screen: its `ops` is one `replace` of `[]`,
 and it carries every field above; `acks` too when the round that made it took events with a
-`seq`. A renderer starts its tree over from it.
+`seq`. A renderer starts its tree over from it. Only a first frame carries `client` (and
+`title`), so a renderer that is starting over on a stream that goes on — an embedded host's
+after `App::resend`, whose stream still holds patches of the screen it lost — drops every frame
+until one that carries `client`.
 
 After that, a frame is sent when a round of the loop changed the screen (the view's diff is not
 empty), changed the design or the utility classes, or acknowledged an event. A round in which

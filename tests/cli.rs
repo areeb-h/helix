@@ -5867,6 +5867,37 @@ fn stopwatch_frames_conform_on_every_engine_and_match_the_fixture() {
     }
 }
 
+/// The embedding host's own requests are answered only on its in-process link (ADR 0069 D3):
+/// `GET /__host/screen` (what `App::resend` sends: the whole screen again) and `GET /__host/model`
+/// (`App::model`), sent over a `helix run` app's port with the session's cookie, are the 404 of any
+/// unknown path — so neither can be reached over a port — and they change nothing: the
+/// subscription is sent no frame for them, and a new subscriber still sees the screen before
+/// them. Without the cookie they are refused like any request. On all three engines.
+#[test]
+fn the_hosts_requests_are_not_found_over_the_wire() {
+    for env in [&[][..], &[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+        let mut w = AppWire::start(&["examples/apps/stopwatch.helix", "--port", "18971"], env);
+        let first = w.subscribed();
+        let p = w.port;
+        w.post(&event(serde_json::json!({"msg": "lap", "value": null, "mods": ""})));
+        let lap = w.probe();
+        let before = w.frames();
+        assert_eq!(before.len(), 1, "{env:?}: the lap's frame");
+        for path in ["/__host/screen", "/__host/model"] {
+            let r = w.ask(&format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\nConnection: close\r\n\r\n", w.cookie));
+            assert!(r.starts_with("HTTP/1.1 404"), "{env:?}: {path} over the port: {r}");
+            let r = w.ask(&format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nConnection: close\r\n\r\n"));
+            assert!(r.starts_with("HTTP/1.1 403"), "{env:?}: {path} without the session: {r}");
+        }
+        // A new subscription is served in a later round than the requests before it, so once its
+        // first frame is here anything they caused is already on the main subscription.
+        assert_eq!(w.probe(), lap, "{env:?}: the screen changed");
+        let after = w.frames();
+        assert!(after.is_empty(), "{env:?}: a host's request over the port sent frames: {after:?}");
+        assert!(first.contains("\"client\""), "{first}");
+    }
+}
+
 /// The component gallery over its real wire, on every engine, with the events its page sends —
 /// fields with their `seq`, gestures with theirs, a resize, a drag, a drop, a design change that
 /// restyles the page: every frame passes the checker, builds the app's screen, and is the same

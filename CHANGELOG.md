@@ -18,6 +18,20 @@
   building x86-64 with `-C target-cpu=native` on AVX-512 hardware should not until then
   (docs/embedding.md).
 
+### Added
+
+- **`App::resend`: the whole screen again, for a renderer recreated while the app runs**
+  (ADR 0069 step 4, "Lifecycle"). When Android recreates an activity (a rotation, a theme
+  change, a return after the system reclaimed its views) the process and the app go on, but the
+  new renderer has no tree and every frame after the first is a patch. `app.resend()` makes the
+  app send, through `on_frame`, exactly the first frame a new subscriber gets for the screen as
+  it now is — the stylesheets with their hashes, the title and the client included — so the host
+  keeps no copy of the screen. It is handled after every event sent before it, loses and repeats
+  no acknowledgement, changes no model and records nothing in a session, so a replay is the same.
+  Nothing new on the wire: only a first frame carries `client`, which is how a renderer starting
+  over finds its frame. It is the host's alone: `GET /__host/screen`, answered only on the host's
+  in-process link, and a 404 over any port.
+
 ## v0.16.0 — 2026-11-29
 
 ### Added
