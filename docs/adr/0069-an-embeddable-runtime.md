@@ -145,7 +145,8 @@ app.stop();                             // and `Drop` stops it too
   Pausing for the background and restoring a model after the OS kills the process are
   specified in the API before step 4 lands, from what Android and iOS actually deliver —
   specified with step 4 (see its "As implemented", *Lifecycle*): `App::model` reads the model
-  as JSON while the app runs, `Config::restore` starts a later process's app from it, and
+  as JSON while the app runs, `Config::restore` starts a later process's app from it,
+  `App::resend` sends the whole screen again to a renderer recreated while the app runs, and
   pausing needs nothing from Helix.
 
 ### D4 — An embedded app has exactly the authority its host gives it
@@ -623,7 +624,8 @@ Step 4 (D3, D4, D6, D7), where the decision above left a choice open:
 - **The surface: one module, and the command line hidden.** `pub mod embed` holds exactly what
   the sketch needs, each item documented, and no signature names an internal type:
   - `App` — `start(Config) -> Result<App, StartError>`, `send(&self, Event) -> Result<(),
-    Stopped>`, `model(&self, Duration) -> Result<String, ModelError>`, `is_running(&self)`,
+    Stopped>`, `resend(&self) -> Result<(), Stopped>` (the whole screen again; *Lifecycle*,
+    below), `model(&self, Duration) -> Result<String, ModelError>`, `is_running(&self)`,
     `stop(self) -> Exit`, and `Drop`, which stops. `Send` and `Sync` (a test says so).
   - `Config` — the sketch's `program`, `args`, `authority`, `record`, `on_frame`, plus
     `on_output` (where output goes), `restore` (the lifecycle's) and `stack_size` (what
@@ -728,11 +730,52 @@ Step 4 (D3, D4, D6, D7), where the decision above left a choice open:
   **start from it in the next process** (`Config::restore`, adopted over `init` as hot reload
   adopts a kept model: its fields over `init`'s, `init` if the view cannot draw it, logged).
   **Pausing needs nothing:** an idle app sleeps in its wait, and the OS's freeze or suspension
-  stops the runtime's thread with the process. Deferred, each with its reason: telling the app
-  it went to the background (`ui.lifecycle(msg)` beside `ui.environment(msg)`, a std.ui and
-  frames.md addition no consumer needs yet: a host can stop and restore instead); a whole
-  screen on demand for a renderer that lost its tree (rust-mobile's tree lives in the process,
-  as long as the app does); several apps per process (D3).
+  stops the runtime's thread with the process.
+
+  **The renderer recreated while the app runs: `App::resend`** (added after step 4 landed,
+  from rust-mobile's Android shell). Android destroys and recreates an activity — a rotation, a
+  theme or configuration change, a return after the system reclaimed its views — while the
+  process and the runtime keep running; the new activity's renderer has no tree, and every
+  frame after the first was a patch, so the host had to keep its own copy of the screen alive
+  across the recreation. `App::resend` asks the loop for the whole screen instead:
+  - *How.* A request on the host's link, `GET /__host/screen`, answered by `host_route` like
+    `GET /__host/model`, so only on the host's in-process link: over TCP (behind the session)
+    and in a window it is the 404 of any unknown path, and a window's page cannot send it at
+    all (`localnet::from_page`). It is a new subscription that **replaces** the host's: in the
+    round that takes it, the old subscription is sent nothing and the new one the round's
+    `first_frame` — so the host gets exactly one frame for that round, never a patch and then
+    the whole screen.
+  - *The wire: nothing new.* The frame is a new subscriber's first frame, byte for byte (the
+    stylesheets with their hashes, the title, the client, the round's `acks`), so a renderer
+    builds from it with the code that builds a first frame. A marker (`"resend": true`, a
+    compatible top-level field) was decided against: the host knows it asked, and a renderer
+    starting over must anyway drop the patches still on their way for the screen it lost, which
+    it can do by what it already reads — only a first frame carries `client` (docs/frames.md
+    now says so). frames.md's accepted set and its pin are unchanged.
+  - *Order and acks.* Each request on the host's link is one round of the loop
+    (`accept_poll` yields one connection per round), in the order the host sent it, so the
+    screen shows every event sent before the resend, whose frames come first; acks ride on the
+    frame of the round that took their event, and in a resend's round on the resend's frame,
+    once — none lost, none repeated.
+  - *The model and the black box.* It changes no model and draws no new screen (the round's
+    tree is the one already drawn, and recorded, after the last change), so **the tape records
+    nothing of it**: not an event, not a view, not an entry of its own. A replay is identical
+    either way, because nothing a replay compares came from it; a marker entry would be one
+    more kind a replay had to skip, for nothing. `tests/embed.rs` records the same session with
+    and without resends among its events, requires the two files to be byte-identical, and
+    replays the one with them on three engines.
+  - *Tests* (`tests/embed.rs`, `tests/cli.rs`): `resend` at once is the SSE path's first frame
+    (the fixture's first line); after events, it is the first frame of an app restored from the
+    same model, byte for byte; an event's frame and its ack come before the resend sent right
+    after it; the patches after a resend apply to it and build the next resend's screen; every
+    frame passes the checker as one stream; only first frames carry `client`; `resend` on an
+    ended app is `Err(Stopped)` (and after `stop` it does not compile: `stop` takes the `App`);
+    `/__host/screen` and `/__host/model` over a `helix run` app's port are 404 (403 without the
+    session) and send no frame, on three engines. No process-wide state was added.
+
+  Deferred, each with its reason: telling the app it went to the background
+  (`ui.lifecycle(msg)` beside `ui.environment(msg)`, a std.ui and frames.md addition no
+  consumer needs yet: a host can stop and restore instead); several apps per process (D3).
 
 - **D7, shown.** `cargo build --lib --no-default-features --features mobile` builds `embed`,
   and `tests/embed.rs` passes in that build and in the default one; CI's `mobile` job runs it

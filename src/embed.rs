@@ -77,7 +77,9 @@
 //! does the same. A program that never waits again (a script, or an `update` that loops
 //! forever) is joined when it ends. For an OS that ends a background process (Android's
 //! low-memory killer, iOS terminating a suspended app), [`App::model`] reads the app's model as
-//! JSON while it runs, and [`Config::restore`] starts the next process's app from it.
+//! JSON while it runs, and [`Config::restore`] starts the next process's app from it. For a
+//! renderer that is recreated while the process and the app go on (Android recreating an
+//! activity), [`App::resend`] sends the whole screen again, so the host keeps no copy of it.
 //! Pausing needs nothing from Helix: an idle app sleeps in its wait, and a frozen process
 //! freezes the runtime's thread with it.
 //!
@@ -329,7 +331,7 @@ pub enum Exit {
     Panicked(String),
 }
 
-/// [`App::send`] after the app ended.
+/// [`App::send`] or [`App::resend`] after the app ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stopped;
 
@@ -419,6 +421,33 @@ impl App {
     pub fn send(&self, event: Event) -> Result<(), Stopped> {
         let tx = self.tx.as_ref().ok_or(Stopped)?;
         tx.send(Incoming::Request { method: "POST".into(), path: "/event".into(), query: String::new(), body: event.json, reply: None })
+            .map_err(|_| Stopped)
+    }
+
+    /// Ask for the whole screen again: the app's loop sends, through [`Config::on_frame`], the
+    /// frame a new subscriber's first frame is — one `replace` of `[]` with the current view,
+    /// the stylesheets with their hashes, the title and the client — so a renderer that has
+    /// lost its tree (Android recreated the activity: a rotation, a theme change, a return after
+    /// the system reclaimed the views) builds the screen from it with nothing kept.
+    ///
+    /// It is handled in order, after every event sent before it, so the screen it sends shows
+    /// them; the frames those events caused come before it, and in the round that takes it the
+    /// loop sends this frame instead of a patch, so no frame and no acknowledgement is lost or
+    /// sent twice. It changes nothing in the app: not the model, not a recorded session. A
+    /// renderer that is starting over drops the frames that arrive before it — the patches of
+    /// the screen it lost — and starts from the first frame that carries `client`, which only a
+    /// whole screen carries. An error once the app has ended; [`App::stop`] takes the `App`, so
+    /// there is no resend after it:
+    ///
+    /// ```compile_fail
+    /// # use helix::embed::{App, Config, Program};
+    /// let app = App::start(Config::new(Program::source("a.helix", "x = 1\n"), |_: &str| {})).unwrap();
+    /// let _ = app.stop();
+    /// let _ = app.resend();
+    /// ```
+    pub fn resend(&self) -> Result<(), Stopped> {
+        let tx = self.tx.as_ref().ok_or(Stopped)?;
+        tx.send(Incoming::Request { method: "GET".into(), path: "/__host/screen".into(), query: String::new(), body: String::new(), reply: None })
             .map_err(|_| Stopped)
     }
 

@@ -57,6 +57,7 @@ with `window: true` in a desktop window, and here. `ui.app` takes the host's lin
 |---|---|
 | `App::start(Config) -> Result<App, StartError>` | Installs the authority, starts the runtime's thread, loads the program, and returns once it is about to run. |
 | `App::send(&self, Event) -> Result<(), Stopped>` | One event, handled in order. From any thread. |
+| `App::resend(&self) -> Result<(), Stopped>` | The whole screen again, through `on_frame`: for a renderer recreated while the app runs. From any thread. |
 | `App::model(&self, Duration) -> Result<String, ModelError>` | The app's model now, as JSON, for `Config::restore` in a later process. |
 | `App::is_running(&self) -> bool` | Whether the program is still running (it can end by itself). |
 | `App::stop(self) -> Exit` | Ends the loop at its next wait, joins the thread, says how it ended. `Drop` does the same. |
@@ -81,7 +82,7 @@ debug one). Helix values never leave it.
 - `on_frame` and `on_output` are called **on the runtime's thread**, in order. Hand each frame
   to the renderer's thread (rust-mobile already does this for the SSE frames it reads). A
   callback must not wait for the thread that calls `stop`: `stop` waits for the runtime.
-- `send` and `model` may be called from any thread; `App` is `Send` and `Sync`.
+- `send`, `resend` and `model` may be called from any thread; `App` is `Send` and `Sync`.
 - The runtime starts no other thread: `stop` joins the one it started, and after it returns no
   frame and no output arrive. (Data-parallel builtins use rayon's global pool, which is the
   host's: Helix never sizes it.)
@@ -142,6 +143,21 @@ stopwatch through `embed` and replays it with the `helix` binary on all three en
   if the view cannot draw it (the reason is logged to `Stream::Err`). A model holding something
   JSON cannot carry (a function, a connection) is `ModelError::NotJson`. A session recorded from
   a restored start records the restored model as its first, so it replays.
+- **The renderer recreated, the app going on.** Android destroys and recreates an activity on a
+  rotation, a theme or locale change, a window resize, or a return after the system reclaimed
+  its views, while the process — and the app's runtime with it — keeps running. The new
+  activity's renderer has no tree, and the frames after the first are patches. Call
+  `app.resend()` once the new renderer exists (in `onCreate`/`onStart` of the new activity, or
+  wherever it is attached): the app sends, through `on_frame`, the first frame a new subscriber
+  gets for the screen as it now is — one `replace` of `[]`, the stylesheets with their hashes,
+  the title, the client — so the host keeps no copy of the screen across the recreation. The
+  frames already on their way are patches of the screen that was lost: the new renderer drops
+  every frame until the first that carries `client`, which only a whole screen carries, and
+  applies everything from there. The resend is handled after every event sent before it (they
+  are in the screen it sends), loses and repeats no acknowledgement, changes nothing in the
+  model, and leaves nothing in a recorded session. (Stopping the app and starting it again from
+  `model` with `restore` also gives a new renderer a first frame, but restarts the app: its
+  `main`, its timers, anything it holds.)
 - **The background.** Nothing is needed from Helix: an idle app sleeps in its wait, and when the
   OS freezes the process (Android's cached-app freezer, iOS suspension) the runtime's thread is
   frozen with it. An app's own timers (`ui.every`) keep running until then.
@@ -175,9 +191,6 @@ does not add.
 - **Several apps in one process.** One runs at a time; the authority and ceiling are the
   process's. In a `--features python` build, one app in a process's life (CPython's names are
   the process's).
-- **A whole screen on demand.** A renderer that loses its tree while the app runs cannot ask for
-  the first frame again; keep the tree for the app's life (a native renderer's lives in the
-  process), or stop and start the app with `restore`.
 - **Lifecycle events for the app.** An app cannot yet learn that it went to the background (a
   `ui.lifecycle(msg)` subscription beside `ui.environment(msg)` would carry it); until then a
   host that must stop an app's timers stops the app and restores it.
