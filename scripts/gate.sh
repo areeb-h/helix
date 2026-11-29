@@ -96,6 +96,7 @@ if [ "$QUICK" = "1" ]; then
       src/fmt.rs) echo "fmt format" ;;
       src/emit_rust.rs) echo "emit rust" ;;
       src/effects.rs|src/capability.rs) echo "effects capab" ;;
+      src/launch.rs) echo "capab cli build bundle replay watch" ;;
       src/doctest.rs) echo "test_ doc" ;;
       src/dataframe.rs|src/backend/*|src/framefmt.rs) echo "dataframe frame csv" ;;
       src/db.rs|src/pg/*) echo "db sql postgres" ;;
@@ -155,6 +156,9 @@ if [ "$QUICK" = "1" ]; then
   else
     echo "no changed file is in the table in scripts/gate.sh, so no CLI test ran"
   fi
+
+  log "process-state (src/ against ADR 0069's audit table)"
+  python3 scripts/process-state.py 2>&1 | tail -12 || rc=1
 
   log "QUICK_RC=$rc — NOT the merge bar: the full gate is 'bash scripts/gate.sh < /dev/null'"
   exit "$rc"
@@ -252,6 +256,13 @@ BIN="$BIN" bash scripts/checkall.sh 2>&1 | tail -1 || rc=1
 # rotted to seventeen dead links before anything read them. Stdlib Python, ~50 ms.
 log "doclinks (every relative .md link resolves)"
 python3 scripts/doclinks.py 2>&1 | tail -6 || rc=1
+
+# Every piece of process-wide state is in ADR 0069's audit table (D5), and nothing outside
+# src/main.rs reads the environment, the executable or the arguments but through src/launch.rs,
+# so an embedded runtime reads none of the host's (D4). A new static, thread-local, environment
+# read or process-wide call fails here until the table says what it is. Stdlib Python, ~0.2 s.
+log "process-state (src/ against ADR 0069's audit table)"
+python3 scripts/process-state.py 2>&1 | tail -12 || rc=1
 
 log "GATE_RC=$rc"
 exit "$rc"
