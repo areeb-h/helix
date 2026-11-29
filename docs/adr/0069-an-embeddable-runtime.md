@@ -390,7 +390,7 @@ Step 3 (D5), where the decision above left a choice open:
   test modules, `pg/connect.rs`'s `getsockopt` inside a `#[test]`); against a file of
   constructed cases (a `static` in a string, a raw string and a comment; `'"'`, `'\''` and
   `'static`; a declaration over two lines; `#[cfg(test)]` before other attributes; `use
-  std::env::{self, var}`); and against the symbols the compiler kept: every one of the 52
+  std::env::{self, var}`); and against the symbols the compiler kept: every one of the 53
   `helix::` symbols in `.data`, `.bss`, `.tdata` and `.tbss` of the `gate` build is a site it
   lists (the literal tables are folded into read-only data and have none). The step-2
   list named `NATIVE_CALLS` and `TEST_CACHE`, which are test-only, and missed the rest of
