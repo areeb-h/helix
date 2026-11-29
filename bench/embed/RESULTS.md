@@ -413,7 +413,13 @@ commit.
 (The sequential wall run after this change read events 20–30% slower; the same binaries
 interleaved on a quiet machine, above, do not differ: that run was the machine's load.)
 
-### 9.4 std.ui parsed once per process (`src/module.rs`, the AST's lambda bodies)
+### 9.4 std.ui parsed once per process — measured, and rejected
+
+**Reverted.** A phone app starts once per process, so this made the common path worse (+1.6% on
+the first start, about 3.8 MB held for the process's life) to speed up restarts, and it widened
+the change (lambda bodies `Rc` → `Arc`) for no gain on that path. The start-up win is to come from
+a precompiled std.ui image instead (section 8, item 2). What was built and measured, for the
+record (the harness's `run.py restart` reproduces the measurement):
 
 In a process that runs apps for a host, the first load of a compiled-in std module keeps its
 parse (`PARSED_STD`, a `OnceLock` per module), and every later load gets a copy instead of lexing

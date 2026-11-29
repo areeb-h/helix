@@ -1119,7 +1119,7 @@ pub struct GroupByData {
 /// an `Rc` so the variant is one word wide.
 pub struct FuncVal {
     pub params: Rc<Vec<String>>,
-    pub body: std::sync::Arc<Expr>,
+    pub body: Rc<Expr>,
     /// Variables captured from the enclosing scope when this was created — a
     /// closure's lexical environment, snapshotted by value (Helix locals are
     /// immutable, so by-value capture is exact). Empty for a top-level `fn`, whose

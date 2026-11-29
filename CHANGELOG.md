@@ -48,10 +48,6 @@ the frames are the same bytes.
 - **An idle embedded app does not wake.** Over the host's link the loop sleeps until its next
   timer, or until the host does something, instead of waking once a second; an idle stopwatch's
   runtime thread goes from 30 wake-ups in 30 s to none. Sockets and windows are unchanged.
-- **The compiled-in std is parsed once per embedded process.** A host that stops and restores its
-  app gets std.ui's parse from the first start: a second start in a process takes 30% fewer
-  instructions (stopwatch, clock), for 1.6% more on the first start and about 4 MB kept for the
-  process. Lambda bodies in the AST are `Arc`s now, so a parse can cross to the next app's thread.
 
 ## v0.16.0 — 2026-11-29
 

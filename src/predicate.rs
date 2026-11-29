@@ -32,6 +32,8 @@
 //! stay as written, for the frame reading. A record's method of such a name receives a
 //! predicate through a binding — the argument position is the frame's.
 
+use std::rc::Rc;
+
 use crate::ast::{BinOp, Expr, InterpPart, Stmt, UnOp};
 use crate::backend::{float_pred_kind, str_fn, validate_scalar, ColExpr};
 use crate::error::HelixError;
@@ -212,7 +214,7 @@ fn rewrite(e: &mut Expr) -> Result<(), HelixError> {
             if let Some(o) = bound {
                 rewrite(o)?;
             }
-            if let Some(b) = std::sync::Arc::get_mut(body) {
+            if let Some(b) = Rc::get_mut(body) {
                 rewrite(b)?;
             }
         }

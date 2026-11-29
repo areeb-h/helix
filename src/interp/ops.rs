@@ -1018,7 +1018,7 @@ fn values_equal_walk(l: &Value, r: &Value) -> bool {
         // had two elements, and `assert_eq(f, f)` failed — on all three engines.
         (Value::Function(a), Value::Function(b)) => {
             Rc::ptr_eq(a, b)
-                || (std::sync::Arc::ptr_eq(&a.body, &b.body)
+                || (Rc::ptr_eq(&a.body, &b.body)
                     && a.captured.len() == b.captured.len()
                     && a.captured
                         .iter()

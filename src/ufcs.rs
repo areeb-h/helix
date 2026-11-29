@@ -145,7 +145,7 @@ fn walk(e: &mut Expr, cx: &Cx, bound: &HashSet<String>) {
             }
             let mut b = bound.clone();
             b.extend(params.iter().cloned());
-            walk(std::sync::Arc::make_mut(body), cx, &b);
+            walk(std::rc::Rc::make_mut(body), cx, &b);
         }
         Expr::Let { bindings, body, .. } => {
             let mut b = bound.clone();
