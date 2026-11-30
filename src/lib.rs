@@ -156,6 +156,7 @@ mod style_palette;
 mod devwatch;
 mod desktop;
 pub mod embed;
+mod stdimage;
 mod strfmt;
 mod suggest;
 mod symbol;

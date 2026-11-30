@@ -134,7 +134,24 @@ pub fn parse_spec(s: &str) -> Result<FormatSpec, String> {
     Ok(FormatSpec { align, zero, width, precision, ty })
 }
 
+/// A spec's fields, as [`FormatSpec::parts`] gives them and [`FormatSpec::from_parts`] takes
+/// them: align, zero, width, precision, type.
+pub(crate) type SpecParts = (Option<Align>, bool, Option<usize>, Option<usize>, Option<char>);
+
 impl FormatSpec {
+    /// The fields, for the standard library's image (`src/stdimage.rs`), which writes a parse
+    /// down and reads it back.
+    #[cfg(test)]
+    pub(crate) fn parts(&self) -> SpecParts {
+        let FormatSpec { align, zero, width, precision, ty } = self;
+        (align.clone(), *zero, *width, *precision, *ty)
+    }
+
+    /// The spec with these fields: [`FormatSpec::parts`] read back.
+    pub(crate) fn from_parts((align, zero, width, precision, ty): SpecParts) -> FormatSpec {
+        FormatSpec { align, zero, width, precision, ty }
+    }
+
     /// Render `v` according to this spec. Returns a message if the value's type is
     /// incompatible with the requested format type (e.g. `:.2f` on a string).
     pub fn apply(&self, v: &Value) -> Result<String, String> {

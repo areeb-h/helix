@@ -707,8 +707,17 @@ impl Loader {
             .read_to_string(&canon)
             .map_err(|e| format!("error: cannot read `{}`: {}\n", canon.shown(), e))?;
         let fname = canon.to_string_lossy().into_owned();
-        let toks = crate::lexer::lex(&src).map_err(|e| e.into_diag(&src, &fname))?;
-        let mut stmts = crate::parser::parse(toks).map_err(|e| e.into_diag(&src, &fname))?;
+        // The text of a standard-library module compiled in is not parsed again: its parse was
+        // made when Helix was built, and is read back from its image — the same tree, by
+        // construction, and a quarter of a small app's start (ADR 0070, src/stdimage.rs). Any
+        // other text, a std module edited since its image was made included, is parsed.
+        let mut stmts = match crate::stdimage::parse_of(&src) {
+            Some(stmts) => stmts,
+            None => {
+                let toks = crate::lexer::lex(&src).map_err(|e| e.into_diag(&src, &fname))?;
+                crate::parser::parse(toks).map_err(|e| e.into_diag(&src, &fname))?
+            }
+        };
 
         // Lower `import python.a.b [as alias]` into `alias = python.import("a.b")`
         // before resolving file imports — so it rides the normal pipeline (and the

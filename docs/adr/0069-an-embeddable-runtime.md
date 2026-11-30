@@ -510,6 +510,7 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/syntaxdocs.rs:43` | `SYNTAX` | immutable | shared | literal table |
 | `src/envdocs.rs:44,234` | `ENV`, `INTERNAL` | immutable | shared | literal tables (the documentation of the variables, not reads of them) |
 | `src/apisearch.rs:90` | `SYNONYMS` | immutable | shared | literal table |
+| `src/stdimage.rs:51,143` | `IMAGES`, `CURRENT` | immutable | shared | the compiled-in images of std's parse (`include_bytes!`), and `OnceLock`s of a fact about constants of the binary: whether an image was made from its compiled-in text by this build's codec (ADR 0070); whoever computes first computes the same answer |
 | `src/module.rs:617` | `EMBEDDED` | immutable | shared | the compiled-in std texts (`include_str!`); a `static` so the binary holds one copy |
 | `src/interp/methods/dna.rs:593` | `LUT` | immutable | shared | a lookup table computed once from constants |
 | `src/interp.rs:1947` | `TRY_KEYS` | immutable | shared | interned field names, the same in every run |
