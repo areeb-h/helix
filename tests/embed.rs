@@ -817,3 +817,48 @@ fn a_second_start_in_a_process_sends_the_same_frames() {
     }
     assert_eq!(runs[0], runs[1], "a second start drew something else");
 }
+
+/// An app whose screen does not depend on the theme, following the device's appearance.
+const FOLLOWS_THE_DEVICE: &str = r#"import std.ui
+
+fn update(m, e) = match e.msg {
+  "env" => {...m, theme: e.value.get("theme") ?? m.theme},
+  "same" => m,
+  _ => m,
+}
+
+fn main() = ui.app({title: "Follows", init: {theme: "dark"}, update: update,
+  view: (m) => ui.el("p", {}, [ui.text("The same words in either theme")]),
+  theme: (m) => m.theme, subscriptions: (m) => [ui.environment("env")]})
+"#;
+
+fn theme_of(frame: &str) -> String {
+    let f: serde_json::Value = serde_json::from_str(frame).expect("a frame is JSON");
+    f["theme"].as_str().expect("every frame names its theme").to_string()
+}
+
+#[test]
+fn a_change_of_theme_alone_reaches_the_host() {
+    let _one = one_at_a_time();
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config::new(Program::source("follows.helix", FOLLOWS_THE_DEVICE), on_frame)).expect("it starts");
+    let send = |e: &str| app.send(Event::from_json(e).expect("an event")).expect("the app runs");
+    let env = |theme: &str| format!(r#"{{"environment":{{"theme":"{theme}","reduced_motion":false,"pointer":"coarse"}}}}"#);
+    assert_eq!(theme_of(&next_frame(&rx, "the first screen")), "dark");
+
+    // The device turns light: no element changes, but the page must, so a frame carries it.
+    send(&env("light"));
+    let light = next_frame(&rx, "the light theme");
+    assert_eq!(theme_of(&light), "light", "{light}");
+    assert!(serde_json::from_str::<serde_json::Value>(&light).unwrap()["ops"].as_array().unwrap().is_empty(), "nothing but the theme changed: {light}");
+
+    // Dark again; then an event that changes nothing sends nothing, and the next change arrives
+    // next (no frame was owed for the round that changed nothing).
+    send(&env("dark"));
+    assert_eq!(theme_of(&next_frame(&rx, "the dark theme")), "dark");
+    send(r#"{"msg":"same","value":null,"mods":""}"#);
+    send(&env("light"));
+    assert_eq!(theme_of(&next_frame(&rx, "light again")), "light");
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "no frame for the round that changed nothing");
+    assert_eq!(app.stop(), Exit::Stopped);
+}

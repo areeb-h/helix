@@ -32,6 +32,14 @@
   over finds its frame. It is the host's alone: `GET /__host/screen`, answered only on the host's
   in-process link, and a 404 over any port.
 
+### Fixed
+
+- **A change of theme alone now reaches the page.** A round that changed only what the app's
+  `theme` returns (an app following the device's appearance through `ui.environment`, whose
+  elements do not depend on it) sent no frame, so the page kept its old theme until something
+  else changed. On a phone, a light device kept a dark app dark. Such a round now sends a frame
+  with no operations and the new theme, to a browser and to an embedding host alike.
+
 ### Performance
 
 The embedded path, measured with `bench/embed` (callgrind instructions; bench/embed/RESULTS.md

@@ -4269,7 +4269,11 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
   # by a new one this round: the old one gets no patch, so the host is sent exactly one frame
   # for the round, the new subscriber's whole screen, with the round's acks on it.
   prior = if st.resubscribed then [] else streams
-  kept = if ops.count() == 0 and not restyled and st.acks.count() == 0 and cl.util.is_missing() then prior else do {
+  # The theme is the page's, not the tree's: a round that changes only the theme (the phone
+  # went dark, and the app follows it with `ui.environment`) has no operations but must still
+  # reach every page.
+  rethemed = changed and theme != theme_of(spec, model)
+  kept = if ops.count() == 0 and not restyled and not rethemed and st.acks.count() == 0 and cl.util.is_missing() then prior else do {
     f = frame(ops, theme, rt2, restyled, st.acks, cl.util)
     prior.filter((s) => s.send(f))
   }
