@@ -611,7 +611,10 @@ fn normalize(p: &Path) -> PathBuf {
 pub const EMBED_ROOT: &str = "<helix>";
 
 /// The embedded standard library, keyed by its path under [`EMBED_ROOT`].
-pub const EMBEDDED: &[(&str, &str)] = &[
+///
+/// A `static`, not a `const`: each use of a `const` may get its own copy of the text in the
+/// binary, and this one was in every build twice (300 KB of std.ui each).
+pub static EMBEDDED: &[(&str, &str)] = &[
     // The app runtime and component library (ADR 0055): `import std.ui`.
     ("std/ui.helix", include_str!("../std/ui.helix")),
     // Exhaustive checking of rules (ADR 0065): `import std.model`.
