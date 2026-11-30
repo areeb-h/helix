@@ -964,6 +964,8 @@ a timing before verifying the response.**
 - **A stale server answered the first run.** An older `helix` still held the port, and
   `listen` uses `SO_REUSEPORT` for sharding — so the new binary bound the SAME port and the
   kernel split requests between two different programs. Only `ss -lntp` revealed it.
+  (Fixed since: only a sharded listener's own shards set `SO_REUSEPORT`, and a held port is
+  refused, so a second app moves to the next free port and says so.)
 - **Python's first number was a flat 44 ms at every concurrency.** Flat against concurrency is
   a fixed delay, not work: `BaseHTTPRequestHandler` leaves Nagle on.
   `disable_nagle_algorithm = True` moved it 177 → 4,359 req/s, a **25x** swing that had

@@ -18,6 +18,23 @@
   building x86-64 with `-C target-cpu=native` on AVX-512 hardware should not until then
   (docs/embedding.md).
 
+### Fixed
+
+- **Two `helix run` apps asked for the same port no longer both get it.** Every listener set
+  `SO_REUSEPORT`, which exists for `listen(port, shards)`'s shards, so a second app asking for a
+  port the first held bound it too instead of moving to the next free one, and the Linux kernel
+  split connections between the two processes: a page served by one posted its events to the
+  other, and the session cookie one issued got a 403 from the other on about half the requests.
+  A one-shard listener (every `ui.app`) is now a plain bind, which a live listener refuses, so the
+  second app says `port 8080 is in use, so … is on port 8081` and serves there. `SO_REUSEPORT` is
+  set only for a sharded listener's shards, and the primary first checks that no live listener
+  holds the port, so a second sharded program is refused too. `--watch` restarts are unaffected:
+  they stop the old start before the new one binds, and `SO_REUSEADDR` (still set on Unix) covers
+  its connections in `TIME_WAIT`. Not a cross-user hole: Linux lets only sockets of the same
+  effective user share a port this way, so it was one user's own apps colliding. A port in use is
+  now reported in the same words on every OS ("it is already in use"), which is what lets
+  `std.ui` find the next port on Windows too, whose own message never said "in use".
+
 ### Added
 
 - **`App::resend`: the whole screen again, for a renderer recreated while the app runs**

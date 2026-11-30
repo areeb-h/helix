@@ -676,6 +676,73 @@ fn http_server_shards_across_workers() {
     let _ = std::fs::remove_file(&src);
 }
 
+/// A second sharded program asking for a port the first one's shards hold is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_sharded_program_cannot_join_a_held_port() {
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+
+    // `listen(port, 2)` shares its port among ITS OWN shards with SO_REUSEPORT. Until v0.16.1 a
+    // second program doing the same joined that group, and the kernel split connections
+    // between two programs; it must be told the port is in use instead.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let prog = format!("fn srv(l) = do {{\n  c = l.accept()\n  c.respond({{ status: 200, text: \"x\" }})\n  srv(l)\n}}\nsrv(listen({port}, 2))\n");
+    let src = std::env::temp_dir().join(format!("helix_serve_shard_held_{}.helix", std::process::id()));
+    std::fs::write(&src, &prog).unwrap();
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut first = Running(
+        Command::new(env!("CARGO_BIN_EXE_helix"))
+            .arg(&src)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn the server"),
+    );
+    // Both shards are bound once it announces them (the announcement follows the primary's bind,
+    // and a shard's bind is the first thing its re-run does; give it a moment).
+    let mut said = String::new();
+    BufReader::new(first.0.stderr.take().unwrap()).read_line(&mut said).unwrap();
+    assert!(said.contains("2 shards"), "{said}");
+    std::thread::sleep(Duration::from_millis(300));
+    for env in [&[][..], &[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+        let mut second = Running(
+            Command::new(env!("CARGO_BIN_EXE_helix"))
+                .arg(&src)
+                .envs(env.iter().copied())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("failed to run the second server"),
+        );
+        // A program that DID bind serves forever: give it a deadline rather than wait on it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(s) = second.0.try_wait().unwrap() {
+                break Some(s);
+            }
+            if std::time::Instant::now() > deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(status.is_some(), "{env:?}: the second sharded program bound a held port and is serving on it");
+        let mut err = String::new();
+        std::io::Read::read_to_string(&mut second.0.stderr.take().unwrap(), &mut err).unwrap();
+        assert_eq!(status.unwrap().code(), Some(1), "{env:?}: {err}");
+        assert!(err.contains(&format!("could not bind 127.0.0.1:{port}: it is already in use")), "{env:?}: {err}");
+    }
+    let _ = std::fs::remove_file(&src);
+}
+
 /// A sharded server's listening sockets are close-on-exec, as `TcpListener::bind`'s are.
 /// v0.14.0 made them with a bare `socket()`, so every program the app ran inherited them and
 /// could accept the app's connections.
@@ -7570,6 +7637,93 @@ fn an_app_whose_port_is_taken_starts_on_the_next_free_one() {
     assert_eq!(notice.trim(), format!("port {port} is in use, so Stopwatch is on port {}", port + 1), "{notice}{link}");
     assert!(link.contains(&format!("http://127.0.0.1:{}/?token=", port + 1)), "{link}");
     drop(held);
+}
+
+/// Two `helix run` apps asking for the same port end up on DIFFERENT ports, and each one's
+/// session is good only on its own. Until v0.16.1 every listener set `SO_REUSEPORT` (it is for
+/// `listen(port, shards)`'s shards), so the second app bound the held port too and the kernel
+/// split connections between the two: a page from one posted its events to the other, and the
+/// cookie one issued got a 403 from the other about half the time.
+#[test]
+fn two_apps_asking_for_one_port_get_two_ports_and_keep_their_sessions_apart() {
+    use std::io::{BufRead, BufReader};
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    // Binding is not the engines', but each engine runs `std.ui`'s search for a free port.
+    for env in [&[][..], &[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+        // A port nothing holds, and the next one free too (where the second app should land).
+        let port = loop {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = l.local_addr().unwrap().port();
+            if p < 65535 && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok() {
+                break p;
+            }
+        };
+        // Start one app and read what it says up to its link: (everything said, link port, token).
+        let start = |port: u16| {
+            let mut run = Running(
+                Command::new(env!("CARGO_BIN_EXE_helix"))
+                    .current_dir(env!("CARGO_MANIFEST_DIR"))
+                    .args(["run", "examples/apps/stopwatch.helix", "--port", &port.to_string()])
+                    .envs(env.iter().copied())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut err = BufReader::new(run.0.stderr.take().unwrap());
+            let mut said = String::new();
+            let url = loop {
+                let mut line = String::new();
+                assert!(err.read_line(&mut line).unwrap_or(0) > 0, "{env:?}: the app stopped before printing its link:\n{said}");
+                said.push_str(&line);
+                if let Some(u) = line.split_whitespace().find(|w| w.starts_with("http://127.0.0.1:") && w.contains("?token=")) {
+                    break u.to_string();
+                }
+            };
+            let on: u16 = url["http://127.0.0.1:".len()..].split('/').next().unwrap().parse().unwrap();
+            let token = url.split("token=").nth(1).unwrap().to_string();
+            (run, said, on, token)
+        };
+        let (_a, said_a, port_a, token_a) = start(port);
+        let (_b, said_b, port_b, token_b) = start(port);
+        assert_eq!(port_a, port, "{env:?}: {said_a}");
+        assert_ne!(port_b, port_a, "{env:?}: the second app bound the port the first one holds:\n{said_b}");
+        assert!(said_b.contains(&format!("port {port} is in use, so Stopwatch is on port {port_b}")), "{env:?}: {said_b}");
+
+        // Each link trades its token for that app's cookie.
+        let cookie = |on: u16, token: &str| {
+            let traded = wire_ask(on, &format!("GET /?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{on}\r\nConnection: close\r\n\r\n"));
+            assert!(traded.starts_with("HTTP/1.1 303"), "port {on}: {traded}");
+            let set = traded.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).expect("the session cookie");
+            set.split(';').next().unwrap().to_string()
+        };
+        let (cookie_a, cookie_b) = (cookie(port_a, &token_a), cookie(port_b, &token_b));
+        let status = |on: u16, cookie: &str| {
+            let got = wire_ask(on, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{on}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"));
+            got.split_whitespace().nth(1).unwrap_or("").to_string()
+        };
+        // Every time, not most of the time: with a shared port the kernel picks the process per
+        // connection, so one lucky answer proves nothing.
+        for _ in 0..10 {
+            assert_eq!(status(port_a, &cookie_a), "200", "{env:?}: the first app refused its own session");
+            assert_eq!(status(port_b, &cookie_b), "200", "{env:?}: the second app refused its own session");
+        }
+        // A browser sends 127.0.0.1's cookies to every port, so each app is shown the other's
+        // cookie under its own name too. Neither may take it.
+        let value = |c: &str| c.split_once('=').unwrap().1.to_string();
+        for (on, other, name) in [(port_a, &cookie_b, &cookie_a), (port_b, &cookie_a, &cookie_b)] {
+            let renamed = format!("{}={}", name.split_once('=').unwrap().0, value(other));
+            assert_eq!(status(on, other), "403", "{env:?}: port {on} took the other app's cookie {other}");
+            assert_eq!(status(on, &renamed), "403", "{env:?}: port {on} took the other app's session as {renamed}");
+        }
+    }
 }
 
 #[test]

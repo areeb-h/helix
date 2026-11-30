@@ -248,35 +248,63 @@ pub fn listen(port: i64, shards: i64, line: usize, col: usize) -> Result<Value, 
     if shards < 1 {
         return Err(HelixError::new(format!("`listen` needs at least 1 shard, got {shards}"), line, col));
     }
-    let listener = bind_listener(port as u16, line, col)?;
+    let shard = IS_SHARD.with(Cell::get);
+    let listener = bind_listener(port as u16, shards > 1, shard, line, col)?;
     // The primary worker (not itself a shard) spawns the rest.
-    if shards > 1 && !IS_SHARD.with(Cell::get) {
+    if shards > 1 && !shard {
         spawn_shards(shards as usize, line, col)?;
     }
     Ok(Value::Net(Rc::new(NetHandle::Listener(listener))))
 }
 
-/// Bind a loopback listener. On Linux it sets `SO_REUSEPORT`/`SO_REUSEADDR` so multiple
-/// shard workers can bind the same port and the kernel load-balances; elsewhere it falls
-/// back to a plain bind (so `shards > 1` would fail on the second bind — sharding is
-/// Linux-only for now).
-fn bind_listener(port: u16, line: usize, col: usize) -> Result<TcpListener, HelixError> {
+/// Bind a loopback listener. **A port another live listener holds is refused** ("already in
+/// use"), so `std.ui`'s `listen_from` moves on to the next one, as `helix run` promises.
+///
+/// - One shard (every `ui.app`, every plain `listen(port)`): `TcpListener::bind`. On Unix that
+///   sets `SO_REUSEADDR` and close-on-exec: a restart (`--watch` kills the old start, waits
+///   for it, then starts the new one) can rebind over the old start's connections in
+///   `TIME_WAIT`, and a live listener on the port still makes the bind fail — on Linux
+///   `SO_REUSEADDR` never lets two sockets listen on one address. On Windows std sets no
+///   option, which is what is wanted there: Windows' `SO_REUSEADDR` WOULD let a second socket
+///   take a bound port. (`SO_EXCLUSIVEADDRUSE`, which would also refuse a later program that
+///   asks for `SO_REUSEADDR` itself, has no safe wrapper in the tree, and this file uses no
+///   `unsafe`.) On macOS `SO_REUSEADDR` lets a specific address share a port with a WILDCARD
+///   listener (`0.0.0.0:8080`), BSD's long-standing rule, but not with another `127.0.0.1`
+///   listener on it.
+/// - `shards > 1` (Linux): every shard's socket sets `SO_REUSEPORT`, which is how N sockets
+///   share the port and the kernel spreads connections over them. The option is the whole
+///   problem outside one process — two programs of the same user that both set it BOTH get
+///   the port, and the kernel splits connections between them (a page served by one posting
+///   its events to the other) — so it is set only for shards, never for a one-shard listener,
+///   and the primary first checks with a plain bind that no live listener holds the port, so a
+///   second sharded program is refused like any other. What is left is the instant between that
+///   check and the shared bind, in which only another `SO_REUSEPORT` socket of the same user
+///   could slip in. Elsewhere `shards > 1` binds plainly, so the second shard's bind fails —
+///   sharding is Linux-only for now.
+fn bind_listener(port: u16, sharded: bool, shard: bool, line: usize, col: usize) -> Result<TcpListener, HelixError> {
     let bind_err = |e: std::io::Error| {
-        HelixError::new(format!("could not bind 127.0.0.1:{port}: {e}"), line, col)
+        // The OS's own words differ ("Address already in use", Windows' "Only one usage of each
+        // socket address…"), and `std.ui` decides whether to try the next port by them.
+        let why = if e.kind() == std::io::ErrorKind::AddrInUse { "it is already in use".to_string() } else { e.to_string() };
+        HelixError::new(format!("could not bind 127.0.0.1:{port}: {why}"), line, col)
             .hint("the port may already be in use — try another, or stop the process holding it.")
     };
+    let plain = || TcpListener::bind(("127.0.0.1", port)).map_err(bind_err);
     #[cfg(target_os = "linux")]
-    {
-        bind_reuseport(port).map_err(bind_err)
+    if sharded {
+        if !shard {
+            drop(plain()?);
+        }
+        return bind_reuseport(port).map_err(bind_err);
     }
     #[cfg(not(target_os = "linux"))]
-    {
-        TcpListener::bind(("127.0.0.1", port)).map_err(bind_err)
-    }
+    let _ = (sharded, shard);
+    plain()
 }
 
 /// Create a `127.0.0.1:port` listener with `SO_REUSEPORT` + `SO_REUSEADDR` set before
-/// bind, so N worker sockets can share the port and the kernel distributes connections.
+/// bind, so N shard sockets of ONE program can share the port and the kernel distributes
+/// connections. Only `bind_listener`'s sharded path calls it, after checking the port is free.
 #[cfg(target_os = "linux")]
 fn bind_reuseport(port: u16) -> std::io::Result<TcpListener> {
     use rustix::net::{AddressFamily, SocketFlags, SocketType, sockopt};
