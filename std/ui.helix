@@ -4418,10 +4418,10 @@ fn runtime(spec, port, generation) = do {
 # Served on 127.0.0.1 to a browser, behind the session (see "The session").
 fn serve_tcp(spec, windowed, generation) = do {
   wanted = if spec.get("port").is_missing() then 8080 else spec.port
-  bound = listen_from(wanted, wanted, 20)
+  bound = listen_from(wanted, wanted, 20, missing)
   l = bound.l
   port = bound.port
-  moved = if port == wanted or (generation ?? 1) > 1 then false else elog("port {wanted} is in use, so {spec.title} is on port {port}")
+  moved = if port == wanted or (generation ?? 1) > 1 then false else elog("port {wanted} is {bound.why}, so {spec.title} is on port {port}")
   reload = if generation.is_missing() then false else generation > 1
   rt = runtime(spec, port, generation)
   url = "http://127.0.0.1:{port}/?token={rt.token}"
@@ -4437,11 +4437,26 @@ fn serve_tcp(spec, windowed, generation) = do {
 
 # The first free port from `port`: another dev server on 8080 should not stop an app starting.
 # A reload under `--watch` searches the same way, so it lands where the first start did.
-fn listen_from(first, port, tries) = do {
+# It moves on from a port another program holds ("in use") and, on Windows, from one in an
+# excluded range ("reserved": Hyper-V, WSL and Docker reserve blocks of ports). Any other
+# failure stops it, because the next port fails the same way: on Unix a port below 1024 is
+# refused for want of privilege, and so is the one after it. `why` is what kept `first`.
+fn listen_from(first, port, tries, why) = do {
   r = try listen(port)
-  if r.ok then {l: r.value, port: port} else if tries > 1 and "{r.error}".contains("in use") then listen_from(first, port + 1, tries - 1) else
-    if port == first then raise("{r.error}", "the port may already be in use — try another with `--port`, or stop the process holding it.") else
+  e = if r.ok then "" else "{r.error}"
+  now = if e.contains("in use") then "in use" else if e.contains("reserved") then "reserved" else ""
+  if r.ok then {l: r.value, port: port, why: why ?? ""} else if tries > 1 and now != "" then listen_from(first, port + 1, tries - 1, why ?? now) else
+    if port == first then raise(e, bind_hint(now, port)) else
+    if now == "reserved" or (why ?? "") == "reserved" then raise("ports {first} to {port} are all in use or reserved", bind_hint("reserved", port)) else
     raise("ports {first} to {port} are all in use", "pass a free one with `--port`, or stop what holds them.")
+}
+
+# What to do about the port `listen_from` stopped at, by why it was refused (`listen`'s own hint
+# does not survive the `try`).
+fn bind_hint(now, port) = match now {
+  "reserved" => "`netsh int ipv4 show excludedportrange protocol=tcp` lists the reserved ranges; pass a port outside them with `--port`.",
+  "in use" => "try another with `--port`, or stop the process holding it.",
+  _ => if port < 1024 then "a port below 1024 needs root or CAP_NET_BIND_SERVICE; pass one above it with `--port`." else "pass another port with `--port`.",
 }
 
 # Replay a list of events through `update` and return every screen as HTML — the property a

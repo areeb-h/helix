@@ -266,9 +266,15 @@ pub fn listen(port: i64, shards: i64, line: usize, col: usize) -> Result<Value, 
 ///   `TIME_WAIT`, and a live listener on the port still makes the bind fail — on Linux
 ///   `SO_REUSEADDR` never lets two sockets listen on one address. On Windows std sets no
 ///   option, which is what is wanted there: Windows' `SO_REUSEADDR` WOULD let a second socket
-///   take a bound port. (`SO_EXCLUSIVEADDRUSE`, which would also refuse a later program that
-///   asks for `SO_REUSEADDR` itself, has no safe wrapper in the tree, and this file uses no
-///   `unsafe`.) On macOS `SO_REUSEADDR` lets a specific address share a port with a WILDCARD
+///   take a bound port. What Windows leaves open is a LATER program of the same user that sets
+///   `SO_REUSEADDR` itself: it can still bind the address and take some of the app's
+///   connections, which only `SO_EXCLUSIVEADDRUSE` set on this socket before `bind` would
+///   refuse. Nothing sets it, because no safe way to set it exists (checked 2026-11-30): `socket2`
+///   0.6.5 and `rustix` 1.1.6 are the newest releases of both and neither has the option, and
+///   every other crate in `Cargo.lock` that could reach it (`windows`, `windows-sys`, `winapi`)
+///   offers only the raw `setsockopt`, an `unsafe fn`, which this project does not add. Two
+///   Helix apps are still kept apart (neither sets `SO_REUSEADDR` on Windows); set the option
+///   here when one of those crates wraps it. On macOS `SO_REUSEADDR` lets a specific address share a port with a WILDCARD
 ///   listener (`0.0.0.0:8080`), BSD's long-standing rule, but not with another `127.0.0.1`
 ///   listener on it.
 /// - `shards > 1` (Linux): every shard's socket sets `SO_REUSEPORT`, which is how N sockets
@@ -285,9 +291,8 @@ fn bind_listener(port: u16, sharded: bool, shard: bool, line: usize, col: usize)
     let bind_err = |e: std::io::Error| {
         // The OS's own words differ ("Address already in use", Windows' "Only one usage of each
         // socket address…"), and `std.ui` decides whether to try the next port by them.
-        let why = if e.kind() == std::io::ErrorKind::AddrInUse { "it is already in use".to_string() } else { e.to_string() };
-        HelixError::new(format!("could not bind 127.0.0.1:{port}: {why}"), line, col)
-            .hint("the port may already be in use — try another, or stop the process holding it.")
+        let (why, hint) = bind_failure(port, &e, cfg!(windows));
+        HelixError::new(format!("could not bind 127.0.0.1:{port}: {why}"), line, col).hint(hint)
     };
     let plain = || TcpListener::bind(("127.0.0.1", port)).map_err(bind_err);
     #[cfg(target_os = "linux")]
@@ -300,6 +305,37 @@ fn bind_listener(port: u16, sharded: bool, shard: bool, line: usize, col: usize)
     #[cfg(not(target_os = "linux"))]
     let _ = (sharded, shard);
     plain()
+}
+
+/// Why a bind of `127.0.0.1:port` failed, in the words `std.ui`'s `listen_from` decides by: it
+/// moves on to the next port for "in use" and for "reserved", and for nothing else.
+///
+/// - `AddrInUse` is "it is already in use" on every OS (Windows' own words never say "in use").
+/// - `PermissionDenied` on WINDOWS is "it is reserved". A plain loopback bind (no socket
+///   options, see `bind_listener`) is refused with `WSAEACCES` there when the port is in an
+///   excluded range (`netsh int ipv4 show excludedportrange protocol=tcp`): Hyper-V, WSL, WinNAT
+///   and Docker reserve blocks of ports, often common dev ports, and the blocks move between
+///   boots. Windows has no privileged ports, so the next port may well be free, which is exactly
+///   what `listen_from` is for.
+/// - `PermissionDenied` elsewhere is the OS's own words, so `listen_from` stops: on Unix it is
+///   a port below 1024 without the privilege to bind one, or a security policy (SELinux), and
+///   the next port is refused the same way: moving on would try twenty and then call them all
+///   "in use".
+fn bind_failure(port: u16, e: &std::io::Error, windows: bool) -> (String, &'static str) {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::AddrInUse => {
+            ("it is already in use".to_string(), "try another port, or stop the process holding it.")
+        }
+        ErrorKind::PermissionDenied if windows => (
+            "it is reserved (Windows refused it, as it does for a port in an excluded range)".to_string(),
+            "`netsh int ipv4 show excludedportrange protocol=tcp` lists the ranges Hyper-V, WSL and Docker reserve; try a port outside them.",
+        ),
+        ErrorKind::PermissionDenied if port < 1024 => {
+            (e.to_string(), "a port below 1024 needs root or CAP_NET_BIND_SERVICE — try one above 1024.")
+        }
+        _ => (e.to_string(), "try another port, or stop the process holding it."),
+    }
 }
 
 /// Create a `127.0.0.1:port` listener with `SO_REUSEPORT` + `SO_REUSEADDR` set before
@@ -1811,6 +1847,45 @@ fn reason_phrase(status: i64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `std.ui`'s `listen_from` moves to the next port when a bind failure says "in use" or
+    /// "reserved", and only then. A port in a Windows excluded range (Hyper-V, WSL and Docker
+    /// reserve blocks of them) is refused with `WSAEACCES`; before this it was reported in
+    /// Windows' own words, so an app whose port fell in a range did not start at all. On Unix
+    /// the same kind is a port below 1024, and the next port is refused the same way, so it
+    /// must NOT say either word.
+    #[test]
+    fn a_bind_failure_says_in_use_or_reserved_only_when_the_next_port_may_be_free() {
+        use std::io::{Error, ErrorKind};
+        let in_use = Error::from(ErrorKind::AddrInUse);
+        let denied = Error::from(ErrorKind::PermissionDenied);
+        for windows in [false, true] {
+            assert_eq!(bind_failure(8080, &in_use, windows).0, "it is already in use");
+        }
+        let (why, hint) = bind_failure(8080, &denied, true);
+        assert!(why.starts_with("it is reserved") && !why.contains("in use"), "{why}");
+        assert!(hint.contains("excludedportrange"), "{hint}");
+        for port in [80, 8080] {
+            let (why, _) = bind_failure(port, &denied, false);
+            assert!(!why.contains("in use") && !why.contains("reserved"), "{port}: {why}");
+        }
+        assert!(bind_failure(80, &denied, false).1.contains("below 1024"));
+        let other = Error::from(ErrorKind::AddrNotAvailable);
+        for windows in [false, true] {
+            let (why, _) = bind_failure(8080, &other, windows);
+            assert!(!why.contains("in use") && !why.contains("reserved"), "{why}");
+        }
+    }
+
+    /// What `bind_failure` rests on: std reports Windows' `WSAEACCES` (10013) as
+    /// `PermissionDenied` and `WSAEADDRINUSE` (10048) as `AddrInUse`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_bind_errors_have_the_kinds_bind_failure_reads() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(Error::from_raw_os_error(10013).kind(), ErrorKind::PermissionDenied);
+        assert_eq!(Error::from_raw_os_error(10048).kind(), ErrorKind::AddrInUse);
+    }
 
     /// A streaming connection on a real socket, as `accept_poll` makes one, and its client.
     fn streaming_pair() -> (Rc<NetHandle>, Rc<NetHandle>, TcpStream) {

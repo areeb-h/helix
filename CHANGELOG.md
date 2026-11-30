@@ -34,6 +34,18 @@
   effective user share a port this way, so it was one user's own apps colliding. A port in use is
   now reported in the same words on every OS ("it is already in use"), which is what lets
   `std.ui` find the next port on Windows too, whose own message never said "in use".
+- **An app whose port Windows reserves starts on the next one.** Hyper-V, WSL, WinNAT and Docker
+  reserve blocks of ports (`netsh int ipv4 show excludedportrange protocol=tcp`), often common
+  dev ports, and a bind in one is refused with `WSAEACCES`, which was reported in Windows' own
+  words, so the app did not start at all. It is now "it is reserved", `std.ui` moves on from it
+  as from a port in use (`port 8080 is reserved, so … is on port 8081`), and if twenty ports in a
+  row are refused the error names the `netsh` command. Elsewhere a refused port still stops the
+  app, with the reason: on Unix it is a port below 1024 for a user without the privilege, the
+  next port is refused the same way, and the hint now says so instead of "may already be in
+  use". Still open on Windows: a later program of the same user that sets `SO_REUSEADDR` itself
+  can bind an app's port and take some of its connections. Only `SO_EXCLUSIVEADDRUSE` would
+  refuse it, and no crate in the tree sets that option without new `unsafe` (bind_listener in
+  `src/serve.rs` records what was checked).
 
 ### Added
 

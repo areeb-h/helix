@@ -7609,6 +7609,35 @@ fn open_window_shows_only_the_apps_own_page() {
 /// view uses, a frame whose view uses new ones carries the stylesheet for all seen so far, and
 /// a frame with no new classes carries none. A class from data that tries to break out of its
 /// rule produces nothing.
+/// A port the app may not bind at all is not a port in use: on Unix, a port below 1024 for a
+/// user without the privilege. The next port is refused the same way, so the app stops there
+/// and says why, rather than trying twenty and calling them all "in use". (A port Windows
+/// reserves, which the next may not be, is moved on from: see `bind_failure` in serve.rs.)
+/// Skipped as root, or where unprivileged users may bind low ports (many containers).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_app_refused_a_privileged_port_stops_and_says_why() {
+    let uid = Command::new("id").arg("-u").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).ok();
+    let start = std::fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start").unwrap_or_default();
+    if uid.as_deref().is_some_and(|u| u != "0") && start.trim().parse::<u32>().is_ok_and(|s| s > 1023) {
+        for env in [&[][..], &[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+            let out = Command::new(env!("CARGO_BIN_EXE_helix"))
+                .args(["run", "examples/apps/stopwatch.helix", "--port", "1023"])
+                .envs(env.iter().copied())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{env:?}: {err}");
+            assert!(err.contains("could not bind 127.0.0.1:1023: Permission denied"), "{env:?}: {err}");
+            assert!(err.contains("a port below 1024 needs root or CAP_NET_BIND_SERVICE"), "{env:?}: {err}");
+            assert!(!err.contains("in use"), "{env:?}: {err}");
+        }
+    } else {
+        eprintln!("skipped: this user may bind port 1023 (uid {uid:?}, ip_unprivileged_port_start {})", start.trim());
+    }
+}
+
 #[test]
 fn an_app_whose_port_is_taken_starts_on_the_next_free_one() {
     use std::io::{BufRead, BufReader};
