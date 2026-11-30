@@ -56,6 +56,19 @@ the frames are the same bytes.
 - **An idle embedded app does not wake.** Over the host's link the loop sleeps until its next
   timer, or until the host does something, instead of waking once a second; an idle stopwatch's
   runtime thread goes from 30 wake-ups in 30 s to none. Sockets and windows are unchanged.
+- **The standard library is not parsed again on every start** (ADR 0070). The parse of each
+  compiled-in std module is made ahead of time and compiled in as an image (`src/stdimage/`),
+  read back instead of lexing and parsing when the text to parse is byte for byte the
+  compiled-in text — wherever it was found — and held to `encode(parse(text))` by a test, so a
+  std or parser change that alters the tree fails the gate until the images are made again
+  (`UPDATE_STD_IMAGE=1 cargo test --lib stdimage`); an edited std file is parsed at once in the
+  meantime. Nothing after the parse is cached: the check, the fold and the compile depend on the
+  app. A small app starts in 28% fewer instructions (stopwatch 217 M -> 156 M, clock 212 M ->
+  151 M; the gallery 12% fewer) and a fresh process reaches its first frame ~30% sooner (stopwatch
+  43.5 -> 30.3 ms here). Programs, errors and frames are byte-identical.
+- **One copy of std's text in the binary, not two.** `EMBEDDED` was a `const`, copied at each use;
+  as a `static` it saves 300 KB, which pays for the image: a stripped `helix` and a phone host are
+  each ~45 KB smaller than before both changes.
 
 ## v0.16.0 — 2026-11-29
 
