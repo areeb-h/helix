@@ -8,7 +8,9 @@ patches it, and reports what the person did. This document is enough to write a 
 `tests/frames/check.rs` is the same contract as a program, and every frame the stopwatch, the
 component gallery and the file manager send in CI is checked against it on all three engines.
 
-Version 1 is current. Its frames carry `"v": 1`.
+Version 1 is current, at revision 1.1: [host requests](#requests-11) (ADR 0071 D5) added the
+`requests` field. A top-level field is a compatible addition (below), so its frames still carry
+`"v": 1`, and a frame with no requests is the same bytes as before 1.1.
 
 ## Compatibility
 
@@ -99,6 +101,7 @@ A frame is a JSON object. Its fields, in the order a renderer should apply them:
 | `title` | string | first frame | The document's title. |
 | `acks` | list of strings, each ≤ 40 characters | when an event this round carried a `seq` | The `seq` of every event `update` took in the round that made this frame, in order — on every subscriber's frame of that round, a first frame included (see [Acknowledgements](#acknowledgements)). |
 | `ops` | list of operations | every frame | The patch, applied in order (below). It may be empty: a frame can carry only `acks`, or only styles. |
+| `requests` | `{add: [{key, kind, args}], cancel: [key]}` | when the app asks the host for something, or stops asking (1.1) | [Host requests](#requests-11): what to start and what to stop. Absent when there is nothing in either list. |
 | `theme` | `"light"` or `"dark"` | every frame | The app's theme, set on the document as `data-theme` (`"light"` when the app has no `theme`). Never anything else: a `theme` function that returns another value, or raises, is refused by the runtime like a failing view (the round's events are undone, the error is logged, no frame is sent; at startup the app does not start). |
 
 The **first frame** of a subscription is the whole screen: its `ops` is one `replace` of `[]`,
@@ -263,6 +266,10 @@ An event is a JSON object, `POST`ed as the body of `/event` (or sent over the li
 | `seq` | string, ≤ 40 characters | On field edits and gestures that let go: a name for this event, echoed in `acks`. |
 | `done`, `drag`, `dropped` | as above | On resizes, drags and drops. |
 
+**A request's answer** (1.1) is `{"request": <key>, "result": {"status": …, …}}`: the answer to
+a request a frame's `requests.add` carried (see [Requests](#requests-11)). The runtime turns it
+into `update`'s event `{msg, value: <result>, key}`.
+
 **An environment report** is the other body a renderer posts: `{"environment": {safe_area:
 {top, right, bottom, left}, corner_radius, theme, reduced_motion, reduced_transparency, contrast,
 pointer, width, height}}` — sizes in CSS pixels (`corner_radius` `null` where the renderer cannot
@@ -300,6 +307,89 @@ typed; after that, a value that differs from what the field sent is the app's an
 cleared by Escape) and the field shows it. A released gesture's node springs from where it was
 let go to where the frame that acknowledges it puts it.
 
+## Requests (1.1)
+
+An app reaches the device — the share sheet, the clipboard, a notification, the camera — through
+REQUESTS ([ADR 0071](adr/0071-host-requests.md)). The app lists them as a function of its model
+(`requests: (m) => [ui.request(msg, kind, args, key)]`); after each round that changed the model
+the runtime compares the list with the last one, by key, and a frame says what changed:
+
+```json
+{"ops": [], "requests": {"add": [{"args": {"text": "hello"}, "key": "shared", "kind": "share"}], "cancel": []}, "theme": "light", "v": 1}
+```
+
+- **`add`**: requests to carry out, each once. `key` names it (1 to 128 characters), `kind` says
+  what it is (below), `args` is an object of what it needs. A key is never sent again while it is
+  in flight, nor while the app still lists it after it was answered.
+- **`cancel`**: keys of requests the app no longer asks for. Stop what can be stopped (close the
+  camera); do not answer it — an answer that arrives for it anyway is dropped by the runtime.
+- A renderer applies `cancel` before `add`: a key can be cancelled and asked again in one frame.
+- `requests` rides on every frame of the round that made it (each subscriber's patch, and a
+  first frame sent in that round), and is absent when both lists are empty. Requests made while
+  no renderer is subscribed wait for the first frame one is sent. A renderer that is sent a
+  request answers it once; with several renderers subscribed (two browser tabs) each is sent it,
+  the first answer counts and the others are dropped. A native host has one renderer.
+- A frame that a renderer drops while it starts over (after `App::resend`, until a frame with
+  `client`) may carry requests: a host keeps the requests it reads from every frame, applied or
+  not.
+
+**The answer** is an event the renderer posts (or the host sends, `Event::result`):
+`{"request": <key>, "result": {"status": …}}`, at most **65,536 characters** of JSON; a larger
+one, or one whose `status` is not one of these, reaches the app as `{status: "error", error}`:
+
+| `status` | Meaning |
+|---|---|
+| `ok` | Done; `value` holds the result (each kind's, below). |
+| `cancelled` | The person backed out (closed the share sheet, the camera). |
+| `denied` | The platform refused permission this time; `rationale: true` when it advises explaining before asking again. |
+| `blocked` | Permission is refused until the person changes it in the settings. |
+| `refused` | The app is not granted the kind's family. The runtime answers this itself and never sends such a request; a renderer does not. |
+| `unsupported` | This renderer cannot do this kind. **A renderer answers `unsupported` to a kind it does not know.** |
+| `error` | It failed; `error` says why. |
+
+The app's `update` gets `{msg, value: <result>, key}`, `msg` being the request's message. A
+result whose key is not in flight (never asked, cancelled, answered already) is dropped and said
+on the app's error stream.
+
+**What the runtime answers itself, and never sends.** A request whose kind's device family the
+app is not granted (ADR 0071 D4: `[capabilities]`, `HELIX_ALLOW_<FAMILY>`, `Grants` in a host) is
+answered `refused`; one whose `args` are over **16,384 characters** of JSON is answered `error`.
+Those answers are events like the renderer's, in the same round.
+
+**Secret results.** The result of a secret kind (`sign_in.browser`) is recorded in a session as
+`{status, redacted: <key>}`, without its value; `helix replay … --fixtures answers.json` replays
+it from a JSON object of key (or message) to result.
+
+### The kinds
+
+A photo, a recording or a file comes back as a path in the app's own storage, never as bytes.
+Every field of `args` is optional unless said; a renderer ignores one it does not know.
+
+| Kind | Family | `args` | `value` when `ok` |
+|---|---|---|---|
+| `share` | share | `title`, `text`, `url` (strings) | none |
+| `clipboard.read` | clipboard | none | `{text}` |
+| `clipboard.write` | clipboard | `text` (required) | none |
+| `haptic` | haptics | `style`: `"light"`, `"medium"`, `"heavy"`; or `ms` | none |
+| `open_url` | share | `url` (required): an `http`, `https`, `mailto` or `tel` link | none |
+| `notify.local` | notifications | `title` (required), `body`, `tag` (a later one with the same tag replaces it) | none |
+| `notify.cancel` | notifications | `tag` (required) | none |
+| `settings.open_app` | none | none | none: the app's page in the system settings was opened |
+| `permission.status` | none | `kind` (required): a family, `"camera"` | `"granted"`, `"denied"`, `"blocked"` or `"undetermined"`, without prompting |
+| `camera.take` | camera | `quality` (0 to 1) | `{path}` |
+| `photos.pick` | photos | `multiple` (Bool) | `{paths}` |
+| `location.current` | location | `accuracy`: `"coarse"` or `"fine"` | `{latitude, longitude, accuracy}` (metres) |
+| `biometric.verify` | biometric | `reason` (required): what the person is asked to confirm | none |
+| `sign_in.browser` | sign_in | `url` (required): the authorization URL; `redirect`: the URL to come back on | `{url}`: the URL it came back on (code and state in its query). **Secret.** |
+| `push.token` | notifications | none | `{token}` |
+
+The first nine are ADR 0071's first kinds; the last six are reserved with their families, and
+their arguments and results are settled when a shell implements them. The page script (below)
+does `share`, `clipboard.read`, `clipboard.write`, `haptic` (where `navigator.vibrate` exists),
+`open_url` (not in an app's own window), `notify.local`, `notify.cancel` and `permission.status`
+(`notifications`, `camera`, `location`, `clipboard`; `share` and `haptics` are `granted`), and
+answers every other kind `unsupported`.
+
 ## The page script
 
 `CLIENT` in `std/ui.helix` is the renderer every browser and window runs. It reads version 1
@@ -309,6 +399,9 @@ frame, all that arrived since the last one in order. Before applying a frame it 
 - a frame whose `client` is not the page's own is from another runtime — the page is stale —
   and the page reloads (checked first, so a page older than its runtime reloads whatever
   version the runtime now speaks);
+- a frame's `requests` are carried out as the frame ARRIVES, before it waits for an animation
+  frame, so a request that a click caused keeps that click's user activation (which a browser
+  asks of the share sheet, the clipboard and a notification's permission prompt);
 - a frame whose `v` the page does not read, whose operations include a kind it does not know,
   or whose `theme` is not `"light"` or `"dark"`, is a bug: nothing of it is applied, the error is logged to the console naming the version or
   the operation, `data-stopped` on the document says it, the page becomes inert, its

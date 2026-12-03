@@ -29,7 +29,14 @@ pub enum Kind {
     /// A list of strings of at most [`ACK_MAX`] characters: the `seq`s of events this frame
     /// answers.
     Acks,
+    /// Host requests (ADR 0071 D5): `{add: [{key, kind, args}], cancel: [key]}`, both lists
+    /// there, not both empty; each key a string of 1 to [`REQUEST_KEY_MAX`] characters, each
+    /// kind a string, each `args` an object; no other field anywhere.
+    Requests,
 }
+
+/// The longest key of a host request (`REQUEST_KEY_MAX` in `std/ui.helix`).
+pub const REQUEST_KEY_MAX: usize = 128;
 
 /// When a top-level field is there.
 #[derive(Clone, Copy, Debug)]
@@ -124,6 +131,7 @@ pub const VERSIONS: &[Version] = &[Version {
         Field { name: "title", kind: Kind::Str, when: When::First },
         Field { name: "client", kind: Kind::Hash, when: When::First },
         Field { name: "acks", kind: Kind::Acks, when: When::Sometimes },
+        Field { name: "requests", kind: Kind::Requests, when: When::Sometimes },
     ],
     ops: &[
         Op { kind: "replace", fields: &[("path", Arg::Path), ("node", Arg::Node)] },
@@ -169,6 +177,9 @@ pub fn canonical(v: &Version) -> String {
         out.push_str(&format!("op {} {}\n", o.kind, args.join(" ")));
     }
     out.push_str(&format!("node {}\nacks at most {ACK_MAX} characters\n", v.node));
+    if v.fields.iter().any(|f| matches!(f.kind, Kind::Requests)) {
+        out.push_str(&format!("requests {{add: [{{key, kind, args}}], cancel: [key]}}, not both empty, keys at most {REQUEST_KEY_MAX} characters\n"));
+    }
     out.push_str(&format!("hooks {}\n", v.hooks.join(" ")));
     for (sheet, hash) in v.hashed {
         out.push_str(&format!("{hash} is the sha256 of {sheet}, with it\n"));
@@ -475,8 +486,24 @@ fn kind(f: &Field, x: &Value) -> Result<(), String> {
         Kind::OneOf(set) => x.as_str().is_some_and(|s| set.contains(&s)),
         Kind::Hash => x.as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
         Kind::Acks => x.as_array().is_some_and(|a| a.iter().all(|s| s.as_str().is_some_and(|s| s.chars().count() <= ACK_MAX))),
+        Kind::Requests => requests_ok(x),
     };
     if ok { Ok(()) } else { Err(format!("`{}` is not {:?}: {}", f.name, f.kind, short(x))) }
+}
+
+/// A frame's `requests`: exactly `add` and `cancel`, not both empty.
+fn requests_ok(x: &Value) -> bool {
+    let key = |k: &Value| k.as_str().is_some_and(|s| !s.is_empty() && s.chars().count() <= REQUEST_KEY_MAX);
+    let Some(o) = x.as_object() else { return false };
+    let (Some(add), Some(cancel)) = (o.get("add").and_then(Value::as_array), o.get("cancel").and_then(Value::as_array)) else { return false };
+    o.len() == 2
+        && !(add.is_empty() && cancel.is_empty())
+        && cancel.iter().all(key)
+        && add.iter().all(|a| {
+            a.as_object().is_some_and(|a| {
+                a.len() == 3 && a.get("key").is_some_and(key) && a.get("kind").is_some_and(Value::is_string) && a.get("args").is_some_and(Value::is_object)
+            })
+        })
 }
 
 fn check_arg(name: &str, arg: Arg, x: &Value) -> Result<(), String> {

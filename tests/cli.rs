@@ -5614,7 +5614,7 @@ fn event(v: serde_json::Value) -> String {
 
 /// What `the_frame_protocol_is_pinned_per_version` holds each version's accepted set to. A
 /// version, once pinned, is never re-pinned except to ADD a top-level field (see that test).
-const FRAME_PROTOCOL_PINS: &[(i64, &str)] = &[(1, "f9154cfc7525713ee131011a2f253e6f9539e0ffd02010924267fbf007ce2692")];
+const FRAME_PROTOCOL_PINS: &[(i64, &str)] = &[(1, "5948943214dd84bc6bfe74ade1ab4cd8d0b1cc5f58799a12a52947bed29cf137")];
 
 /// The protocol's accepted set is one source (`tests/frames/check.rs`), pinned per version. A
 /// change to what a version accepts that does not come with a new version fails here, saying
@@ -5682,6 +5682,158 @@ fn the_frame_protocol_is_pinned_per_version() {
     }
     let foreign: Vec<&String> = classes.iter().filter(|c| !c.starts_with("hx-")).collect();
     assert!(foreign.is_empty(), "the page script finds nodes by std.ui's class names {foreign:?}: behaviour must hang on a documented hook");
+}
+
+// --- Host requests (ADR 0071). ------------------------------------------------------------------
+
+/// The share example's own checks (`ui.simulate`, a fake host) pass on all three engines, and say
+/// the same thing.
+#[test]
+fn the_share_examples_requests_check_on_every_engine() {
+    let mut said = Vec::new();
+    for env in [&[][..], &[("HELIX_NOJIT", "1")][..], &[("HELIX_NOVM", "1")][..]] {
+        let (out, err, code) = run(&["run", "examples/apps/share.helix", "--check"], env, "");
+        assert_eq!(code, Some(0), "{env:?}\nout: {out}\nerr: {err}");
+        said.push((out, err));
+    }
+    assert!(said[0].0.contains("share: every check passed"), "{:?}", said[0]);
+    assert!(said.iter().all(|s| *s == said[0]), "the engines disagree: {said:?}");
+}
+
+/// Requests ride on frames (D5), are sent once (D1), and are answered as events (D2), over the
+/// real wire on all three engines, every frame conforming: the share sheet asked by a click and
+/// answered; a copy, a one-shot with its own key, denied; an answer for no request, which
+/// changes nothing; sharing again after an answer, which asks again; the person backing out. A
+/// frame with no requests carries no `requests` field.
+#[test]
+fn host_requests_ride_on_frames_and_their_answers_are_events_on_every_engine() {
+    use serde_json::json;
+    let click = |msg: &str| event(json!({"msg": msg, "value": null, "mods": ""}));
+    let answer = |key: &str, status: &str| event(json!({"request": key, "result": {"status": status}}));
+    let events = vec![
+        click("share"),
+        answer("shared", "ok"),
+        click("copy"),
+        answer("copy-1", "denied"),
+        answer("nobody", "ok"),
+        click("share"),
+        answer("shared", "cancelled"),
+    ];
+    let s = frames_on_every_engine("the share example", |env| frame_session(&["examples/apps/share.helix", "--port", "18981"], env, &events));
+    check_frame_session("the share example", &events, &s);
+    let reqs = |f: &String| -> serde_json::Value { serde_json::from_str::<serde_json::Value>(f).unwrap()["requests"].clone() };
+    assert!(reqs(&s.frames[0]).is_null(), "the first screen asks for nothing: {}", s.frames[0]);
+    // Each event's frames, in order.
+    let mut at = 1;
+    let mut per: Vec<Vec<&String>> = Vec::new();
+    for n in &s.per_event {
+        per.push(s.frames[at..at + n].iter().collect());
+        at += n;
+    }
+    let asked: Vec<serde_json::Value> = per.iter().map(|fs| fs.iter().map(|f| reqs(f)).find(|r| !r.is_null()).unwrap_or(serde_json::Value::Null)).collect();
+    assert_eq!(asked[0], json!({"add": [{"key": "shared", "kind": "share", "args": {"title": "A note", "text": "Helix can share this."}}], "cancel": []}));
+    assert!(asked[1].is_null(), "an answer sends nothing to the host: {:?}", per[1]);
+    assert_eq!(asked[2], json!({"add": [{"key": "copy-1", "kind": "clipboard.write", "args": {"text": "Helix can share this."}}], "cancel": []}));
+    assert!(asked[3].is_null() && asked[4].is_null());
+    assert_eq!(per[4].len(), 0, "an answer for no request changes nothing and sends nothing");
+    assert_eq!(asked[5]["add"][0]["key"], "shared", "asked again from a new action, after the answer");
+    // The answers reached `update`: the screen says so.
+    assert!(s.probes[1].contains("Shared."), "{}", s.probes[1]);
+    assert!(s.probes[3].contains("Not allowed this time."), "{}", s.probes[3]);
+    assert!(s.probes[6].contains("Nothing shared yet."), "a cancelled share says nothing: {}", s.probes[6]);
+    // Only the frames that ask carry the field: every other one is as it always was.
+    let with = s.frames.iter().filter(|f| f.contains("\"requests\"")).count();
+    assert_eq!(with, 3, "{:?}", s.frames);
+}
+
+/// An answer for a request that is not in flight is dropped and said on the app's error stream.
+#[test]
+fn an_answer_for_no_request_is_dropped_and_said() {
+    let mut w = AppWire::start(&["examples/apps/share.helix", "--port", "18983"], &[]);
+    let _ = w.subscribed();
+    w.post(r#"{"request":"nobody","result":{"status":"ok"}}"#);
+    let _ = w.probe();
+    // The app's stderr is read on a thread of its own: give the line a moment to arrive.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !said(&w.log).contains("a result for the request \"nobody\", which is not in flight") && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(said(&w.log).contains("a result for the request \"nobody\", which is not in flight"), "{}", said(&w.log));
+}
+
+/// D4: under the capability gate, a request of a family the app is not granted is answered
+/// `refused` by the runtime and never reaches the page; a granted one goes.
+#[test]
+fn a_request_outside_the_grants_is_refused_and_never_sent() {
+    let env = [("HELIX_CAP", "enforce"), ("HELIX_ALLOW_NET", "on"), ("HELIX_ALLOW_SHARE", "on")];
+    let mut w = AppWire::start(&["examples/apps/share.helix", "--port", "18985"], &env);
+    let _ = w.subscribed();
+    w.post(r#"{"msg":"copy","value":null,"mods":""}"#);
+    let shown = w.probe();
+    let frames = w.frames();
+    assert!(shown.contains("This app is not allowed to."), "{shown}");
+    assert!(frames.iter().all(|f| !f.contains("\"requests\"")), "a refused request reached the page: {frames:?}");
+    w.post(r#"{"msg":"share","value":null,"mods":""}"#);
+    let _ = w.probe();
+    let frames = w.frames();
+    assert!(frames.iter().any(|f| f.contains("\"requests\":{\"add\":[{\"args\"") && f.contains("\"kind\":\"share\"")), "{frames:?}");
+}
+
+/// `helix effects` names the kinds an app requests (D4), by its `ui.request` with a literal kind.
+#[test]
+fn effects_lists_the_kinds_an_app_requests() {
+    let (out, err, code) = run(&["effects", "examples/apps/share.helix", "--json"], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    let all: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let f = all.as_array().unwrap().iter().find(|f| f["name"] == "requests").expect("the app's `requests`");
+    let kinds: Vec<&str> = f["requests"].as_array().unwrap().iter().map(|r| r["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["clipboard.write", "share"], "{f}");
+    let (text, _, _) = run(&["effects", "examples/apps/share.helix"], &[("HELIX_BOX", "ascii")], "");
+    assert!(text.contains("requests `share` via requests -> request"), "{text}");
+}
+
+/// D6: the answer to a secret kind (`sign_in.browser`) is recorded with its status and without
+/// its value; `helix replay --fixtures` replays it from a fixture, identically on every engine,
+/// and without one the replay says what is missing.
+#[test]
+fn a_secret_answer_is_redacted_from_the_recording_and_replayed_from_a_fixture() {
+    let dir = std::env::temp_dir().join(format!("helix_secret_request_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("sign.helix");
+    std::fs::write(
+        &app,
+        "import std.ui\n\
+         init = {signing: false, back: \"\"}\n\
+         fn update(m, e) = match e.msg {\n  \"sign\" => {...m, signing: true},\n  \"signed\" => {...m, signing: false, back: (e.value.get(\"value\") ?? {}).get(\"url\") ?? \"\"},\n  _ => m,\n}\n\
+         fn requests(m) = if m.signing then [ui.request(\"signed\", \"sign_in.browser\", {url: \"https://id.example/authorize\"}, \"login\")] else []\n\
+         fn view(m) = ui.text(\"came back with {m.back.count()} characters\")\n\
+         fn main(port: Int = 8080) = ui.app({title: \"Sign in\", init: init, update: update, view: view, requests: requests, port: port})\n",
+    )
+    .unwrap();
+    let session = dir.join("s.jsonl");
+    let secret = "https://app.example/back?code=SECRET-CODE-4242&state=xyz";
+    {
+        let mut w = AppWire::start(&[app.to_str().unwrap(), "--port", "18987"], &[("HELIX_RECORD", session.to_str().unwrap())]);
+        let _ = w.subscribed();
+        w.post(r#"{"msg":"sign","value":null,"mods":""}"#);
+        let _ = w.probe();
+        assert!(w.frames().iter().any(|f| f.contains("\"kind\":\"sign_in.browser\"")));
+        w.post(&serde_json::json!({"request": "login", "result": {"status": "ok", "value": {"url": secret}}}).to_string());
+        assert!(w.probe().contains(&format!("came back with {} characters", secret.len())));
+    }
+    let recorded = std::fs::read_to_string(&session).unwrap();
+    assert!(!recorded.contains("SECRET-CODE"), "the secret was recorded:\n{recorded}");
+    assert!(recorded.contains("redacted"), "{recorded}");
+    let fixtures = dir.join("answers.json");
+    std::fs::write(&fixtures, serde_json::json!({"login": {"status": "ok", "value": {"url": secret}}}).to_string()).unwrap();
+    let (out, err, code) = run(&["replay", app.to_str().unwrap(), session.to_str().unwrap(), "--engines", "--fixtures", fixtures.to_str().unwrap()], &[], "");
+    assert_eq!(code, Some(0), "out: {out}\nerr: {err}");
+    assert!(out.contains("2 of 2 screens identical") && out.contains("3 engines agree"), "{out}");
+    let (out, err, code) = run(&["replay", app.to_str().unwrap(), session.to_str().unwrap()], &[], "");
+    assert_ne!(code, Some(0), "without the fixture the screen differs\nout: {out}\nerr: {err}");
+    assert!(err.contains("the secret request \"login\"") && err.contains("--fixtures"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The data attributes the page script reads (from `data-…` in its selectors and strings, and

@@ -1,0 +1,66 @@
+# Share a note — the smallest app that asks its host for something (ADR 0071).
+#
+#   helix run examples/apps/share.helix            # then open the link it prints
+#   helix run examples/apps/share.helix --check    # its requests against a fake host
+#
+# A request is DATA derived from the model, as a timer is: while `m.sharing` is true the model
+# asks for the share sheet, and the answer comes back as the event "shared". The view never
+# carries a request and `update` stays pure, so a recorded session replays it and a test fakes
+# the host (`ui.simulate`). A copy is a one-shot: each takes a fresh key, `copy-1`, `copy-2`.
+
+import std.ui
+
+init = {note: "Helix can share this.", sharing: false, copies: 0, notice: ""}
+
+fn update(m, e) = match e.msg {
+  "note" => {...m, note: e.value ?? ""},
+  "share" => {...m, sharing: true, notice: ""},
+  "shared" => {...m, sharing: false, notice: said(e.value, "Shared.")},
+  "copy" => {...m, copies: m.copies + 1, notice: ""},
+  "copied" => {...m, notice: said(e.value, "Copied.")},
+  _ => m,
+}
+
+# What to tell the person about an answer (ADR 0071 D2): the platform's refusals differ in what
+# the person can do about them.
+fn said(r, done) = match r.status {
+  "ok" => done,
+  "cancelled" => "",
+  "unsupported" => "This device cannot do that.",
+  "denied" => "Not allowed this time.",
+  "blocked" => "Allow it in the settings first.",
+  "refused" => "This app is not allowed to.",
+  _ => "That failed: {r.get("error") ?? "no reason given"}.",
+}
+
+fn requests(m) = (if m.sharing then [ui.request("shared", "share", {title: "A note", text: m.note})] else []).concat(if m.copies > 0 then [ui.request("copied", "clipboard.write", {text: m.note}, "copy-{m.copies}")] else [])
+
+fn view(m) = ui.column([
+  ui.heading("Share a note"),
+  ui.textarea("note", "Note", m.note, "note", rows: 3),
+  ui.cluster([ui.button("Share", "share", "primary", disabled: m.sharing), ui.button("Copy", "copy")]),
+  ui.el("p", {class: "text-muted", role: "status"}, [ui.text(if m.notice == "" then "Nothing shared yet." else m.notice)]),
+])
+
+spec = {title: "Share", init: init, update: update, view: view, requests: requests}
+
+# The requests, against a fake host, on every engine (`--check`).
+fn checks() = do {
+  # Shared once, however often the screen is drawn; the answer is an event.
+  a = ui.simulate(spec, [{msg: "share"}, {msg: "note", value: "Hi"}], {requests: {shared: {status: "ok"}}})
+  assert_eq(a.sent.map((s) => s.kind), ["share"])
+  assert_eq(a.model.notice, "Shared.")
+  # Each copy is its own request.
+  b = ui.simulate(spec, [{msg: "copy"}, {msg: "copy"}], {requests: {copied: {status: "ok"}}})
+  assert_eq(b.sent.map((s) => s.key), ["copy-1", "copy-2"])
+  # The person backs out; the platform says no; this app is not granted the clipboard.
+  c = ui.simulate(spec, [{msg: "share"}], {requests: {shared: {status: "cancelled"}}})
+  assert_eq(c.model.notice, "")
+  d = ui.simulate(spec, [{msg: "share"}], {requests: {shared: {status: "blocked"}}})
+  assert_eq(d.model.notice, "Allow it in the settings first.")
+  e = ui.simulate(spec, [{msg: "copy"}], {grants: ["share"]})
+  assert_eq([e.sent, e.model.notice], [[], "This app is not allowed to."])
+  print("share: every check passed")
+}
+
+fn main(check: Bool = false, port: Int = 8080) = if check then checks() else ui.app({...spec, port: port})

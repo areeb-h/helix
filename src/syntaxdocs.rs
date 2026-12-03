@@ -326,7 +326,8 @@ pub static SYNTAX: &[SyntaxDoc] = &[
                 swiped back), `large_title`, `swipe_row`, `board`, \
                 `carousel`, `symbol`, `data_table` (a DataFrame, \
                 virtualised), `line_chart`/`scatter_chart`/`bar_chart`; timers with `every(ms, msg)` and the window's \
-                environment with `environment(msg)` (see `environment`) in `subscriptions`. Accessible by construction, light and dark, motion run by the GPU. A DESIGN is \
+                environment with `environment(msg)` (see `environment`) in `subscriptions`; the device (share sheet, clipboard, \
+                notifications, camera) with `request(msg, kind, args, key)` in `requests` (see `requests`). Accessible by construction, light and dark, motion run by the GPU. A DESIGN is \
                 `ui.design({seed: \"#4f46e5\", material: \"hybrid\" | \"glass\" | \"tonal\", shape, density})` given as \
                 `design:` (ADR 0056): colours computed in OKLCH with contrast proven (`ui.contrast_report`), \
                 concentric corners (`ui.geometry`), spring motion and shared elements (`share:`). GESTURES \
@@ -515,6 +516,44 @@ pub static SYNTAX: &[SyntaxDoc] = &[
                 Keywords: environment, safe area, safe-area-inset, notch, cutout, corner, rounded corners, dark mode, \
                 prefers-color-scheme, reduced motion, prefers-reduced-motion, reduced transparency, contrast, high contrast, \
                 prefers-contrast, pointer, touch, coarse, viewport, window size, resize, media query, matchMedia.",
+    },
+    SyntaxDoc {
+        name: "requests",
+        form: "requests: (m) => if m.sharing then [ui.request(\"shared\", \"share\", {text: m.note})] else []",
+        doc: "Host requests: an app asks the device (share sheet, clipboard, notification, camera) by listing `ui.request(msg, kind, args, key)` as a function of its model; the answer is an event.",
+        example: "import std.ui\nprint(ui.request(\"shared\", \"share\", {text: \"hi\"}))",
+        example_out: "{args: {text: \"hi\"}, key: \"shared\", msg: \"shared\", request: \"share\"}",
+        notes: "ADR 0071. `requests:` in `ui.app`'s spec, beside `subscriptions:`. After every round that changed \
+                the model the runtime compares the list with the last one BY KEY (`key`, or `msg` when none is \
+                given): a new key is sent to the host ONCE, a key that goes while in flight is cancelled, and one \
+                that stays is left alone — re-rendering never sends it again, nor one that was answered while it \
+                is still listed. A one-shot (a haptic, a copy) takes a fresh key each time: \
+                `ui.request(\"buzzed\", \"haptic\", {style: \"light\"}, \"buzz-{m.n}\")`. THE ANSWER is the event \
+                `{msg, value: {status, …}, key}`; `status` is `ok` (the result in `value`), `cancelled` (the person \
+                backed out), `denied` (refused this time; `rationale: true` when the platform advises explaining \
+                first), `blocked` (refused until the person changes it in the settings: offer \
+                `ui.request(\"settings\", \"settings.open_app\")`), `refused` (the app is not granted the kind's \
+                family; the host was never asked), `unsupported` (this host cannot) or `error` (`error` says why). \
+                Helix never asks again by itself: asking is the app's decision, from a person's action. KINDS: \
+                `share` {title, text, url}, `clipboard.read` → {text}, `clipboard.write` {text}, `haptic` {style}, \
+                `open_url` {url}, `notify.local` {title, body, tag}, `notify.cancel` {tag}, `settings.open_app`, \
+                `permission.status` {kind: a family} → \"granted\" | \"denied\" | \"blocked\" | \"undetermined\" \
+                without prompting; reserved for the shells: `camera.take` → {path}, `photos.pick` → {paths}, \
+                `location.current`, `biometric.verify`, `sign_in.browser` (secret: recorded without its value), \
+                `push.token` (docs/frames.md, \"Requests\"). GRANTS: every kind but `settings.open_app` and \
+                `permission.status` needs its device family — camera, photos, location, notifications, clipboard, \
+                contacts, biometric, sign_in, share, haptics — granted when a capability gate is on: `camera = \
+                \"on\"` in `[capabilities]`, `HELIX_ALLOW_CAMERA=on`, or `Grants::none().camera()` in a host; `helix \
+                effects` lists the kinds each function requests and `helix build --app` grants them. Arguments are \
+                at most 16,384 characters of JSON and answers 65,536; a file comes back as a path. In a BROWSER \
+                the page does share, the clipboard, haptic (where the device vibrates), open_url, local \
+                notifications and permission.status, while the click that caused the request still counts as \
+                the person's; the rest are `unsupported`. TESTS: `ui.simulate(spec, events, {requests: {shared: \
+                {status: \"ok\"}}, grants: [\"share\"], in_flight: [\"photo\"]})` runs the loop with a fake host \
+                on every engine and answers `{model, screens, sent, cancelled, dropped, events, in_flight}`; an \
+                event `{request: key, result: {…}}` is the host answering. Keywords: request, requests, host, \
+                device, native, camera, photo, share, share sheet, clipboard, copy, paste, notification, haptic, \
+                vibrate, permission, open link, sign in, oauth, capability, simulate, fake, mock.",
     },
     SyntaxDoc {
         name: "test",
