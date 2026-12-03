@@ -1,6 +1,6 @@
 # ADR 0071 — Host requests: how an app reaches the device
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-03), not yet implemented
 - **Date:** 2026-12-03
 - **Deciders:** Areeb + Claude (Helix and rust-mobile sessions)
 - **Related:**
