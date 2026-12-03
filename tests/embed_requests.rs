@@ -1,0 +1,208 @@
+//! Host requests through `helix::embed` (ADR 0071), driven as a native shell drives them: the
+//! requests arrive on frames (`requests.add`, `requests.cancel`), the host answers with
+//! [`Event::result`], and a restarted host passes the keys it already sent
+//! ([`Config::requests_in_flight`], D3) so nothing is asked twice.
+//!
+//! A test binary of its own because the authority is installed once per process (ADR 0069 D4):
+//! every test here grants the same families, `camera` and `share`, and none of the others, so
+//! the `clipboard` request below is the one the runtime refuses. One app runs at a time.
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use helix::embed::{App, Config, Event, Exit, Grants, OnOutput, Program, Stream};
+
+#[path = "frames/check.rs"]
+#[allow(dead_code)]
+mod frames_check;
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What every app in this process is granted.
+fn grants() -> Grants {
+    Grants::none().camera().share()
+}
+
+const CAMERA: &str = r#"import std.ui
+
+init = {shooting: false, copying: false, photo: "", said: ""}
+
+fn update(m, e) = match e.msg {
+  "shoot" => {...m, shooting: true},
+  "never" => {...m, shooting: false},
+  "photo" => {...m, shooting: false, photo: (e.value.get("value") ?? {}).get("path") ?? "", said: e.value.status},
+  "copy" => {...m, copying: true},
+  "copied" => {...m, copying: false, said: "copy {e.value.status}"},
+  _ => m,
+}
+
+fn requests(m) = (if m.shooting then [ui.request("photo", "camera.take", {quality: 0.8})] else []).concat(if m.copying then [ui.request("copied", "clipboard.write", {text: "hi"})] else [])
+
+fn view(m) = ui.column([ui.text("photo: {m.photo}"), ui.text("said: {m.said}")])
+
+fn main() = ui.app({title: "Camera", init: init, update: update, view: view, requests: requests})
+"#;
+
+fn camera() -> Program {
+    Program::source("camera.helix", CAMERA)
+}
+
+fn frames_into() -> (impl FnMut(&str) + Send + 'static, Receiver<String>) {
+    let (tx, rx) = channel();
+    (
+        move |f: &str| {
+            let _ = tx.send(f.to_string());
+        },
+        rx,
+    )
+}
+
+fn next_frame(rx: &Receiver<String>, what: &str) -> String {
+    match rx.recv_timeout(Duration::from_secs(120)) {
+        Ok(f) => f,
+        Err(RecvTimeoutError::Timeout) => panic!("no frame within two minutes: {what}"),
+        Err(RecvTimeoutError::Disconnected) => panic!("the app ended before its frame: {what}"),
+    }
+}
+
+type Said = Arc<Mutex<Vec<(Stream, String)>>>;
+
+fn output_into() -> (OnOutput, Said) {
+    let said: Said = Arc::default();
+    let s = said.clone();
+    (Box::new(move |to, text| s.lock().unwrap().push((to, text.to_string()))), said)
+}
+
+fn errors(said: &Said) -> String {
+    said.lock().unwrap().iter().filter(|(to, _)| *to == Stream::Err).map(|(_, t)| t.as_str()).collect()
+}
+
+fn requests_of(frame: &str) -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(frame).unwrap()["requests"].clone()
+}
+
+fn click(msg: &str) -> Event {
+    Event::from_json(&serde_json::json!({"msg": msg, "value": null, "mods": ""}).to_string()).unwrap()
+}
+
+/// Every frame conforms to the protocol, `requests` included.
+fn conform(frames: &[String]) {
+    let mut s = frames_check::Stream::new();
+    for f in frames {
+        s.take(f).unwrap_or_else(|e| panic!("{e}\n{f}"));
+    }
+}
+
+/// The host is sent a request once, on a frame; its answer, sent with `Event::result`, reaches
+/// `update`; a family the app is not granted is refused by the runtime and never reaches the
+/// host; and an answer for a key that is not in flight is dropped and said.
+#[test]
+fn a_request_reaches_the_host_once_and_its_answer_is_an_event() {
+    let _one = one_at_a_time();
+    let (on_frame, rx) = frames_into();
+    let (on_output, said) = output_into();
+    let app = App::start(Config { authority: grants(), on_output, ..Config::new(camera(), on_frame) }).expect("the app starts");
+    let mut frames = vec![next_frame(&rx, "the first screen")];
+    assert!(requests_of(&frames[0]).is_null(), "the first model asks for nothing");
+    app.send(click("shoot")).unwrap();
+    frames.push(next_frame(&rx, "the camera asked"));
+    assert_eq!(requests_of(&frames[1]), serde_json::json!({"add": [{"key": "photo", "kind": "camera.take", "args": {"quality": 0.8}}], "cancel": []}));
+    // Another event re-runs `requests`: the photo is in flight, and is not asked again.
+    app.send(click("shoot")).unwrap();
+    app.send(Event::result("photo", r#"{"status":"ok","value":{"path":"photos/cat.jpg"}}"#).unwrap()).unwrap();
+    frames.push(next_frame(&rx, "the photo"));
+    assert!(requests_of(&frames[2]).is_null(), "{}", frames[2]);
+    assert!(frames[2].contains("photo: photos/cat.jpg"), "{}", frames[2]);
+    // `clipboard` is not granted: refused here, nothing sent.
+    app.send(click("copy")).unwrap();
+    frames.push(next_frame(&rx, "the copy refused"));
+    assert!(requests_of(&frames[3]).is_null() && frames[3].contains("said: copy refused"), "{}", frames[3]);
+    // An answer for nothing in flight.
+    app.send(Event::result("photo", r#"{"status":"ok"}"#).unwrap()).unwrap();
+    app.send(click("shoot")).unwrap();
+    frames.push(next_frame(&rx, "asked again"));
+    assert_eq!(requests_of(&frames[4])["add"][0]["key"], "photo", "asked again from a new action");
+    app.send(click("never")).unwrap();
+    frames.push(next_frame(&rx, "cancelled"));
+    assert_eq!(requests_of(&frames[5]), serde_json::json!({"add": [], "cancel": ["photo"]}));
+    assert_eq!(app.stop(), Exit::Stopped);
+    conform(&frames);
+    let errs = errors(&said);
+    assert!(errs.contains("a result for the request \"photo\", which is not in flight"), "{errs}");
+    // The answer for the request the host was asked: only the frames above mention it.
+    assert_eq!(frames.iter().filter(|f| f.contains("\"kind\":\"camera.take\"")).count(), 2);
+}
+
+/// D3, the restart: the app asks for a photo, the host keeps the model and the key it sent, the
+/// process ends; the next process restores the model and passes the key as in flight. The
+/// camera is asked ONCE across both, and the photo the platform delivers to the new process
+/// reaches `update` as the ordinary event.
+#[test]
+fn a_request_survives_a_restart_and_is_sent_once() {
+    let _one = one_at_a_time();
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config { authority: grants(), ..Config::new(camera(), on_frame) }).expect("the app starts");
+    let mut sent = 0;
+    let mut count = |f: &str| {
+        let r = requests_of(f);
+        sent += r["add"].as_array().map(|a| a.iter().filter(|q| q["key"] == "photo").count()).unwrap_or(0);
+    };
+    count(&next_frame(&rx, "the first screen"));
+    app.send(click("shoot")).unwrap();
+    let asked = next_frame(&rx, "the camera asked");
+    count(&asked);
+    // The host's saved state: the model, and the key it sent and has not answered.
+    let kept = app.model(Duration::from_secs(60)).expect("the model");
+    assert!(kept.contains("\"shooting\":true"), "{kept}");
+    assert_eq!(app.stop(), Exit::Stopped);
+
+    let (on_frame, rx) = frames_into();
+    let (on_output, said) = output_into();
+    let again = App::start(Config {
+        authority: grants(),
+        restore: Some(kept),
+        requests_in_flight: vec!["photo".into()],
+        on_output,
+        ..Config::new(camera(), on_frame)
+    })
+    .expect("the restored app starts");
+    let first = next_frame(&rx, "the restored screen");
+    count(&first);
+    assert!(requests_of(&first).is_null(), "the photo in flight is not asked again: {first}");
+    again.send(Event::result("photo", r#"{"status":"ok","value":{"path":"photos/after.jpg"}}"#).unwrap()).unwrap();
+    let shown = next_frame(&rx, "the photo, in the new process");
+    count(&shown);
+    assert!(shown.contains("photo: photos/after.jpg"), "{shown}");
+    assert_eq!(again.stop(), Exit::Stopped);
+    assert_eq!(sent, 1, "the camera was asked once across the restart");
+    assert!(!errors(&said).contains("dropped"), "{}", errors(&said));
+}
+
+/// D3: a key the host had in flight that the restored model no longer asks for is cancelled on
+/// the first frame, and said.
+#[test]
+fn a_key_the_restored_model_no_longer_asks_for_is_cancelled() {
+    let _one = one_at_a_time();
+    let (on_frame, rx) = frames_into();
+    let (on_output, said) = output_into();
+    let app = App::start(Config { authority: grants(), requests_in_flight: vec!["photo".into()], on_output, ..Config::new(camera(), on_frame) })
+        .expect("the app starts");
+    let first = next_frame(&rx, "the first screen");
+    assert_eq!(requests_of(&first), serde_json::json!({"add": [], "cancel": ["photo"]}));
+    assert_eq!(app.stop(), Exit::Stopped);
+    conform(&[first]);
+    assert!(errors(&said).contains("no longer asks for \"photo\""), "{}", errors(&said));
+}
+
+/// `Event::result` takes a JSON object, as an answer is one.
+#[test]
+fn a_result_is_a_json_object() {
+    assert!(Event::result("k", r#"{"status":"ok"}"#).unwrap().as_json().contains(r#""request":"k""#));
+    assert!(Event::result("k", "7").is_err());
+    assert!(Event::result("k", "{nope").is_err());
+}

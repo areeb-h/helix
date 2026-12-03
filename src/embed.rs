@@ -130,7 +130,8 @@ impl Program {
 /// ```
 /// # use helix::embed::Grants;
 /// let reads_its_files = Grants::none().read_files();
-/// # let _ = reads_its_files;
+/// let shares = Grants::none().share().clipboard(); // host requests (ADR 0071 D4)
+/// # let _ = (reads_its_files, shares);
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Grants {
@@ -139,6 +140,9 @@ pub struct Grants {
     network: bool,
     processes: bool,
     write_databases: bool,
+    /// The device families its host requests may reach (ADR 0071 D4), one bit per
+    /// `capability::FAMILIES` entry.
+    devices: u16,
 }
 
 impl Grants {
@@ -175,6 +179,86 @@ impl Grants {
         Grants { write_databases: true, ..self }
     }
 
+    /// Every device family at once (ADR 0071 D4): what a host whose shell implements the kinds
+    /// it wants, and asks the platform itself, may grant an app it trusts.
+    pub fn devices(self) -> Grants {
+        Grants { devices: crate::capability::ALL_DEVICES, ..self }
+    }
+
+    /// Requests of the `camera` family (`camera.take`), ADR 0071 D4. Without it such a request is answered
+    /// `{status: "refused"}` and never reaches [`Config::on_frame`]. The platform's own
+    /// permission is still the host's to ask.
+    pub fn camera(self) -> Grants {
+        self.device("camera")
+    }
+
+    /// Requests of the `photos` family (`photos.pick`), ADR 0071 D4. Without it such a request is answered
+    /// `{status: "refused"}` and never reaches [`Config::on_frame`]. The platform's own
+    /// permission is still the host's to ask.
+    pub fn photos(self) -> Grants {
+        self.device("photos")
+    }
+
+    /// Requests of the `location` family (`location.current`), ADR 0071 D4. Without it such a request is answered
+    /// `{status: "refused"}` and never reaches [`Config::on_frame`]. The platform's own
+    /// permission is still the host's to ask.
+    pub fn location(self) -> Grants {
+        self.device("location")
+    }
+
+    /// Requests of the `notifications` family (`notify.local`, `notify.cancel`, `push.token`), ADR 0071 D4. Without it such a request is answered
+    /// `{status: "refused"}` and never reaches [`Config::on_frame`]. The platform's own
+    /// permission is still the host's to ask.
+    pub fn notifications(self) -> Grants {
+        self.device("notifications")
+    }
+
+    /// Requests of the `clipboard` family (`clipboard.read`, `clipboard.write`), ADR 0071 D4. Without it such a request is answered
+    /// `{status: "refused"}` and never reaches [`Config::on_frame`]. The platform's own
+    /// permission is still the host's to ask.
+    pub fn clipboard(self) -> Grants {
+        self.device("clipboard")
+    }
+
+    /// Requests of the `contacts` family (no kind yet), ADR 0071 D4. Without it such a request is answered
+    /// `{status: "refused"}` and never reaches [`Config::on_frame`]. The platform's own
+    /// permission is still the host's to ask.
+    pub fn contacts(self) -> Grants {
+        self.device("contacts")
+    }
+
+    /// Requests of the `biometric` family (`biometric.verify`), ADR 0071 D4. Without it such a request is answered
+    /// `{status: "refused"}` and never reaches [`Config::on_frame`]. The platform's own
+    /// permission is still the host's to ask.
+    pub fn biometric(self) -> Grants {
+        self.device("biometric")
+    }
+
+    /// Requests of the `sign_in` family (`sign_in.browser`), ADR 0071 D4. Without it such a request is answered
+    /// `{status: "refused"}` and never reaches [`Config::on_frame`]. The platform's own
+    /// permission is still the host's to ask.
+    pub fn sign_in(self) -> Grants {
+        self.device("sign_in")
+    }
+
+    /// Requests of the `share` family (`share`, `open_url`), ADR 0071 D4. Without it such a request is answered
+    /// `{status: "refused"}` and never reaches [`Config::on_frame`]. The platform's own
+    /// permission is still the host's to ask.
+    pub fn share(self) -> Grants {
+        self.device("share")
+    }
+
+    /// Requests of the `haptics` family (`haptic`), ADR 0071 D4. Without it such a request is answered
+    /// `{status: "refused"}` and never reaches [`Config::on_frame`]. The platform's own
+    /// permission is still the host's to ask.
+    pub fn haptics(self) -> Grants {
+        self.device("haptics")
+    }
+
+    fn device(self, family: &str) -> Grants {
+        Grants { devices: self.devices | crate::capability::family_bit(family).unwrap_or(0), ..self }
+    }
+
     fn authority(&self) -> Authority {
         Authority {
             mode: Mode::Enforce,
@@ -184,6 +268,7 @@ impl Grants {
             process: self.processes,
             db_write: self.write_databases,
             env: false,
+            devices: self.devices,
         }
     }
 }
@@ -220,6 +305,13 @@ pub struct Config {
     /// app's `init`: its fields are taken over `init`'s, and `init` stands if the view cannot
     /// draw it (the reason goes to [`Stream::Err`]).
     pub restore: Option<String>,
+    /// The keys of the host requests (`requests.add` in docs/frames.md) the host sent
+    /// to an earlier process of this app and has not answered yet (ADR 0071 D3): Android ended
+    /// the process while the camera was open, and the photo is delivered to the next one. Each
+    /// is in flight from the start and is NOT sent again; its result, sent with
+    /// [`Event::result`], reaches the app as the ordinary event. A key the restored model no
+    /// longer asks for is cancelled on the first frame (`requests.cancel`), and logged.
+    pub requests_in_flight: Vec<String>,
     /// Called with each frame (one JSON object, docs/frames.md), in order, on the runtime's
     /// thread.
     pub on_frame: OnFrame,
@@ -244,6 +336,7 @@ impl Config {
             authority: Grants::none(),
             record: None,
             restore: None,
+            requests_in_flight: Vec::new(),
             on_frame: Box::new(on_frame),
             on_output: Box::new(|_, _| {}),
             stack_size: crate::serve::eval_stack_size(),
@@ -267,6 +360,19 @@ impl Event {
             Ok(serde_json::Value::Object(_)) => Ok(Event { json: text.to_string() }),
             Ok(_) => Err(EventError("an event is a JSON object, `{\"msg\": …, \"value\": …}`".to_string())),
             Err(e) => Err(EventError(format!("an event is a JSON object, and this is not JSON: {e}"))),
+        }
+    }
+
+    /// The host's answer to one of its app's requests (ADR 0071 D2, docs/frames.md
+    /// "Requests"): `key` is the request's (`requests.add[].key`), and `result` the answer as
+    /// JSON, a record whose `status` is `ok`, `cancelled`, `denied`, `blocked`, `unsupported`
+    /// or `error` — `{"status":"ok","value":{"path":"…"}}`. The app's `update` gets it as
+    /// `{msg, value: <result>, key}`. An error unless `result` is a JSON object.
+    pub fn result(key: &str, result: &str) -> Result<Event, EventError> {
+        match serde_json::from_str::<serde_json::Value>(result) {
+            Ok(r @ serde_json::Value::Object(_)) => Ok(Event { json: serde_json::json!({"request": key, "result": r}).to_string() }),
+            Ok(_) => Err(EventError("a request's result is a JSON object, `{\"status\": …}`".to_string())),
+            Err(e) => Err(EventError(format!("a request's result is a JSON object, and this is not JSON: {e}"))),
         }
     }
 
@@ -380,7 +486,7 @@ impl App {
     /// Returns once the program is loaded and about to run; its first frame follows when it
     /// reaches `ui.app`. Refused, with the reason, while another app runs in this process.
     pub fn start(config: Config) -> Result<App, StartError> {
-        let Config { program, args, authority, record, restore, on_frame, on_output, stack_size } = config;
+        let Config { program, args, authority, record, restore, requests_in_flight, on_frame, on_output, stack_size } = config;
         let hold = crate::launch::start(authority.authority()).map_err(|r| StartError::Refused(r.to_string()))?;
         let (tx, rx) = channel::<Incoming>();
         // The renderer's subscription is the first request: its first frame is the whole screen.
@@ -390,7 +496,7 @@ impl App {
         let (ready_tx, ready_rx) = sync_channel::<Result<(), StartError>>(1);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop_flag = stopping.clone();
-        let runtime = Runtime { program, args, record, restore, on_frame, on_output, rx, ready: ready_tx, stopping: stop_flag };
+        let runtime = Runtime { program, args, record, restore, requests_in_flight, on_frame, on_output, rx, ready: ready_tx, stopping: stop_flag };
         let thread = std::thread::Builder::new()
             .name("helix-app".into())
             .stack_size(stack_size)
@@ -517,6 +623,7 @@ struct Runtime {
     args: Vec<String>,
     record: Option<PathBuf>,
     restore: Option<String>,
+    requests_in_flight: Vec<String>,
     on_frame: OnFrame,
     on_output: OnOutput,
     rx: Receiver<Incoming>,
@@ -536,7 +643,7 @@ impl Runtime {
     }
 
     fn run_program(self) -> Exit {
-        let Runtime { program, args, record, restore, mut on_frame, mut on_output, rx, ready, stopping } = self;
+        let Runtime { program, args, record, restore, requests_in_flight, mut on_frame, mut on_output, rx, ready, stopping } = self;
         // This thread's own state, set before any of the program runs: where its output goes,
         // its link to the host, and its session.
         crate::interp::set_sink(Some(Box::new(move |to, text| {
@@ -556,6 +663,7 @@ impl Runtime {
                 true
             }),
             restore,
+            in_flight: requests_in_flight,
         }));
         crate::tape::record_to(record.map(PathBuf::into_os_string));
         let ran = match program {

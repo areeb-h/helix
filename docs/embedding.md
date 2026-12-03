@@ -67,10 +67,10 @@ with `window: true` in a desktop window, and here. `ui.app` takes the host's lin
 | `App::model(&self, Duration) -> Result<String, ModelError>` | The app's model now, as JSON, for `Config::restore` in a later process. |
 | `App::is_running(&self) -> bool` | Whether the program is still running (it can end by itself). |
 | `App::stop(self) -> Exit` | Ends the loop at its next wait, joins the thread, says how it ended. `Drop` does the same. |
-| `Config` | `program`, `args`, `authority`, `record`, `restore`, `on_frame`, `on_output`, `stack_size`. `Config::new(program, on_frame)` fills in the rest. |
+| `Config` | `program`, `args`, `authority`, `record`, `restore`, `requests_in_flight`, `on_frame`, `on_output`, `stack_size`. `Config::new(program, on_frame)` fills in the rest. |
 | `Program` | `Source { name, text }` (one file; imports only the standard library) or `File(path)` (loaded as `helix run` loads it, with its project's `helix.toml` and `helix.lock`). |
-| `Grants` | `none()`, then `read_files()`, `write_files()`, `network()`, `processes()`, `write_databases()`. |
-| `Event` | `Event::from_json(text)`: a JSON object, as a renderer posts it (an event, or an environment report). |
+| `Grants` | `none()`, then `read_files()`, `write_files()`, `network()`, `processes()`, `write_databases()`; the device families an app may request (ADR 0071): `camera()`, `photos()`, `location()`, `notifications()`, `clipboard()`, `contacts()`, `biometric()`, `sign_in()`, `share()`, `haptics()`, or `devices()` for all. |
+| `Event` | `Event::from_json(text)`: a JSON object, as a renderer posts it (an event, or an environment report). `Event::result(key, json)`: the host's answer to a request. |
 | `Stream` | `Out` (`print`, `emit`, `write`) or `Err` (`elog`, and what the app's loop logs). |
 | `Exit` | `Stopped`, `Finished`, `Failed(text)`, `Panicked(message)`. |
 | `StartError`, `EventError`, `Stopped`, `ModelError` | Why something did not happen; each displays as the text to show. |
@@ -103,6 +103,50 @@ the other. Events are `{"msg", "value", "mods", "seq", …}` exactly as the page
 them; an environment report (`{"environment": {…}}`: safe area, theme, reduced motion, size…)
 is an event too. See [docs/frames.md](frames.md).
 
+## Host requests
+
+An app asks its host for what only the device has — the share sheet, the clipboard, a haptic, a
+notification, the camera — with `requests` (ADR 0071): a function of its model listing
+`ui.request(msg, kind, args, key)`. The runtime sends each new key **once**, on a frame:
+
+```json
+{"ops": [], "requests": {"add": [{"args": {"quality": 0.8}, "key": "photo", "kind": "camera.take"}], "cancel": []}, "theme": "light", "v": 1}
+```
+
+The host carries it out and answers with the result, from any thread:
+
+```rust
+app.send(Event::result("photo", r#"{"status":"ok","value":{"path":"photos/cat.jpg"}}"#)?)?;
+```
+
+and the app's `update` gets `{msg: "photo", value: {status: "ok", value: {path: …}}, key: "photo"}`.
+docs/frames.md, "Requests", has the statuses (`ok`, `cancelled`, `denied` with `rationale`,
+`blocked`, `unsupported`, `error`), every kind's arguments and result, and the caps (arguments
+16,384 characters of JSON, answers 65,536). What the host owes:
+
+- **Answer each `add` once**, with the status that says what happened; **answer `unsupported`**
+  for a kind it does not implement. Never re-ask on its own: asking is the app's decision.
+- **On `cancel`**, stop what can be stopped and do not answer; an answer that arrives anyway is
+  dropped and logged.
+- **Ask the platform's permission yourself**, where the platform has one (Android's runtime
+  permissions, iOS's usage prompts). Helix decides only whether the app may ask at all: a kind
+  whose family `Config::authority` does not grant (`Grants::none().camera()`) is answered
+  `refused` by the runtime and never reaches `on_frame`.
+- **Return a file as a path** in the app's own storage, never its bytes.
+- **Keep the requests in flight across the process** (D3). Android may end the process while the
+  camera is open and deliver the photo to the next one. Keep, in the state you already save with
+  `app.model(…)`, every key you were sent and have not answered (with its kind and arguments, to
+  finish the work), and start the next process with `Config { restore: Some(model),
+  requests_in_flight: keys, .. }`: those keys are in flight from the start and are **not sent
+  again**, and the result, when the platform delivers it, goes in with `Event::result` as usual.
+  A key the restored model no longer asks for comes back in the first frame's `cancel`.
+- A frame dropped while the renderer starts over (after `App::resend`) may carry requests: read
+  `requests` from every frame, applied or not.
+
+A secret kind's answer (`sign_in.browser`) is recorded without its value (D6); `helix replay
+app.helix session.jsonl --fixtures answers.json` replays it from a file. In tests, `ui.simulate`
+runs the app with a fake host (D7).
+
 ## Authority
 
 An embedded app has exactly what `Config::authority` grants, installed before any of its program
@@ -119,7 +163,8 @@ runs. The default is `Grants::none()`; nothing is ever unconfined.
 - Whatever is granted, an embedded app has **no listener** (`listen` is refused), **no standard
   input** (`read_int` is an error), and **fetches no dependency** (a `url` dependency is refused
   while loading: depend on a vendored copy by `path`).
-- `helix effects app.helix` lists what an app reaches; map it to the platform's declarations
+- `helix effects app.helix` lists what an app reaches, and the kinds of host request it makes
+  (by a `ui.request` with a literal kind); map it to the platform's declarations
   (AndroidManifest, Info.plist) and grant the same here.
 
 ## Recording and replay
