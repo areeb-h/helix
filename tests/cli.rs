@@ -22011,11 +22011,23 @@ fn positions_inclusive_ranges_and_membership_say_what_their_old_spellings_say() 
         ("print(1 in [1] in [true])\n", "comparisons cannot be chained"),
         ("x = let a = [1] in let b = 2 in b in a\n", "reads two ways"),
         ("x = 1\nprint(x.99999999999999999999)\n", "a position after `.` is a whole number"),
+        ("print(1..=9223372036854775807)\n", "`a..=b` cannot include the largest Int"),
     ] {
         let (_, err, code) = run(&["check", &file("c.helix", src)], &[], "");
         assert_ne!(code, Some(0), "{src}");
         assert!(err.contains(says), "{src}: {err}");
     }
+    // At run time the largest Int is refused at the `..=`, in the same words on every engine.
+    let top = file("e.helix", "fn top() = 9223372036854775807\nprint((5..=top()).count())\n");
+    let mut seen = Vec::new();
+    for engine in [vec![], vec![("HELIX_NOJIT", "1")], vec![("HELIX_NOVM", "1")]] {
+        let (_, err, code) = run(&["run", &top], &engine, "");
+        assert_ne!(code, Some(0));
+        assert!(err.contains("`a..=b` cannot include the largest Int") && err.contains("write `a..b`"), "{err}");
+        assert!(err.contains("e.helix:2:9"), "the caret is at the `..=`: {err}");
+        seen.push(err);
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:#?}");
     let src = "t = (1, (2, 3))\nprint(t.1.0 + t.0)\nprint((1..=3).sum())\nprint(2 in [1, 2] and 3 not in [1])\n";
     let f = file("d.helix", src);
     let (out, err, code) = run(&["fmt", "--check", &f], &[], "");

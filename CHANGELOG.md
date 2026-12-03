@@ -39,7 +39,9 @@
   not chain; `not x in xs` is refused (it would test `not x`), naming `x not in xs`; inside a
   `let` value `in` still ends the value, so membership there goes in parentheses, and
   `let x = a in b in c` is refused as ambiguous; `..=` is not a `match` pattern, since a range
-  pattern matches any number. `helix describe range`, `in` and `position` document them.
+  pattern matches any number. The item is evaluated before the collection, as written (bound
+  first when both sides do work). `a..=b` refuses an end of the largest Int, which has no next
+  one, rather than wrap to an empty range: "`a..=b` cannot include the largest Int". `helix describe range`, `in` and `position` document them.
 - **`App::resend`: the whole screen again, for a renderer recreated while the app runs**
   (ADR 0069 step 4, "Lifecycle"). When Android recreates an activity (a rotation, a theme
   change, a return after the system reclaimed its views) the process and the app go on, but the

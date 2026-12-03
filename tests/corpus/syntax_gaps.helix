@@ -37,6 +37,21 @@ print(not (2 in xs))
 print(2 + 1 in xs)
 print(xs.filter((x) => x not in [2]))
 
+# The item is evaluated before the collection, as written.
+fn say(tag, v) = do {
+  print(tag)
+  v
+}
+print(say("item", 2) in say("collection", [1, 2]))
+print(say("item", 3) not in say("collection", [1, 2]))
+print(say("start", 1)..=say("end", 2))
+
+# `..=` cannot end at the largest Int: no Int comes after it.
+fn top() = 9223372036854775807
+print((try (1..=top()).count()).error)
+big = 9223372036854775806
+print((big..=big).count())
+
 # The other `in`s are as they were.
 print(let y = 4 in (y in [4]))
 print(let ok = (2 in xs) in if ok then "yes" else "no")

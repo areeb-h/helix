@@ -255,7 +255,8 @@ pub static SYNTAX: &[SyntaxDoc] = &[
         notes: "`a..b` is `range(a, b)` and `a..=b` is `range(a, b + 1)`, written by the parser, so \
                 they cost what `range` costs and the JIT fuses them the same. `..` binds looser than \
                 `+` (`0..n + 1` is `0..(n + 1)`) and does not chain; a reversed range is empty, never \
-                counting down — `range(hi, lo, -1)` does that. In a `match` arm, `200..300` matches \
+                counting down — `range(hi, lo, -1)` does that — and `..=` cannot end at the largest Int, \
+                which has no next one (`a..b` stops before it). In a `match` arm, `200..300` matches \
                 any NUMBER in the half-open interval; `..=` is not a pattern there, because `1..=5` \
                 would have to match 5.5. \
                 Keywords: range, interval, inclusive, exclusive, upto, through, sequence, count, \
@@ -273,7 +274,7 @@ pub static SYNTAX: &[SyntaxDoc] = &[
                 `(x in xs) and ok`, and it does not chain. `not x in xs` is refused, because `not` \
                 binds tighter than any operator: write `x not in xs`. Inside a `let` value, `in` \
                 ends the value — `let ok = (x in xs) in …` needs the parentheses — and `for x in xs` \
-                is still a loop. The collection is evaluated before the item, as in `xs.contains(x)`. \
+                is still a loop. The item is evaluated before the collection, as written. \
                 Keywords: in, membership, contains, includes, has, element of, member, not in, \
                 substring, key exists.",
     },

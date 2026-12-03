@@ -117,6 +117,7 @@ fn parse_expression_at(src: &str, at: (usize, usize, bool), outer: &Parser) -> R
         gone_uses: Vec::new(),
         let_value_from: None,
         let_body_at: None,
+        spelled: 0,
     };
     let loops_before = p.loops;
     p.skip_newlines();
@@ -985,6 +986,7 @@ pub fn parse_after(tokens: Vec<Token>, bound: &[String], temps: &mut usize) -> R
         gone_uses: Vec::new(),
         let_value_from: None,
         let_body_at: None,
+        spelled: 0,
     };
     // EVERY SIGNATURE BEFORE THE FIRST CALL IS PARSED — a function may be called above
     // its definition, and its defaults and parameter names must be known there too.
@@ -1332,6 +1334,9 @@ struct Parser {
     /// The token index where the body of the innermost `let` begins: a body that is itself
     /// `a in b` (`let x = 1 in x in xs`) reads two ways and is refused (ADR 0073).
     let_body_at: Option<usize>,
+    /// How many hidden names the membership and inclusive-range spellings have bound
+    /// (`$in<N>`, `$end<N>`, ADR 0073): only to make each one distinct to a reader.
+    spelled: usize,
 }
 
 impl Parser {
@@ -2656,14 +2661,25 @@ impl Parser {
         }
         self.deepen()?;
         let collection = self.bit_or()?;
-        let test = Expr::Method {
+        // The item is evaluated before the collection, as written. When either side is a name
+        // or a literal, nothing can tell the two orders apart, and the call is exactly
+        // `xs.contains(x)`; otherwise the item is bound first to a hidden name.
+        let contains = |item: Expr, collection: Expr| Expr::Method {
             recv: Box::new(collection),
             name: "contains".into(),
-            args: vec![left],
+            args: vec![item],
             named: vec![],
             ufcs: None,
             line: l,
             col: c,
+        };
+        let test = if inert(&left) || inert(&collection) {
+            contains(left, collection)
+        } else {
+            let held = format!("$in{}", self.spelled);
+            self.spelled += 1;
+            let item = Expr::Ident { name: held.clone(), line: l, col: c };
+            Expr::Let { bindings: vec![(held, left)], body: Box::new(contains(item, collection)), from_do: true }
         };
         Ok(Ok(if negated { Expr::Unary { op: UnOp::Not, expr: Box::new(test), line: l, col: c } } else { test }))
     }
@@ -2808,11 +2824,7 @@ impl Parser {
                 return Err(HelixError::new("a range `a..b` cannot be chained", l, c)
                     .hint("write a single `start..end`, e.g. `0..n`."));
             }
-            let end = if inclusive {
-                Expr::Binary { op: BinOp::Add, left: Box::new(right), right: Box::new(Expr::Int(1)), line: l, col: c }
-            } else {
-                right
-            };
+            let end = if inclusive { self.inclusive_end(right, l, c)? } else { right };
             return Ok(Expr::Call {
                 name: "range".into(),
                 args: vec![left, end],
@@ -2821,6 +2833,27 @@ impl Parser {
             });
         }
         Ok(left)
+    }
+
+    /// The end `range` is given for `a..=b`: `b + 1`, except that the largest Int has no
+    /// next one — `+` would wrap it to the smallest and the range would be silently empty — so
+    /// that is refused: at parse time for a literal, and otherwise by a test that runs once
+    /// per range, not per element (ADR 0073). The test reads `b` once: a name or literal is
+    /// read twice, anything else is bound to a hidden name inside the argument, so `a` is
+    /// still evaluated first and the call is still `range(…)`, the shape the JIT fuses.
+    fn inclusive_end(&mut self, b: Expr, l: usize, c: usize) -> Result<Expr, HelixError> {
+        let plus_one = |b: Expr| Expr::Binary { op: BinOp::Add, left: Box::new(b), right: Box::new(Expr::Int(1)), line: l, col: c };
+        match b {
+            Expr::Int(i64::MAX) => Err(HelixError::new(INCLUSIVE_MAX, l, c).hint(INCLUSIVE_MAX_HELP)),
+            Expr::Int(_) | Expr::Float(_) => Ok(plus_one(b)),
+            b if inert(&b) => Ok(inclusive_guard(b, l, c)),
+            b => {
+                let held = format!("$end{}", self.spelled);
+                self.spelled += 1;
+                let at = Expr::Ident { name: held.clone(), line: l, col: c };
+                Ok(Expr::Let { bindings: vec![(held, b)], body: Box::new(inclusive_guard(at, l, c)), from_do: true })
+            }
+        }
     }
 
     fn term(&mut self) -> Result<Expr, HelixError> {
@@ -5859,6 +5892,37 @@ fn below(a, b = "x", c = [1, 2]) = a
     }
 }
 
+const INCLUSIVE_MAX: &str = "`a..=b` cannot include the largest Int, 9223372036854775807";
+const INCLUSIVE_MAX_HELP: &str = "no Int comes after the largest one, so no range can end by including it: \
+     write `a..b` to stop one before it.";
+
+/// Whether evaluating `e` can neither raise nor do anything: a literal, a name, or a
+/// collection of them. Two such operands can be evaluated in either order unseen.
+fn inert(e: &Expr) -> bool {
+    match e {
+        Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Missing | Expr::Ident { .. } => true,
+        Expr::Array(xs) | Expr::Tuple(xs) => xs.iter().all(inert),
+        Expr::Record(fields) => fields.iter().all(|(_, v)| inert(v)),
+        _ => false,
+    }
+}
+
+/// `if b == 9223372036854775807 then raise(…) else b + 1`, for an inert `b`.
+fn inclusive_guard(b: Expr, l: usize, c: usize) -> Expr {
+    Expr::If {
+        cond: Box::new(Expr::Binary { op: BinOp::Eq, left: Box::new(b.clone()), right: Box::new(Expr::Int(i64::MAX)), line: l, col: c }),
+        then_branch: Box::new(Expr::Call {
+            name: "raise".into(),
+            args: vec![Expr::Str(INCLUSIVE_MAX.into()), Expr::Str(INCLUSIVE_MAX_HELP.into())],
+            line: l,
+            col: c,
+        }),
+        else_branch: Box::new(Expr::Binary { op: BinOp::Add, left: Box::new(b), right: Box::new(Expr::Int(1)), line: l, col: c }),
+        line: l,
+        col: c,
+    }
+}
+
 const DO_LET_IN: &str = "`do {}` and `let … in …` are different binding forms. A `do` block \
      separates statements by newlines and has no `in` — either drop the `in` \
      (`do { x = e\\n  result }`), or use `let x = e in result` without the `do {}`.";
@@ -5940,12 +6004,33 @@ mod spelling_tests {
         same("xs = [4, 5]\nprint(xs.1)", "xs = [4, 5]\nprint(xs[1])", true);
     }
 
+    /// The end the parser writes for a non-literal `b`: `b + 1`, refusing the largest Int.
+    fn end(b: &str) -> String {
+        format!("if {b} == 9223372036854775807 then raise({:?}, {:?}) else {b} + 1", super::INCLUSIVE_MAX, super::INCLUSIVE_MAX_HELP)
+    }
+
     #[test]
     fn an_inclusive_range_is_the_range_one_further() {
-        same("fn f(n) = (1..=n).sum()\nprint(f(4))", "fn f(n) = range(1, n + 1).sum()\nprint(f(4))", false);
-        same("fn f(n) = (1..=n).sum()\nprint(f(4))", "fn f(n) = (1..n + 1).sum()\nprint(f(4))", false);
-        same("fn f(a, b) = (a..=b).map((x) => x * x)\nprint(f(2, 5))", "fn f(a, b) = range(a, b + 1).map((x) => x * x)\nprint(f(2, 5))", false);
+        // A literal end is `b + 1` outright.
         same("print((0..=3).count())", "print(range(0, 3 + 1).count())", false);
+        same("print((0..=3).count())", "print((0..3 + 1).count())", false);
+        // A name is tested where it is read: once per range, not per element.
+        same(
+            "fn f(n) = (1..=n).sum()\nprint(f(4))",
+            &format!("fn f(n) = range(1, {}).sum()\nprint(f(4))", end("n")),
+            false,
+        );
+        same(
+            "fn f(a, b) = (a..=b).map((x) => x * x)\nprint(f(2, 5))",
+            &format!("fn f(a, b) = range(a, {}).map((x) => x * x)\nprint(f(2, 5))", end("b")),
+            false,
+        );
+        // Anything else is read once, after the start, inside the call `range(…)`.
+        same(
+            "fn f(xs) = (0..=xs.count() - 1).map((i) => xs[i]).sum()\nprint(f([1, 2]))",
+            &format!("fn f(xs) = range(0, let e = xs.count() - 1 in {}).map((i) => xs[i]).sum()\nprint(f([1, 2]))", end("e")),
+            false,
+        );
     }
 
     #[test]
@@ -5960,6 +6045,17 @@ mod spelling_tests {
         );
         same("fn f(x) = let ok = (x in [1, 2]) in ok\nprint(f(1))", "fn f(x) = let ok = [1, 2].contains(x) in ok\nprint(f(1))", false);
         same("fn f(n) = n in 0..=9\nprint(f(9))", "fn f(n) = range(0, 9 + 1).contains(n)\nprint(f(9))", false);
+        // When both sides do work, the item is evaluated first, as written: it is bound first.
+        same(
+            "fn f(r) = r.a + 1 in r.xs\nprint(f({a: 1, xs: [2]}))",
+            "fn f(r) = let item = r.a + 1 in r.xs.contains(item)\nprint(f({a: 1, xs: [2]}))",
+            false,
+        );
+        same(
+            "fn f(r) = r.a + 1 not in r.xs\nprint(f({a: 1, xs: [2]}))",
+            "fn f(r) = not (let item = r.a + 1 in r.xs.contains(item))\nprint(f({a: 1, xs: [2]}))",
+            false,
+        );
     }
 
     /// What `in` meant before keeps meaning it: a `let`'s separator, and a loop's.
@@ -5976,6 +6072,7 @@ mod spelling_tests {
         assert!(p("x = not 1 in [1]").unwrap_err().contains("`not x in xs`"));
         assert!(p("x = 1 in [1] in [true]").unwrap_err().contains("cannot be chained"));
         assert!(p("x = match 3 { 1..=5 => 1, _ => 2 }").unwrap_err().contains("not a pattern"));
+        assert!(p("x = 1..=9223372036854775807").unwrap_err().contains("cannot include the largest Int"));
         assert!(p("x = (1, 2).0.5").is_ok());
     }
 }
