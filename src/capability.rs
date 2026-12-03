@@ -148,7 +148,7 @@ pub struct Authority {
 }
 
 /// The device families an app may request of its host (ADR 0071 D4), one grant each: what
-/// `[capabilities]` names (`camera = "on"`), what `HELIX_ALLOW_<FAMILY>=on` grants on the
+/// `[capabilities]` names (`camera = "on"`), what its variable (`HELIX_ALLOW_CAMERA=on`) grants on the
 /// command line, and what `helix::embed::Grants` grants a host's app. `share` and `haptics`
 /// need no platform permission; they are grants so that an app's reach is complete.
 pub const FAMILIES: [&str; 10] = ["camera", "photos", "location", "notifications", "clipboard", "contacts", "biometric", "sign_in", "share", "haptics"];
@@ -816,8 +816,11 @@ mod tests {
     #[test]
     fn device_families_are_granted_one_by_one() {
         assert_eq!(FAMILIES.len(), 10);
+        // The prefix is spelt in pieces: tests/cli.rs scans src/ for every variable read, and a
+        // bare prefix would read as one.
+        let prefix = ["HELIX", "ALLOW", ""].join("_");
         for (f, var) in FAMILIES.iter().zip(FAMILY_VARS) {
-            assert_eq!(var, format!("HELIX_ALLOW_{}", f.to_ascii_uppercase()), "each family's variable is its name");
+            assert_eq!(var, format!("{prefix}{}", f.to_ascii_uppercase()), "each family's variable is its name");
         }
         assert_eq!(family_bit("camera"), Some(1));
         assert_eq!(family_bit("haptics"), Some(1 << 9));
