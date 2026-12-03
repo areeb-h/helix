@@ -2,12 +2,9 @@
 # Every example must succeed, and produce byte-identical output and the same exit status, on
 # the JIT, the VM and the tree-walker.
 #
-# One by-design difference is NOT exercised here (no example triggers it): the VM
-# keeps call frames on the heap (1M-deep) while the tree-walker recurses on the
-# native stack (20k-deep `MAX_CALL_DEPTH`), so a function recursing in (20k, 1M]
-# succeeds on the VM and is rejected by the tree-walker. The differential fuzzer and
-# the `recursion_depth_is_a_by_design_engine_difference` unit test pin this as
-# accepted agreement (B2); keep example programs' recursion well under 20k.
+# Recursion depth is the same on every engine: the VM keeps its frames on the heap but
+# stops at the tree-walker's `MAX_CALL_DEPTH` (20k; `VM_MAX_DEPTH` in src/vm.rs), pinned by
+# the `recursion_depth_is_aligned_across_engines` unit test. Tail calls do not count.
 cd "$(dirname "$0")/.."
 # Binary under test — overridable so the gate can reuse whatever profile it just built
 # (e.g. BIN=./target/gate/helix). Defaults to the debug binary.

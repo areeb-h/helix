@@ -6,21 +6,20 @@
 //! bytecode otherwise. Once execution enters native code, all internal recursion
 //! stays native, which is where the speed comes from.
 //!
-//! **Currently only the `i64` specialization is emitted** (see [`build`]): with
-//! all-`Int` args every op yields `Int`, exactly matching the interpreter. The
-//! `f64` codegen below is complete but **dormant** — a float-arg function can
-//! still return an `Int` (a literal, or an Int-only subexpression), so emitting it
-//! would diverge from the interpreter on result type; float functions run on the
-//! VM instead. So the IEEE-754 NaN-comparison edge the f64 path would introduce
-//! (a NaN compare is `false`, where the interpreter raises) is **latent, not
-//! active** — there is no live JIT/interpreter divergence today.
+//! Two kinds of function specialization are emitted (see [`build`]): the `i64` one, taken when
+//! every argument is an `Int` (every op then yields `Int`, exactly as in the interpreter), and
+//! the **mixed** ones ([`MixedFn`]): one per per-parameter `Int`/`Float` reading taken from
+//! explicit annotations, dispatched only when every argument's runtime type matches its
+//! reading (never a promotion). A float comparison that meets a NaN bails through a poison
+//! slot to the bytecode, which raises the interpreter's exact error, so a NaN cannot be
+//! ordered silently in native code (see [`MixedFn`]).
 //!
 //! A function is eligible (for a given numeric kind) when its body uses only
 //! constructs that lower to that kind: literals, params/`let` locals, the kind's
 //! arithmetic (`+ - *` for both; `/` additionally for `f64`), an `if` with a
 //! comparison condition, and calls to other functions eligible in the same kind.
 //! Eligibility is a fixpoint (a fn calling an ineligible fn is ineligible) and
-//! caps arity at 4.
+//! caps arity at [`MAX_ARITY`].
 //!
 //! Semantics match the interpreter's *release* behaviour: integer arithmetic
 //! wraps on overflow.
