@@ -544,3 +544,30 @@ user `fn every` and `fn type_of` beside `ui.every`, a project's own `std/ui.heli
 three engines (`--replay` for the apps) and under `check`, `check --json --lint` and `effects`,
 and with `HELIX_PATH` pointing at a byte-identical std (read from the image) and at an edited one
 (parsed): 1,038 runs over 164 programs, exit status, stdout and stderr byte-identical in all.
+
+### 9.7 Host requests, for an app that has none (ADR 0071 D9)
+
+ADR 0071 adds `requests:` to the loop: compared after a round that changed the model, for an
+app that has them. An app without them pays one flag per round (`asking`, read from the
+runtime's record) and, per event, the check for an answer's `{request}` body. Base: the roadmap
+branch at `bc2c2ea`; after: `claude/host-requests`. `run.py events` and `idle-ir`, both
+`embedbench` builds in one target directory, measured one after the other.
+
+| | before | after | change |
+|---|---:|---:|---:|
+| stopwatch `start`, send → on_frame (Ir) | 456,944 | 457,875 | +0.2% |
+| stopwatch `lap` | 490,442 | 492,138 | +0.3% |
+| stopwatch `stop` | 498,560 | 500,360 | +0.4% |
+| stopwatch `reset` | 427,179 | 429,371 | +0.5% |
+| stopwatch on_frame → wait | 37,070–40,043 | 37,485–40,284 | +0.6 to +1.1% |
+| gallery tab switch, send → on_frame | 33.35–33.49 M | 33.31–33.38 M | −0.1 to −0.3% |
+| gallery on_frame → wait | 1.506–1.510 M | 1.434–1.436 M | −4.8% |
+| clock tick, one round (median) | 352,199 | 354,814 | +0.7% |
+| frames (bytes) | 262 / 181 / 261 / 67 / 344 | the same | 0 |
+
+The differences are of the size 9.6 found between identical programs whose heaps were shaped
+differently (+0.4 to +1.1%), and go both ways (the gallery's are smaller); the frames are the
+same bytes. A first measurement, with the request code inline in every frame's construction
+(`frame` taking the requests as a parameter, checked each round), was +0.7 to +0.9% per
+stopwatch event; the code an app without requests runs was then cut to the one flag, which is
+the version measured here.

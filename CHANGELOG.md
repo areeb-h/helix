@@ -20,6 +20,45 @@
 
 ### Added
 
+- **Host requests: how an app reaches the device** (ADR 0071). An app gives `ui.app` a
+  `requests` function of its model, a list of `ui.request(msg, kind, args?, key?)`: the share
+  sheet, the clipboard, a haptic, a link, a local notification, a permission's state, and the
+  camera, photos, location, biometrics, sign-in and push kinds reserved for the shells. After
+  each round that changed the model the runtime compares the list with the last one by key: a
+  new key is sent to the host once, one that goes while in flight is cancelled, one that stays
+  is left alone, and an answer for a key not in flight is dropped and said on the error stream.
+  The answer is an ordinary event, `{msg, value: {status, …}, key}`, with one status of `ok`,
+  `cancelled`, `denied`, `blocked`, `refused`, `unsupported`, `error`, so `update` stays pure
+  and a recorded session replays it.
+  - **The frame protocol, revision 1.1** (docs/frames.md, "Requests"): a frame carries
+    `requests: {add: [{key, kind, args}], cancel: [key]}` only when one of the lists is not
+    empty, so every frame of an app without requests, and the published fixture, are the same
+    bytes as before; a frame's `v` stays `1`. The answer is the event body `{request, result}`.
+  - **Every kind is a capability** (D4): ten new device families — `camera`, `photos`,
+    `location`, `notifications`, `clipboard`, `contacts`, `biometric`, `sign_in`, `share`,
+    `haptics` — granted by `camera = "on"` in `[capabilities]`, `HELIX_ALLOW_CAMERA=on` (one
+    variable per family) under `HELIX_CAP`, or `Grants::none().camera()` in a host. A request
+    outside them is answered `refused` by the runtime and never reaches the host. `helix
+    effects` lists the kinds each function requests (by a `ui.request` with a literal kind), and
+    `helix build --app` grants their families and writes the declarations that exist: the macOS
+    entitlement and usage string for the camera, photos, location and contacts, and the Flatpak
+    bus names for notifications and location.
+  - **Survival** (D3): `Config::requests_in_flight` gives a restarted host's app the keys it
+    sent before the process ended; they are not sent again, and their results arrive as the
+    ordinary event. `Event::result(key, json)` is a host's answer.
+  - **Small and private** (D6): arguments are at most 16,384 characters of JSON and answers at
+    most 65,536, or the app gets an `error`. A secret kind's answer (`sign_in.browser`) is
+    recorded without its value; `helix replay … --fixtures answers.json` replays it.
+  - **A fake host for tests** (D7): `ui.simulate(spec, events, {requests, grants, in_flight})`
+    runs the loop on every engine and answers what was sent, cancelled, dropped and still in
+    flight. `examples/apps/share.helix` is the smallest app that uses it.
+  - **The page script answers what a browser can** (D8): `share`, `clipboard.read`,
+    `clipboard.write`, `haptic` (where `navigator.vibrate` exists), `open_url`, `notify.local`,
+    `notify.cancel` and `permission.status`, acted on as the frame arrives so a click's user
+    activation still holds; every other kind is `unsupported`.
+  - An app without `requests` pays one flag per round: the stopwatch's instructions per event
+    through `helix::embed` moved +0.2 to +0.5% and the gallery's −0.1 to −0.3%, the size of the
+    noise between identical programs; its frames are the same bytes (bench/embed/RESULTS.md 9.7).
 - **`App::resend`: the whole screen again, for a renderer recreated while the app runs**
   (ADR 0069 step 4, "Lifecycle"). When Android recreates an activity (a rotation, a theme
   change, a return after the system reclaimed its views) the process and the app go on, but the
