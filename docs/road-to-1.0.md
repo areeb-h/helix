@@ -154,6 +154,7 @@ Helix's side and the Android shell's side of making apps feel native and ship sa
 | Item | Where | When |
 |---|---|---|
 | Initial environment before the first frame (no theme flash), `ui.lifecycle` | Helix (`Config::environment`) | v0.17 |
+| **Host requests** ([ADR 0071](adr/0071-host-requests.md)): camera, notifications, clipboard, share, location, sign-in, as keyed requests derived from the model, with permission outcomes, survival across process death, and permissions generated from the code | Helix (protocol 1.1, capabilities, `ui.simulate`); each kind on Android in rust-mobile | v0.18 (first kinds), then one kind at a time |
 | Shipped bytecode: launch without compiling the app | Helix | v0.18 |
 | Release packages that ask for nothing they do not use: no Internet unless `network` is granted, no session recording, no developer menu, no backup, no renderer choice from intents; a growing version code | rust-mobile (`mobile package --release`) | now |
 | The theme report and the Helix pin at current main (start-up −28%, screen changes −38%) | rust-mobile | now |
