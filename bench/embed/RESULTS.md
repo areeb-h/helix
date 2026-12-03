@@ -487,3 +487,60 @@ doclinks, process-state); on the gate binary `engineparity` (182 programs × 3 e
 vulnerabilities; main's 7 allowed warnings). Not taken here:
 the props lookup (9.1), the per-process parse (9.4, rejected), and the larger items of section
 8 (a precompiled std.ui image, a cheaper fold, opt-level "s" for the phone).
+
+### 9.6 std's parse compiled in (`src/stdimage.rs`, ADR 0070)
+
+Section 8's item 2a, built as a build-time artifact rather than a per-process cache (9.4): the
+parse of each compiled-in std module is committed as an image (`src/stdimage/ui.img`, 220 KB
+against 300 KB of text) and the loader reads it back instead of lexing and parsing when the text
+it is about to parse is byte for byte the compiled-in one. The tree read back is the parse (every
+node, position and float bit, the loop-local notes, the sharing of lambda bodies), held to it by
+`stdimage::tests`, which also compile stopwatch, gallery, clock and a `std.model` program both
+ways and compare the folded tree and the bytecode, and compare errors that point into std.
+Nothing after the parse is cached: namespacing, the check, the fold and the compile all depend on
+the app (ADR 0070 says how). With it, a separate commit: `module::EMBEDDED` becomes a `static`,
+because as a `const` every build held std.ui's text twice. Before: main at `1289426`.
+
+| | before | after | change |
+|---|---:|---:|---:|
+| stopwatch start-up, `App::start` → first frame (Ir) | 217,479,393 | 156,290,595 | **−28.1%** |
+| clock start-up (Ir) | 211,903,392 | 150,750,045 | **−28.9%** |
+| gallery start-up (Ir) | 516,853,401 | 456,537,503 | **−11.7%** |
+| std.ui: lex + parse (before) / image read (after), with module load (Ir, stopwatch) | 67,640,120 + 10,876,091 | 16,896,909 | −61.6 M |
+| type check / fold / compile (Ir, stopwatch) | 29.98 / 63.60 / 28.92 M | 30.12 / 63.86 / 28.92 M | +0.5 / +0.4 / 0% |
+| stopwatch events, send → on_frame (Ir) | 425,243–496,698 | 427,803–498,918 | +0.4 to +0.7% |
+| gallery tab switch, send → on_frame (Ir) | 33.05–33.12 M | 33.41–33.52 M | +1.1% |
+| stopwatch first frame, fresh process, wall (ms, median [p10–p90]) | 43.53 [40.83–60.03] | 30.30 [29.30–40.39] | **−30%** |
+| stopwatch `App::start` returns, fresh process, wall (ms) | 42.03 | 29.09 | −31% |
+| stopwatch restart in-process, wall (ms) | 40.05 | 29.79 | −26% |
+| clock first frame, fresh process, wall (ms) | 41.19 [39.33–57.18] | 29.81 [28.62–37.38] | **−28%** |
+| gallery first frame, fresh process, wall (ms) | 90.39 [87.00–111.14] | 83.08 [75.67–108.02] | −8% |
+| gallery restart in-process, wall (ms) | 85.08 | 72.66 | −15% |
+| stopwatch peak RSS at the first frame (mimalloc, median of 5) | 40.6 MB | 34.6 MB | −6 MB (no token stream) |
+| `minimal-host`, stripped (bench profile) | 18,415,952 | 18,367,312 | −48,640 B |
+| `helix`, stripped (bench profile) / gzip -9 | 19,935,704 / 7,501,438 | 19,890,520 / 7,505,479 | −45,184 / +4,041 B |
+
+Where the size goes: the `static` alone takes 307 KB off (`minimal-host` 18,108,752); the image
+puts 221 KB back and its reader ~37 KB. The text compresses better than the image, so gzipped the
+two cancel. The image read itself is ~6 M Ir: per occurrence a `String` for every name (the tree
+owns its strings), and a hash of the 300 KB text once per process to check the image is current
+(under 0.5 M Ir, out of the top of the profile; the first cut, byte-indexed, took 2.0 M).
+
+The check and the fold are 0.4–0.5% dearer, and events 0.4–1.1%, on the identical program (the
+folded tree and bytecode are compared equal by the tests): the instructions differ in the
+allocator's paths, the heap no longer shaped by the parse's garbage — an inference from the
+program being the same, not traced function by function (callgrind's dumps were not kept).
+The wall rows are an interleaved A/B (before, after, after, before, …): 30 fresh processes per
+app and 5 restarts in each of 4 processes, on the shared machine (load average ~2).
+
+Gate (`scripts/gate.sh` on this code): `GATE_RC=0` (library 705 tests, the 12 of `stdimage` among
+them; CLI 464, embed 18, frames 3; both clippies, dual-engine, dfdiff, vmparity, jitlive,
+checkall, doclinks, process-state); on the gate binary `engineparity` (182 programs × 3 engines),
+`deepvalues` (281 × 3) and `opfuzz` (880 × 3; 0 aborts, 0 divergences); `cargo audit` exits 0.
+And the change against its absence: main's gate binary and this one, run side by side on every
+program that imports std, all of `tests/corpus`, and std errors written for the purpose
+(fold-time and run-time raises inside std.ui and std.model, wrong arity, a misspelt export, a
+user `fn every` and `fn type_of` beside `ui.every`, a project's own `std/ui.helix`), each on the
+three engines (`--replay` for the apps) and under `check`, `check --json --lint` and `effects`,
+and with `HELIX_PATH` pointing at a byte-identical std (read from the image) and at an edited one
+(parsed): 1,038 runs over 164 programs, exit status, stdout and stderr byte-identical in all.

@@ -4779,6 +4779,45 @@ pub(crate) fn forget_loop_locals() {
     GONE_USES.with(|t| t.set(Vec::new()));
 }
 
+/// Every use [`loop_local_hint`] knows, as plain data (why it is gone: 0 for a name the body
+/// bound, 1 for the loop's variable) — what the standard library's image keeps of its parse
+/// (`src/stdimage.rs`).
+#[cfg(test)]
+pub(crate) fn noted_loop_locals() -> Vec<crate::stdimage::LoopLocal> {
+    GONE_USES.with(|t| {
+        let noted = t.take();
+        let out = noted
+            .iter()
+            .map(|(n, l, c, why)| {
+                let why = match why {
+                    Gone::Body => 0,
+                    Gone::Variable => 1,
+                };
+                (n.clone(), *l, *c, why)
+            })
+            .collect();
+        t.set(noted);
+        out
+    })
+}
+
+/// Note `uses` as a parse notes the ones it passes — what reading a parse from the standard
+/// library's image does in the parser's place. An unknown reason is not noted.
+pub(crate) fn note_loop_locals(uses: Vec<crate::stdimage::LoopLocal>) {
+    if uses.is_empty() {
+        return;
+    }
+    GONE_USES.with(|t| {
+        let mut noted = t.take();
+        noted.extend(uses.into_iter().filter_map(|(n, l, c, why)| match why {
+            0 => Some((n, l, c, Gone::Body)),
+            1 => Some((n, l, c, Gone::Variable)),
+            _ => None,
+        }));
+        t.set(noted);
+    });
+}
+
 /// The start of the sentence a `for` over something that is not an array is refused with.
 /// The checker finishes it from the receiver's type ([`for_needs_iterable`]) and the fold
 /// the parser writes finishes it from the value's ([`Parser::fold_of`]), in the same words.
