@@ -4503,13 +4503,18 @@ FRAME_VERSION = 1
 # JSON, because an SSE `data:` line cannot carry raw newlines.
 # A stylesheet rides with its SHA-256 (`css_hash`, `util_hash`), so a renderer that already has
 # that sheet — the page loaded with it, or an earlier frame sent it — skips re-reading it.
-fn frame(ops, theme, rt, restyled, acks = [], util = missing, asks = missing) = do {
+fn frame(ops, theme, rt, restyled, acks = [], util = missing) = do {
   f0 = if restyled then {v: FRAME_VERSION, ops: ops, theme: theme, css: rt.css, css_hash: sheet_hash(rt.css), effects: rt.design.effects} else {v: FRAME_VERSION, ops: ops, theme: theme}
   f = if util.is_missing() then f0 else {...f0, util: util, util_hash: sheet_hash(util)}
-  f1 = if acks.count() == 0 then f else {...f, acks: acks}
-  # Host requests (ADR 0071 D5) ride only on a frame that has some: every other frame is the
-  # same bytes as before they existed.
-  (if asks.is_missing() then f1 else {...f1, requests: asks}).to_json()
+  (if acks.count() == 0 then f else {...f, acks: acks}).to_json()
+}
+
+# The frame of an app that has host requests (ADR 0071 D5): they ride only on a frame that has
+# some, so every other frame is the same bytes as `frame`'s.
+fn frame_asking(ops, theme, rt, restyled, acks, util, asks) = if asks.is_missing() then frame(ops, theme, rt, restyled, acks, util) else do {
+  f0 = if restyled then {v: FRAME_VERSION, ops: ops, theme: theme, css: rt.css, css_hash: sheet_hash(rt.css), effects: rt.design.effects} else {v: FRAME_VERSION, ops: ops, theme: theme}
+  f = if util.is_missing() then f0 else {...f0, util: util, util_hash: sheet_hash(util)}
+  {...(if acks.count() == 0 then f else {...f, acks: acks}), requests: asks}.to_json()
 }
 
 # The utility classes a view uses (ADR 0060): those not seen before are added to what the page
@@ -4574,10 +4579,11 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
   timed = due.reduce(st.model, (m, x) => step(spec, m, {msg: x.msg, value: now()}))
   changed_now = st.changed or due.count() > 0
   # Host requests (ADR 0071): compared only for an app that has them, and only after a round
-  # that changed its model (the list is a function of the model). An app without them does no
-  # work here.
-  ask = if changed_now and st.rt.asks then asked(spec, timed, st.rt.rq, st.rt.rq_out ?? NO_REQUESTS, granted_here, (m, ev) => step(spec, m, ev), REQUEST_PASSES) else missing
-  ticked = if ask.is_missing() then timed else ask.model
+  # that changed its model (the list is a function of the model). An app without them pays
+  # `asking`, one flag, and nothing else.
+  asking = st.rt.asks
+  ask = if asking and changed_now then asked(spec, timed, st.rt.rq, st.rt.rq_out ?? NO_REQUESTS, granted_here, (m, ev) => step(spec, m, ev), REQUEST_PASSES) else missing
+  ticked = if asking and not ask.is_missing() then ask.model else timed
   # A view that raises must not end the app either. The events of this round are undone — the
   # model goes back to what the screen shows — and the error is logged; the screen stays
   # consistent with the model, and the next event starts from there.
@@ -4608,16 +4614,16 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
   # round that drew nothing new, those that waited, for a page that has just subscribed. They
   # ride on every frame of the round. A round whose view failed sends none of its own: its
   # events were undone, and the requests go back to where the round found them.
-  waiting = if not ask.is_missing() then requests_pending(if drawn.ok then ask.out else st.rt.rq_out ?? NO_REQUESTS) else if st.streams.count() > 0 and st.rt.asks then requests_pending(st.rt.rq_out ?? NO_REQUESTS) else missing
-  kept = if ops.count() == 0 and not restyled and not rethemed and st.acks.count() == 0 and cl.util.is_missing() and waiting.is_missing() then prior else do {
-    f = frame(ops, theme, rt2, restyled, st.acks, cl.util, waiting)
+  waiting = if not asking then missing else if not ask.is_missing() then requests_pending(if drawn.ok then ask.out else st.rt.rq_out ?? NO_REQUESTS) else if st.streams.count() > 0 then requests_pending(st.rt.rq_out ?? NO_REQUESTS) else missing
+  kept = if ops.count() == 0 and not restyled and not rethemed and st.acks.count() == 0 and cl.util.is_missing() and (not asking or waiting.is_missing()) then prior else do {
+    f = if asking then frame_asking(ops, theme, rt2, restyled, st.acks, cl.util, waiting) else frame(ops, theme, rt2, restyled, st.acks, cl.util)
     prior.filter((s) => s.send(f))
   }
   first = if st.streams.count() == 0 then [] else do {
     f = first_frame(view_diff(missing, next), theme, rt2, st.acks, waiting)
     st.streams.filter((s) => s.send(f))
   }
-  rt3 = if ask.is_missing() and waiting.is_missing() then rt2 else {...rt2, rq: if ask.is_missing() then rt2.rq else if drawn.ok then ask.rq else rt.rq, rq_out: if waiting.is_missing() or kept.count() + first.count() > 0 then missing else waiting}
+  rt3 = if not asking then rt2 else if ask.is_missing() and waiting.is_missing() then rt2 else {...rt2, rq: if ask.is_missing() then rt2.rq else if drawn.ok then ask.rq else rt.rq, rq_out: if waiting.is_missing() or kept.count() + first.count() > 0 then missing else waiting}
   later = schedule(timers.map((x) => if x.due <= t then advance(x, t) else x), subs_of(spec, ticked), t)
   serve(l, spec, rt3, ticked, next, st.keep, kept.concat(first), later)
 }
