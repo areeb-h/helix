@@ -21,5 +21,3 @@ fn view(m) = ui.column([
 ])
 
 spec = {title: "Items", init: init, update: update, view: view}
-
-fn main(port: Int = 8080) = ui.app({...spec, port: port})

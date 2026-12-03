@@ -23,5 +23,3 @@ fn view(m) = ui.column([
 ])
 
 spec = {title: "Counter", init: init, update: update, view: view, subscriptions: (m) => [ui.every(1000, "tick")]}
-
-fn main(port: Int = 8080) = ui.app({...spec, port: port})

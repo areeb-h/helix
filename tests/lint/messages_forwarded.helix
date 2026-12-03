@@ -16,5 +16,3 @@ fn update(m, e) = match e.msg {
 fn view(m) = ui.column([ui.button("Add", "add"), ui.button("Double", "double")])
 
 spec = {title: "Forwarded", init: init, update: update, view: view}
-
-fn main(port: Int = 8080) = ui.app({...spec, port: port})
