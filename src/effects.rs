@@ -77,11 +77,26 @@ pub struct Reach {
     /// A callee the tool cannot resolve, and the path to it. Reported as UNKNOWN authority —
     /// the failure direction that is safe for an audit tool.
     pub unknown: Option<(String, Vec<String>)>,
+    /// The host requests it can make (ADR 0071 D4): each `ui.request` it reaches, by its kind
+    /// when the kind is written as a literal (`ui.request("photo", "camera.take")`), and
+    /// [`UNSEEN_KIND`] when it is not, each with the path to it.
+    pub requests: Vec<(String, Vec<String>)>,
+}
+
+/// The kind reported for a `ui.request` whose kind is not a literal: it can ask for anything
+/// its grants allow, and the tool cannot say what.
+pub const UNSEEN_KIND: &str = "?";
+
+/// Whether a call is std.ui's `request` (ADR 0071): an imported module's `request`, which the
+/// loader spells `<module>$request` (`ui.request`, or `request` imported by name). A single
+/// file's own `fn request` is not one.
+fn is_ui_request(name: &str) -> bool {
+    name.contains('$') && crate::appbuild::base_name(name) == "request"
 }
 
 impl Reach {
     pub fn is_empty(&self) -> bool {
-        self.effects.is_empty() && self.nondeterministic.is_none() && self.unknown.is_none()
+        self.effects.is_empty() && self.nondeterministic.is_none() && self.unknown.is_none() && self.requests.is_empty()
     }
 }
 
@@ -146,6 +161,8 @@ enum Kind {
 struct Site {
     kind: Kind,
     carried: bool,
+    /// For a call of std.ui's `request`: the kind, when it is a literal (`Some(None)` when not).
+    asks: Option<Option<String>>,
 }
 
 struct FnInfo<'a> {
@@ -171,6 +188,7 @@ struct RawSite {
     kind: Kind,
     arg_ptrs: Vec<*const Expr>,
     callee_ptr: Option<*const Expr>,
+    asks: Option<Option<String>>,
 }
 
 struct RawLambda {
@@ -255,6 +273,10 @@ fn collect(body: &Expr, fns: &BTreeMap<&str, FnInfo>, params: &[&str]) -> Raw {
                 },
                 arg_ptrs: args.iter().map(|a| a as *const Expr).collect(),
                 callee_ptr: None,
+                asks: is_ui_request(name).then(|| match args.get(1) {
+                    Some(Expr::Str(k)) => Some(k.clone()),
+                    _ => None,
+                }),
             }),
             Expr::Method { recv, name, args, .. } => sites.push(RawSite {
                 ptr,
@@ -267,12 +289,14 @@ fn collect(body: &Expr, fns: &BTreeMap<&str, FnInfo>, params: &[&str]) -> Raw {
                     .chain(args.iter().map(|a| a as *const Expr))
                     .collect(),
                 callee_ptr: None,
+                asks: None,
             }),
             Expr::CallValue { callee, args, .. } => sites.push(RawSite {
                 ptr,
                 kind: Kind::Value(shape(callee, fns, params, &lambda_locals)),
                 arg_ptrs: args.iter().map(|a| a as *const Expr).collect(),
                 callee_ptr: Some(&**callee as *const Expr),
+                asks: None,
             }),
             Expr::Ident { name, .. }
                 if !ignore.contains(&ptr)
@@ -280,7 +304,7 @@ fn collect(body: &Expr, fns: &BTreeMap<&str, FnInfo>, params: &[&str]) -> Raw {
                     && !lambda_locals.contains(name)
                     && fns.contains_key(name.as_str()) =>
             {
-                sites.push(RawSite { ptr, kind: Kind::Ref(name.clone()), arg_ptrs: vec![], callee_ptr: None })
+                sites.push(RawSite { ptr, kind: Kind::Ref(name.clone()), arg_ptrs: vec![], callee_ptr: None, asks: None })
             }
             Expr::Lambda { body: lbody, .. } => {
                 let mut inside: HashSet<*const Expr> = HashSet::new();
@@ -490,7 +514,7 @@ impl<'a> Program<'a> {
             .map(|n| {
                 let r = &raw[n];
                 let carried = bucket_sites(r, &fns, &param_callees);
-                (*n, r.sites.iter().zip(carried).map(|(s, c)| Site { kind: s.kind.clone(), carried: c }).collect())
+                (*n, r.sites.iter().zip(carried).map(|(s, c)| Site { kind: s.kind.clone(), carried: c, asks: s.asks.clone() }).collect())
             })
             .collect();
         let lambda_locals = raw.iter().map(|(n, r)| (*n, r.lambda_locals.clone())).collect();
@@ -510,6 +534,7 @@ impl<'a> Program<'a> {
         }
         for reach in [&mut w.does, &mut w.carries] {
             reach.effects.sort_by_key(|(e, _)| e.label());
+            reach.requests.sort_by(|a, b| a.0.cmp(&b.0));
         }
         FnEffects { name: root.to_string(), does: w.does, carries: w.carries }
     }
@@ -540,6 +565,15 @@ impl Walk<'_, '_> {
         path.push(name.to_string());
         for site in sites {
             let c = carried || site.carried;
+            if let (Some(asks), Kind::Free { name: callee, .. }) = (&site.asks, &site.kind) {
+                let kind = asks.clone().unwrap_or_else(|| UNSEEN_KIND.to_string());
+                let b = self.bucket(c);
+                if !b.requests.iter().any(|(k, _)| *k == kind) {
+                    let mut p = path.clone();
+                    p.push(callee.clone());
+                    b.requests.push((kind, p));
+                }
+            }
             match &site.kind {
                 Kind::Free { name: callee, args } => {
                     if params.contains(&callee.as_str()) {

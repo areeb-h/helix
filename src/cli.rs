@@ -1284,6 +1284,11 @@ pub fn run_effects(args: &[String]) -> ExitCode {
                             *step = strip_mangling(step);
                         }
                     }
+                    for (_, path) in &mut reach.requests {
+                        for step in path.iter_mut() {
+                            *step = strip_mangling(step);
+                        }
+                    }
                 }
             }
         }
@@ -1300,6 +1305,12 @@ pub fn run_effects(args: &[String]) -> ExitCode {
                     "unknown_via": r.unknown.as_ref().map(|(n, p)| {
                         serde_json::json!({ "name": n, "via": p })
                     }),
+                    // The host requests it can make (ADR 0071): each kind written as a
+                    // literal, or "?" for a `ui.request` whose kind is computed.
+                    "requests": r.requests.iter().map(|(k, p)| serde_json::json!({
+                        "kind": k,
+                        "via": p,
+                    })).collect::<Vec<_>>(),
                 })
             };
             // The top level is what the function DOES (the keys a consumer already reads);
@@ -1353,7 +1364,12 @@ pub fn run_effects(args: &[String]) -> ExitCode {
             if let Some((who, p)) = &f.does.unknown {
                 notes.push(format!("calls `{who}` via {}", via(p)));
             }
-            let value = format!("{authority}{sep}{repro}");
+            // The host requests it can make (ADR 0071 D4): a kind is a capability too.
+            for (k, p) in &f.does.requests {
+                notes.push(if k == effects::UNSEEN_KIND { format!("requests a kind it computes via {}", via(p)) } else { format!("requests `{k}` via {}", via(p)) });
+            }
+            let asks: Vec<&str> = f.does.requests.iter().map(|(k, _)| k.as_str()).collect();
+            let value = if asks.is_empty() { format!("{authority}{sep}{repro}") } else { format!("{authority}{sep}{repro}{sep}requests {}", report::Report::list(&opts, &asks)) };
             r = if notes.is_empty() {
                 r.field_owned(f.name.clone(), value)
             } else {
@@ -1373,6 +1389,10 @@ pub fn run_effects(args: &[String]) -> ExitCode {
                 if f.carries.nondeterministic.is_some() {
                     parts.push("not reproducible".to_string());
                 }
+                if !f.carries.requests.is_empty() {
+                    let asks: Vec<&str> = f.carries.requests.iter().map(|(k, _)| k.as_str()).collect();
+                    parts.push(format!("requests {}", report::Report::list(&opts, &asks)));
+                }
                 let mut notes: Vec<String> =
                     f.carries.effects.iter().map(|(e, p)| format!("{} via {}", e.label(), via(p))).collect();
                 if let Some((who, p)) = &f.carries.nondeterministic {
@@ -1380,6 +1400,9 @@ pub fn run_effects(args: &[String]) -> ExitCode {
                 }
                 if let Some((who, p)) = &f.carries.unknown {
                     notes.push(format!("calls `{who}` via {}", via(p)));
+                }
+                for (k, p) in &f.carries.requests {
+                    notes.push(format!("requests `{k}` via {}", via(p)));
                 }
                 r = r.note_owned(format!("{} carries", f.name), parts.join(sep), notes.join("; "));
             }
@@ -1542,6 +1565,11 @@ pub fn run_build(args: &[String]) -> ExitCode {
                         }
                         if c.process_on() {
                             g.push("process");
+                        }
+                        for f in crate::capability::FAMILIES {
+                            if c.family_on(f) {
+                                g.push(f);
+                            }
                         }
                         let shown = if g.is_empty() {
                             "nothing granted".to_string()
@@ -2080,7 +2108,7 @@ pub fn run_emit_rust(args: &[String]) -> ExitCode {
 /// a child process — the same isolation `helix test --engines` relies on — and with `--engines`
 /// all three engines replay it and must print the same thing.
 pub fn run_replay(args: &[String]) -> ExitCode {
-    const USAGE: &str = "helix replay <app.helix> <session.jsonl | folder>… [--engines] [--view <file | folder>] [--accept] [-- <args>…]";
+    const USAGE: &str = "helix replay <app.helix> <session.jsonl | folder>… [--engines] [--view <file | folder>] [--accept] [--fixtures <file>] [-- <args>…]";
     let (ours, theirs) = match args.iter().skip(2).position(|a| a == "--") {
         Some(i) => (&args[2..2 + i], Some(&args[3 + i..])),
         None => (&args[2..], None),
@@ -2103,6 +2131,9 @@ pub fn run_replay(args: &[String]) -> ExitCode {
              page for each session that fails)\n\
              --accept   the screens changed on purpose: record this program's screens in the session\n           \
              (refused when the app now reads something it did not read when recorded)\n\
+             --fixtures the answers to replay for secret host requests (ADR 0071 D6), which a\n           \
+             recording holds without their values: a JSON object of request key (or\n           \
+             message) to result\n\
              -- <args>  run the app with these arguments instead of the recorded ones"
         );
         return ExitCode::SUCCESS;
@@ -2110,10 +2141,18 @@ pub fn run_replay(args: &[String]) -> ExitCode {
     let engines = ours.iter().any(|a| a == "--engines");
     let accept = ours.iter().any(|a| a == "--accept");
     let mut view = None;
+    let mut fixtures = None;
     let mut pos: Vec<&String> = Vec::new();
     let mut it = ours.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--fixtures" => match it.next() {
+                Some(v) => fixtures = Some(v.clone()),
+                None => {
+                    eprintln!("error: `--fixtures` needs a file: a JSON object of request key to result\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--view" => match it.next() {
                 Some(v) => view = Some(v.clone()),
                 None => {
@@ -2145,7 +2184,7 @@ pub fn run_replay(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     if sources.len() == 1 && !std::path::Path::new(sources[0].as_str()).is_dir() {
-        return replay_one(&exe, app, sources[0], engines, view.as_deref(), accept, theirs);
+        return replay_one(&exe, app, sources[0], engines, view.as_deref(), accept, fixtures.as_deref(), theirs);
     }
     let mut sessions = Vec::new();
     for s in sources {
@@ -2167,7 +2206,7 @@ pub fn run_replay(args: &[String]) -> ExitCode {
         eprintln!("error: no sessions (`*.jsonl`) in {}", sources.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
         return ExitCode::FAILURE;
     }
-    replay_corpus(&exe, app, &sessions, engines, view.as_deref(), accept, theirs)
+    replay_corpus(&exe, app, &sessions, engines, view.as_deref(), accept, fixtures.as_deref(), theirs)
 }
 
 /// Every `*.jsonl` under `dir`, at any depth: a corpus can be organised in folders.
@@ -2255,7 +2294,8 @@ fn recorded_args(session: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn replay_one(exe: &std::path::Path, app: &str, session: &str, engines: bool, view: Option<&str>, accept: bool, theirs: Option<&[String]>) -> ExitCode {
+#[allow(clippy::too_many_arguments)]
+fn replay_one(exe: &std::path::Path, app: &str, session: &str, engines: bool, view: Option<&str>, accept: bool, fixtures: Option<&str>, theirs: Option<&[String]>) -> ExitCode {
     if !std::path::Path::new(session).is_file() {
         eprintln!("error: no session file `{session}`\nhelp: record one with `HELIX_RECORD={session} helix run {app}`");
         return ExitCode::FAILURE;
@@ -2266,7 +2306,11 @@ fn replay_one(exe: &std::path::Path, app: &str, session: &str, engines: bool, vi
     for (i, (name, env)) in which.iter().enumerate() {
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("run").arg(app).args(&argv).env("HELIX_REPLAY", session).env_remove("HELIX_RECORD").stdin(std::process::Stdio::null());
-        cmd.env_remove("HELIX_REPLAY_VIEW").env_remove("HELIX_REPLAY_ACCEPT");
+        cmd.env_remove("HELIX_REPLAY_VIEW").env_remove("HELIX_REPLAY_ACCEPT").env_remove("HELIX_REPLAY_FIXTURES");
+        // Every engine replays the same answers.
+        if let Some(f) = fixtures {
+            cmd.env("HELIX_REPLAY_FIXTURES", f);
+        }
         // The viewer and an accept are the first engine's; the others only have to agree.
         if i == 0 {
             if let Some(v) = view {
@@ -2307,7 +2351,8 @@ fn replay_one(exe: &std::path::Path, app: &str, session: &str, engines: bool, vi
 
 /// The corpus gate: every session replayed in a child `helix replay`, a few at a time, one line
 /// each. A viewer is kept only for the sessions that fail.
-fn replay_corpus(exe: &std::path::Path, app: &str, sessions: &[std::path::PathBuf], engines: bool, view_dir: Option<&str>, accept: bool, theirs: Option<&[String]>) -> ExitCode {
+#[allow(clippy::too_many_arguments)]
+fn replay_corpus(exe: &std::path::Path, app: &str, sessions: &[std::path::PathBuf], engines: bool, view_dir: Option<&str>, accept: bool, fixtures: Option<&str>, theirs: Option<&[String]>) -> ExitCode {
     if let Some(d) = view_dir
         && let Err(e) = std::fs::create_dir_all(d)
     {
@@ -2337,11 +2382,14 @@ fn replay_corpus(exe: &std::path::Path, app: &str, sessions: &[std::path::PathBu
         if accept {
             cmd.arg("--accept");
         }
+        if let Some(f) = fixtures {
+            cmd.arg("--fixtures").arg(f);
+        }
         if let Some(t) = theirs {
             cmd.arg("--").args(t);
         }
         // A child's session is the one on its command line, never one from this environment.
-        for v in ["HELIX_REPLAY", "HELIX_RECORD", "HELIX_REPLAY_VIEW", "HELIX_REPLAY_ACCEPT"] {
+        for v in ["HELIX_REPLAY", "HELIX_RECORD", "HELIX_REPLAY_VIEW", "HELIX_REPLAY_ACCEPT", "HELIX_REPLAY_FIXTURES"] {
             cmd.env_remove(v);
         }
         match cmd.output() {

@@ -33,6 +33,11 @@ pub struct Inferred {
     pub unresolved: Vec<(String, Vec<String>)>,
     /// Categories the app reaches that a built app cannot be granted (environment variables).
     pub refused: Vec<(Effect, Vec<String>)>,
+    /// The host requests its code makes (ADR 0071 D4), by kind, with the call path to each:
+    /// their families are granted in `caps`. A `ui.request` whose kind is not a literal is in
+    /// `unresolved` instead: the app is granted no family for it, and such a request is
+    /// answered `refused` when it is made.
+    pub requests: Vec<(String, Vec<String>)>,
 }
 
 /// The library's runtime functions whose reach is not the app's in a built app:
@@ -128,6 +133,7 @@ pub fn infer(stmts: &[Stmt], spans: &[Span]) -> Inferred {
     let mut grants: Vec<(Effect, Vec<String>)> = Vec::new();
     let mut refused: Vec<(Effect, Vec<String>)> = Vec::new();
     let mut unresolved: Vec<(String, Vec<String>)> = Vec::new();
+    let mut requests: Vec<(String, Vec<String>)> = Vec::new();
     for f in crate::effects::closure(&program) {
         if !user.contains(&f.name) {
             continue;
@@ -148,6 +154,16 @@ pub fn infer(stmts: &[Stmt], spans: &[Span]) -> Inferred {
             {
                 unresolved.push((what.clone(), path.clone()));
             }
+            for (kind, path) in &reach.requests {
+                if kind == crate::effects::UNSEEN_KIND {
+                    let what = "ui.request with a computed kind".to_string();
+                    if !unresolved.iter().any(|(w, _)| *w == what) {
+                        unresolved.push((what, path.clone()));
+                    }
+                } else if !requests.iter().any(|(k, _)| k == kind) {
+                    requests.push((kind.clone(), path.clone()));
+                }
+            }
         }
     }
     grants.sort_by_key(|(e, _)| format!("{e:?}"));
@@ -160,13 +176,20 @@ pub fn infer(stmts: &[Stmt], spans: &[Span]) -> Inferred {
     };
     // A database write reaches the far end over the network, so it needs `net` as well.
     let net = (has(Effect::Net) || has(Effect::DbWrite)).then(|| "on".to_string());
-    let caps = Capabilities {
+    let mut caps = Capabilities {
         fs,
         net,
         process: has(Effect::Process).then(|| "on".to_string()),
         db: has(Effect::DbWrite).then(|| "write".to_string()),
+        ..Capabilities::default()
     };
-    Inferred { caps, grants, unresolved, refused }
+    requests.sort_by(|a, b| a.0.cmp(&b.0));
+    for (kind, _) in &requests {
+        if let Some(family) = crate::capability::request_kind_of(kind).and_then(|k| k.family) {
+            caps.grant_family(family);
+        }
+    }
+    Inferred { caps, grants, unresolved, refused, requests }
 }
 
 fn stmt_line(s: &Stmt) -> usize {
@@ -199,6 +222,11 @@ pub fn manifest(name: &str, inf: &Inferred) -> String {
         .collect();
     let unresolved: Vec<serde_json::Value> =
         inf.unresolved.iter().map(|(w, path)| serde_json::json!({"call": w, "at": path_text(path)})).collect();
+    let requests: Vec<serde_json::Value> = inf
+        .requests
+        .iter()
+        .map(|(k, path)| serde_json::json!({"kind": k, "family": crate::capability::request_kind_of(k).and_then(|x| x.family), "because": path_text(path)}))
+        .collect();
     let doc = serde_json::json!({
         "app": name,
         "built_with": format!("helix {}", env!("CARGO_PKG_VERSION")),
@@ -207,6 +235,7 @@ pub fn manifest(name: &str, inf: &Inferred) -> String {
         "network_port": false,
         "capabilities": inf.caps,
         "grants": grants,
+        "requests": requests,
         "not_followed": unresolved,
     });
     serde_json::to_string_pretty(&doc).unwrap_or_default()
@@ -283,9 +312,10 @@ pub fn layout(os: &str, display: &str, exe: Vec<u8>, inf: &Inferred, version: &s
                  <key>CFBundleVersion</key><string>{v}</string>\n\
                  <key>LSMinimumSystemVersion</key><string>11.0</string>\n\
                  <key>NSHighResolutionCapable</key><true/>\n\
-                 </dict></plist>\n",
+                 {usage}</dict></plist>\n",
                 d = xml(display),
                 v = xml(version),
+                usage = mac_usage(display, inf),
             );
             // The App Sandbox entitlements, from the same inference. A child process cannot
             // run inside the sandbox, so an app that runs programs is built without it — and
@@ -303,6 +333,11 @@ pub fn layout(os: &str, display: &str, exe: Vec<u8>, inf: &Inferred, version: &s
                     body.push_str(&ent("com.apple.security.files.user-selected.read-write"));
                 } else if inf.caps.fs_read() {
                     body.push_str(&ent("com.apple.security.files.user-selected.read-only"));
+                }
+                for (family, key, _, _) in MAC_DEVICES {
+                    if inf.caps.family_on(family) {
+                        body.push_str(&ent(key));
+                    }
                 }
             }
             let entitlements = format!(
@@ -348,6 +383,27 @@ pub fn layout(os: &str, display: &str, exe: Vec<u8>, inf: &Inferred, version: &s
     }
 }
 
+/// The device families (ADR 0071 D4) that have a macOS declaration: the App Sandbox
+/// entitlement and the Info.plist usage string the system shows when it asks. Only these: the
+/// others (notifications, clipboard, biometric, sign-in, share, haptics) need neither in a
+/// sandboxed app, and nothing is declared for them.
+const MAC_DEVICES: [(&str, &str, &str, &str); 4] = [
+    ("camera", "com.apple.security.device.camera", "NSCameraUsageDescription", "take photos"),
+    ("photos", "com.apple.security.personal-information.photos-library", "NSPhotoLibraryUsageDescription", "pick photos from your library"),
+    ("location", "com.apple.security.personal-information.location", "NSLocationUsageDescription", "know your location"),
+    ("contacts", "com.apple.security.personal-information.addressbook", "NSContactsUsageDescription", "read your contacts"),
+];
+
+/// The Info.plist usage strings for the families an app requests: macOS refuses access (and
+/// ends the app) without one. Until an app can give its own sentence per kind, a plain one.
+fn mac_usage(display: &str, inf: &Inferred) -> String {
+    MAC_DEVICES
+        .iter()
+        .filter(|(f, _, _, _)| inf.caps.family_on(f))
+        .map(|(_, _, key, does)| format!("<key>{key}</key><string>{} asks to {does}.</string>\n", xml(display)))
+        .collect()
+}
+
 /// The Flatpak application id for an app: reverse-DNS, as Flatpak requires.
 pub fn flatpak_id(id: &str) -> String {
     format!("app.helix.{}", id.replace('-', "_"))
@@ -368,6 +424,15 @@ pub fn finish_args(inf: &Inferred) -> Vec<&'static str> {
         a.push("--filesystem=home");
     } else if inf.caps.fs_read() {
         a.push("--filesystem=home:ro");
+    }
+    // The device families (ADR 0071 D4) whose Flatpak declaration is a bus name: desktop
+    // notifications and GeoClue. A camera, the clipboard, sharing and the rest go through the
+    // window's own surface or a portal, which needs no grant.
+    if inf.caps.family_on("notifications") {
+        a.push("--talk-name=org.freedesktop.Notifications");
+    }
+    if inf.caps.family_on("location") {
+        a.push("--system-talk-name=org.freedesktop.GeoClue2");
     }
     a
 }
@@ -464,5 +529,43 @@ mod tests {
         assert_eq!(base_name("m12$main"), "main");
         assert_eq!(base_name("bytes_of$254"), "bytes_of");
         assert_eq!(base_name("my$name"), "my$name");
+    }
+
+    /// A host request is a capability (ADR 0071 D4): the kinds the code requests by a literal
+    /// grant their families, and the platform's declarations follow, only where one exists.
+    #[test]
+    fn requested_kinds_grant_their_families_and_declarations() {
+        // A real app, loaded as `helix build` loads it: `ui.request` is std.ui's.
+        let dir = std::env::temp_dir().join(format!("helix_appbuild_requests_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cam.helix");
+        std::fs::write(
+            &file,
+            "import std.ui\n\
+             fn asks(m) = [ui.request(\"pic\", \"camera.take\"), ui.request(\"note\", \"notify.local\", {title: \"hi\"})]\n\
+             fn other(m, k) = [ui.request(\"x\", k)]\n",
+        )
+        .unwrap();
+        let loaded = crate::module::load(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let inf = infer(&loaded.stmts, &loaded.spans);
+        assert!(inf.caps.family_on("camera") && inf.caps.family_on("notifications"), "{:?}", inf.caps);
+        assert!(!inf.caps.family_on("share") && !inf.caps.family_on("location"));
+        assert_eq!(inf.requests.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["camera.take", "notify.local"]);
+        assert!(inf.unresolved.iter().any(|(w, _)| w.contains("computed kind")), "{:?}", inf.unresolved);
+        assert!(finish_args(&inf).contains(&"--talk-name=org.freedesktop.Notifications"));
+        assert!(!finish_args(&inf).iter().any(|a| a.contains("GeoClue")));
+        let mac = layout("macos", "Cam", b"exe".to_vec(), &inf, "1.0.0");
+        let ent = String::from_utf8_lossy(&mac.iter().find(|e| e.path.ends_with(".entitlements")).unwrap().bytes).into_owned();
+        assert!(ent.contains("com.apple.security.device.camera") && !ent.contains("location"), "{ent}");
+        let plist = String::from_utf8_lossy(&mac.iter().find(|e| e.path.ends_with("Info.plist")).unwrap().bytes).into_owned();
+        assert!(plist.contains("NSCameraUsageDescription") && !plist.contains("NSLocation"), "{plist}");
+        let manifest: serde_json::Value = serde_json::from_str(&manifest("Cam", &inf)).unwrap();
+        assert_eq!(manifest["capabilities"]["camera"], "on");
+        assert_eq!(manifest["requests"][0]["family"], "camera");
+        // An app that requests nothing declares nothing new.
+        let none = infer_src("fn update(m, e) = m\n");
+        assert!(none.requests.is_empty() && crate::capability::FAMILIES.iter().all(|f| !none.caps.family_on(f)));
     }
 }
