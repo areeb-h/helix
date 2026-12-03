@@ -5,7 +5,8 @@
 >
 > **Looking forward (2026-12-03):** [road-to-1.0.md](road-to-1.0.md) is the plan from here to 1.0,
 > built on [gaps-2026-12.md](gaps-2026-12.md) (what exists and what is missing, area by area) and
-> [syntax-proposals.md](syntax-proposals.md) (proposed syntax, each needing its own ADR).
+> [syntax-proposals.md](syntax-proposals.md) (proposed syntax, each needing its own ADR) and
+> [web-plan.md](web-plan.md) (the server library, the client, WebSockets, OpenAPI, TLS, deadlines).
 
 Objective: provide a scientific programming language purpose-built for research
 workflows.

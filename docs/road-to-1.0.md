@@ -32,6 +32,9 @@ The runtime can be stopped, bounded and embedded more than once.
   device's theme and safe areas. `ui.lifecycle(msg)` for foreground/background.
 - **Benchmark gate in CI:** `bench/embed` instruction counts (stable to 0.1%) fail CI on a
   regression above a threshold; the language benchmarks re-measured as the new baseline.
+- **Network authority (web plan W1):** host-scoped `net` grants, an SSRF guard checked after DNS
+  and on every redirect, redaction of credentials in session recordings, and the fix for two
+  `helix run` apps sharing one port (`SO_REUSEPORT`).
 - **Decide the sandbox default** (ADR): enforce by default for `helix run` with an explicit
   `--allow-*`, or keep `off` with a loud first-run notice. Recommendation: enforce for built apps
   and embedded runtimes (already true), add `--sandbox` to run, and make it the default in v0.19.
@@ -62,6 +65,7 @@ allocations halved; per-event cost unchanged or better.
   ([syntax-proposals.md](syntax-proposals.md) S1-S3). The checker reports a missing arm.
 - **Generics in annotations:** `Array[Int]`, `Dict[String, Float]`, `Tensor[Float]`.
 - **Typed UI messages** and the message lint (S8).
+- **DataFrame schemas** (S15): a misspelt column is a check error.
 - Array patterns and `...rest` in `match`.
 - Decide missing-field access (one rule for `r.f`, `r.get`, destructuring).
 
@@ -70,7 +74,10 @@ Exit: std.ui and the example apps use typed messages; a misspelt message is a ch
 ## v0.20 — Everyday ergonomics
 
 Nested record update, `try … else`, exact decimal literals, `fn f(x) { … }` block bodies, `t.0`,
-`..=`, `x in xs`, destructuring in parameters, `fn` inside `do`, and `while` (S4-S7, S9-S12, S23). Trailing blocks
+`..=`, `x in xs`, destructuring in parameters, `fn` inside `do`, and `while` (S4-S7, S9-S12, S23);
+one query syntax over arrays and frames (S16), injection-safe `sql"…"`/`html"…"` (S17), patterns in
+function heads (S18), `match` lambdas (S19), `const` (S21) and duration literals (S22), all
+rewritten or erased before run time (the zero-cost rule in [syntax-proposals.md](syntax-proposals.md)). Trailing blocks
 for UI children (S6) only if the parsing rule proves unambiguous over the corpus.
 
 Exit: every proposal has its ADR, three-engine tests and a corpus program; the agent benchmark
@@ -105,10 +112,13 @@ Exit: the per-element comprehension cost halved; no 100x cliffs in jit-builtin-c
   (`parallel { … }` or a library equivalent), cancellation and deadlines from v0.17, bounded
   channels. The embedding rule stands: the runtime starts no threads of its own; a host supplies
   the executor.
-- `helix effects --check`: CI fails when code reaches more than it declares.
+- `helix effects --check`: CI fails when code reaches more than it declares; `pure fn` and
+  `effects [...]` declarations checked by the same analysis (S20).
+- `http_all` once the threads question is settled (web plan W9).
 
 ## v0.24 — Data and science
 
+Units of measure (S13) and tensor shapes in types (S14), both erased before run time.
 Release decisions for SQLite (with writes), PostgreSQL and the Python bridge; tensor dtypes,
 slicing, stacking, BLAS; `grad(f)`; Arrow interchange; units of measure (its own ADR).
 
@@ -116,6 +126,45 @@ slicing, stacking, BLAS; `grad(f)`; Arrow interchange; units of measure (its own
 
 Package registry, git sources, signing and provenance, semver resolution; wasm build; iOS shell
 (with rust-mobile); desktop-app release artifacts.
+
+## The web and network track
+
+Runs alongside the milestones; the design is [web-plan.md](web-plan.md).
+
+| Phase | Contents | Lands with |
+|---|---|---|
+| W1 | Host-scoped `net`, SSRF guard, redaction in recordings, port-sharing fix | v0.17 |
+| W2 | `std.web` core: router, handlers filled from their signatures, bodies, responses, CORS, security headers, request ids, graceful shutdown, `web.test` | v0.18 |
+| W3 | Sessions, cookies, CSRF, auth helpers, rate limits, static files, compression, forms, multipart | v0.19 |
+| W4 | Client: `expect`, `json()`, retries, opt-in proxy, pinning, mTLS, streaming uploads | v0.19 |
+| W5 | Per-request deadlines and instruction budgets | v0.20 (needs v0.17 budgets) |
+| W6 | WebSockets (mandatory `Origin` check; handlers as `init`/`update`, replayable) | v0.21 |
+| W7 | Typed routes and generated OpenAPI 3.1 | v0.21 (needs S2, S3) |
+| W8 | Built-in TLS (optional; rustls, hot-reloaded certificates, HSTS) | v0.22 |
+| W9 | `http_all` | v0.23 (threads ADR) |
+| W10 | HTTP/2 | after W8, measured |
+
+Each phase lands with a benchmark row (requests per second, p99, allocations per request) against
+Go's `net/http` and Axum on the same machine.
+
+## The mobile host track (with rust-mobile)
+
+Helix's side and the Android shell's side of making apps feel native and ship safely.
+
+| Item | Where | When |
+|---|---|---|
+| Initial environment before the first frame (no theme flash), `ui.lifecycle` | Helix (`Config::environment`) | v0.17 |
+| Shipped bytecode: launch without compiling the app | Helix | v0.18 |
+| Release packages that ask for nothing they do not use: no Internet unless `network` is granted, no session recording, no developer menu, no backup, no renderer choice from intents; a growing version code | rust-mobile (`mobile package --release`) | now |
+| The theme report and the Helix pin at current main (start-up −28%, screen changes −38%) | rust-mobile | now |
+| Layout crates at `opt-level` 3 or "s" instead of "z" (measured: "z" costs +45% instructions) | rust-mobile | measure |
+| Native libraries stored uncompressed when there is no child process; 16 KB page alignment checked | rust-mobile | now |
+| Native motion (pressed states, transitions) and TalkBack accessibility | rust-mobile (NATIVE.md steps 6-7) | next |
+| A release signing key held as a CI secret; AAB for Play | rust-mobile | before publishing |
+| Emulator screenshots in CI (`spike/screens.py`) | rust-mobile | when Actions runs |
+| Several files without a filesystem (`Program` from memory), engine choice | Helix | v0.20 |
+| Hot reload on a device | both | v0.21 |
+| iOS shell | rust-mobile | v0.25 |
 
 ## Later
 
