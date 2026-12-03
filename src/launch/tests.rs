@@ -4,7 +4,7 @@ use super::*;
 use crate::capability::Mode;
 
 fn none() -> Authority {
-    Authority { mode: Mode::Enforce, fs_read: false, fs_write: false, net: false, process: false, db_write: false, env: false }
+    Authority { mode: Mode::Enforce, fs_read: false, fs_write: false, net: false, process: false, db_write: false, env: false, devices: 0 }
 }
 
 fn fake() -> Process {

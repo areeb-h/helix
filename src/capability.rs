@@ -141,6 +141,38 @@ pub struct Authority {
     pub process: bool,
     pub db_write: bool,
     pub env: bool,
+    /// The device families an app may REQUEST of its host (ADR 0071 D4): one bit per
+    /// [`FAMILIES`] entry, in its order. A request of a family not granted here is answered
+    /// `refused` by the runtime and never reaches the host.
+    pub devices: u16,
+}
+
+/// The device families an app may request of its host (ADR 0071 D4), one grant each: what
+/// `[capabilities]` names (`camera = "on"`), what `HELIX_ALLOW_<FAMILY>=on` grants on the
+/// command line, and what `helix::embed::Grants` grants a host's app. `share` and `haptics`
+/// need no platform permission; they are grants so that an app's reach is complete.
+pub const FAMILIES: [&str; 10] = ["camera", "photos", "location", "notifications", "clipboard", "contacts", "biometric", "sign_in", "share", "haptics"];
+
+/// The variable that grants each of [`FAMILIES`] on the command line, in its order.
+const FAMILY_VARS: [&str; 10] = [
+    "HELIX_ALLOW_CAMERA",
+    "HELIX_ALLOW_PHOTOS",
+    "HELIX_ALLOW_LOCATION",
+    "HELIX_ALLOW_NOTIFICATIONS",
+    "HELIX_ALLOW_CLIPBOARD",
+    "HELIX_ALLOW_CONTACTS",
+    "HELIX_ALLOW_BIOMETRIC",
+    "HELIX_ALLOW_SIGN_IN",
+    "HELIX_ALLOW_SHARE",
+    "HELIX_ALLOW_HAPTICS",
+];
+
+/// Every family granted.
+pub const ALL_DEVICES: u16 = (1 << FAMILIES.len()) - 1;
+
+/// The bit of a family in [`Authority::devices`], or `None` for a name that is not one.
+pub fn family_bit(name: &str) -> Option<u16> {
+    FAMILIES.iter().position(|f| *f == name).map(|i| 1 << i)
 }
 
 impl Authority {
@@ -156,13 +188,21 @@ impl Authority {
             process: true,
             db_write: true,
             env: true,
+            devices: ALL_DEVICES,
         }
     }
 
     /// `Enforce` with nothing granted: what an embedded app has unless its host grants more
     /// (`helix::embed::Grants::none()`, ADR 0069 D4).
     pub fn none() -> Self {
-        Authority { mode: Mode::Enforce, fs_read: false, fs_write: false, net: false, process: false, db_write: false, env: false }
+        Authority { mode: Mode::Enforce, fs_read: false, fs_write: false, net: false, process: false, db_write: false, env: false, devices: 0 }
+    }
+
+    /// Whether an app may request this device family of its host (ADR 0071 D4): always with
+    /// the gate off, and otherwise only when granted. Not a gate of its own: the runtime asks
+    /// it and answers a request `refused`; nothing raises.
+    pub fn allows_family(&self, family: &str) -> bool {
+        self.mode == Mode::Off || family_bit(family).is_some_and(|b| self.devices & b != 0)
     }
 
     /// The grant a refusal should NAME: the one that is missing. `db-write` needs `net`
@@ -305,6 +345,78 @@ pub fn current() -> Authority {
         process: narrow(c.process_on(), env.process),
         db_write: narrow(c.db_write(), env.db_write),
         env: false,
+        devices: FAMILIES.iter().enumerate().fold(0, |acc, (i, f)| if narrow(c.family_on(f), env.devices & (1 << i) != 0) { acc | 1 << i } else { acc }),
+    }
+}
+
+/// One kind of host request (ADR 0071): its name, the device family that must be granted for
+/// it (`None`: none — it reaches nothing beyond the app's own settings or a yes/no about
+/// itself), and whether its result is SECRET (D6: redacted from a recorded session).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestKind {
+    pub name: &'static str,
+    pub family: Option<&'static str>,
+    pub secret: bool,
+}
+
+const fn kind(name: &'static str, family: Option<&'static str>, secret: bool) -> RequestKind {
+    RequestKind { name, family, secret }
+}
+
+/// Every kind of host request Helix knows (ADR 0071 "First kinds", then the next batch), in the
+/// order docs/frames.md lists them. `ui.request` refuses any other name. `open_url` is in the
+/// `share` family: it hands something to another app, as the share sheet does.
+/// `sign_in.browser`'s result carries the sign-in's code and state, so it is secret.
+pub const KINDS: &[RequestKind] = &[
+    kind("share", Some("share"), false),
+    kind("clipboard.read", Some("clipboard"), false),
+    kind("clipboard.write", Some("clipboard"), false),
+    kind("haptic", Some("haptics"), false),
+    kind("open_url", Some("share"), false),
+    kind("notify.local", Some("notifications"), false),
+    kind("notify.cancel", Some("notifications"), false),
+    kind("settings.open_app", None, false),
+    kind("permission.status", None, false),
+    kind("camera.take", Some("camera"), false),
+    kind("photos.pick", Some("photos"), false),
+    kind("location.current", Some("location"), false),
+    kind("biometric.verify", Some("biometric"), false),
+    kind("sign_in.browser", Some("sign_in"), true),
+    kind("push.token", Some("notifications"), false),
+];
+
+/// The kind of host request called `name`, if Helix knows one.
+pub fn request_kind_of(name: &str) -> Option<&'static RequestKind> {
+    KINDS.iter().find(|k| k.name == name)
+}
+
+/// `request_kind(name)` — `{family, secret}` for a kind of host request (ADR 0071), `family`
+/// `missing` where none is needed; `missing` for a name that is no kind. A table, so pure.
+pub fn request_kind(args: &[Value], line: usize, col: usize) -> Result<Value, HelixError> {
+    use crate::symbol::Symbol;
+    use std::rc::Rc;
+    match args {
+        [Value::Str(n)] => Ok(match request_kind_of(n) {
+            Some(k) => Value::record(vec![
+                (Symbol::intern("family"), k.family.map(|f| Value::Str(Rc::new(f.to_string()))).unwrap_or(Value::Missing)),
+                (Symbol::intern("secret"), Value::Bool(k.secret)),
+            ]),
+            None => Value::Missing,
+        }),
+        [_] => Ok(Value::Missing),
+        _ => Err(HelixError::new(format!("`request_kind` takes one kind name, got {} arguments", args.len()), line, col)),
+    }
+}
+
+/// `request_granted(family)` — whether this app may request that device family of its host
+/// (ADR 0071 D4): the authority in force, as for every other grant. `std.ui` asks it before a
+/// request leaves, and answers one that is not granted `refused`. A name that is not a family
+/// is an error.
+pub fn request_granted(args: &[Value], line: usize, col: usize) -> Result<Value, HelixError> {
+    match args {
+        [Value::Str(f)] if family_bit(f).is_some() => Ok(Value::Bool(current().allows_family(f))),
+        [Value::Str(f)] => Err(HelixError::new(format!("`{f}` is not a device family; the families are {}", FAMILIES.join(", ")), line, col)),
+        _ => Err(HelixError::new(format!("`request_granted` takes one family name, got {} arguments", args.len()), line, col)),
     }
 }
 
@@ -391,6 +503,18 @@ pub fn install_from_env(var: &dyn Fn(&str) -> Option<String>) -> Result<(), Stri
         // `env` with zero builtins), so there is nothing to grant and no variable for it.
         // It gains one in the same change that gives `env` a builtin.
         env: false,
+        // THE DEVICE FAMILIES (ADR 0071 D4), one variable each, as every other category:
+        // `HELIX_ALLOW_CAMERA=on`, `HELIX_ALLOW_SIGN_IN=on`. A request of a family not granted
+        // is answered `refused` and never reaches the page.
+        devices: {
+            let mut d = 0;
+            for (i, var) in FAMILY_VARS.iter().enumerate() {
+                if on(grant(var, &["on", "all"])?) {
+                    d |= 1 << i;
+                }
+            }
+            d
+        },
     });
     Ok(())
 }
@@ -619,6 +743,10 @@ mod tests {
             // anywhere else. Like `app_window` it opens no port and connects to nothing: its
             // requests come only from the host that embeds the runtime.
             "host_link",
+            // Whether a device family is granted (ADR 0071 D4): a read of the authority in
+            // force, which reaches nothing. The request it answers for is the host's to carry out,
+            // and std.ui refuses one that is not granted before it leaves.
+            "request_granted",
         ];
         for b in crate::registry::BUILTINS {
             if b.pure || effect_of(b.path).gated() {
@@ -676,6 +804,33 @@ mod tests {
     }
 
     #[test]
+    fn every_request_kind_names_a_family_or_none() {
+        for k in KINDS {
+            assert!(k.family.is_none_or(|f| family_bit(f).is_some()), "`{}` names `{:?}`, which is not a family", k.name, k.family);
+            assert_eq!(request_kind_of(k.name), Some(k));
+        }
+        assert!(request_kind_of("teleport").is_none());
+        assert!(KINDS.iter().filter(|k| k.secret).all(|k| k.name == "sign_in.browser"), "the secret kinds are named in docs/frames.md");
+    }
+
+    #[test]
+    fn device_families_are_granted_one_by_one() {
+        assert_eq!(FAMILIES.len(), 10);
+        for (f, var) in FAMILIES.iter().zip(FAMILY_VARS) {
+            assert_eq!(var, format!("HELIX_ALLOW_{}", f.to_ascii_uppercase()), "each family's variable is its name");
+        }
+        assert_eq!(family_bit("camera"), Some(1));
+        assert_eq!(family_bit("haptics"), Some(1 << 9));
+        assert_eq!(family_bit("microphone"), None);
+        assert!(Authority::unconfined().allows_family("contacts"), "the gate off allows every family");
+        let none = Authority::none();
+        assert!(FAMILIES.iter().all(|f| !none.allows_family(f)), "an enforced authority grants none unless asked");
+        let some = Authority { devices: family_bit("share").unwrap() | family_bit("clipboard").unwrap(), ..none };
+        assert!(some.allows_family("share") && some.allows_family("clipboard"));
+        assert!(!some.allows_family("camera") && !some.allows_family("not-a-family"));
+    }
+
+    #[test]
     fn off_mode_allows_everything_silently() {
         let a = Authority::unconfined();
         assert_eq!(a.mode, Mode::Off);
@@ -685,7 +840,7 @@ mod tests {
     #[test]
     fn enforce_denies_ungranted_and_allows_granted() {
         let denied =
-            Authority { mode: Mode::Enforce, fs_read: false, fs_write: false, net: false, process: false, db_write: false, env: false };
+            Authority { mode: Mode::Enforce, fs_read: false, fs_write: false, net: false, process: false, db_write: false, env: false, devices: 0 };
         assert!(!denied.allows(Effect::FsRead));
         let granted = Authority { fs_read: true, ..denied.clone() };
         assert!(granted.allows(Effect::FsRead));

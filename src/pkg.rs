@@ -51,6 +51,9 @@ use crate::pathshow::ShowPath;
 /// fs = "read"     # omitted | "read" | "write" | "all"
 /// net = "on"      # omitted | "on"
 /// process = "on"  # omitted | "on"
+/// camera = "on"   # each device family an app may request of its host (ADR 0071): camera,
+///                 # photos, location, notifications, clipboard, contacts, biometric,
+///                 # sign_in, share, haptics — omitted | "on"
 /// ```
 ///
 /// Three properties, each against a specific failure:
@@ -83,6 +86,29 @@ pub struct Capabilities {
     /// (ADR 0047). Reads are `net`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<String>,
+    /// The device families the app may request of its host (ADR 0071 D4), each `"on"` or
+    /// omitted: `camera = "on"`. A request of a family not declared here is answered `refused`
+    /// and never reaches the host or the page. Their names are [`crate::capability::FAMILIES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photos: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contacts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biometric: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub haptics: Option<String>,
 }
 
 impl Capabilities {
@@ -115,7 +141,51 @@ impl Capabilities {
         check("net", &self.net, &["on"])?;
         check("process", &self.process, &["on"])?;
         check("db", &self.db, &["write", "all"])?;
+        for f in crate::capability::FAMILIES {
+            check(f, self.family(f), &["on"])?;
+        }
         Ok(())
+    }
+
+    /// The declaration of one device family (ADR 0071 D4), by its name in
+    /// [`crate::capability::FAMILIES`]; `&None` for any other name.
+    fn family(&self, name: &str) -> &Option<String> {
+        match name {
+            "camera" => &self.camera,
+            "photos" => &self.photos,
+            "location" => &self.location,
+            "notifications" => &self.notifications,
+            "clipboard" => &self.clipboard,
+            "contacts" => &self.contacts,
+            "biometric" => &self.biometric,
+            "sign_in" => &self.sign_in,
+            "share" => &self.share,
+            "haptics" => &self.haptics,
+            _ => &None,
+        }
+    }
+
+    /// Whether the app may request this device family (ADR 0071 D4).
+    pub fn family_on(&self, name: &str) -> bool {
+        self.family(name).is_some()
+    }
+
+    /// Grant one device family (`helix build --app`, from the kinds the code requests).
+    pub fn grant_family(&mut self, name: &str) {
+        let on = Some("on".to_string());
+        match name {
+            "camera" => self.camera = on,
+            "photos" => self.photos = on,
+            "location" => self.location = on,
+            "notifications" => self.notifications = on,
+            "clipboard" => self.clipboard = on,
+            "contacts" => self.contacts = on,
+            "biometric" => self.biometric = on,
+            "sign_in" => self.sign_in = on,
+            "share" => self.share = on,
+            "haptics" => self.haptics = on,
+            _ => {}
+        }
     }
 
     pub fn fs_read(&self) -> bool {
@@ -1687,6 +1757,18 @@ mod tests {
         .unwrap();
         let c = m.capabilities.expect("the block should parse");
         assert!(c.fs_read() && !c.fs_write() && !c.net_on() && !c.process_on());
+
+        // The device families (ADR 0071 D4) are grants like the rest: `"on"` or absent, and a
+        // value that is not one is refused, naming the key.
+        let m: Manifest = toml::from_str("[package]\nname = \"demo\"\n\n[capabilities]\ncamera = \"on\"\nsign_in = \"on\"\n").unwrap();
+        let c = m.capabilities.expect("the block should parse");
+        assert!(c.family_on("camera") && c.family_on("sign_in") && !c.family_on("share") && !c.family_on("nope"));
+        let e = c.clone();
+        let bad = Capabilities { share: Some("yes".into()), ..e };
+        let why = bad.validate(Path::new("helix.toml")).unwrap_err().message;
+        assert!(why.contains("capabilities.share"), "{why}");
+        let e = toml::from_str::<Manifest>("[package]\nname = \"demo\"\n\n[capabilities]\nmicrophone = \"on\"\n").unwrap_err().to_string();
+        assert!(e.contains("microphone"), "an unknown family names itself; got: {e}");
 
         // a typo in a known key is caught by the same rule
         let e = toml::from_str::<Manifest>("[package]\nnaem = \"demo\"\n")

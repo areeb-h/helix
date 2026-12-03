@@ -58,7 +58,7 @@ pub fn category_of(name: &str) -> &'static str {
         "chr" | "ord" | "to_float" | "to_int" | "numerator" | "denominator"
         | "from_hex" | "from_base64" | "html_escape" => "conversion",
         // An app's view tree, rendered and diffed (ADR 0055).
-        "view_html" | "view_diff" | "view_classes" | "utility_css" | "dev_generation" | "open_window" | "app_window" | "session_tape" | "built_app" | "host_link" => "ui",
+        "view_html" | "view_diff" | "view_classes" | "utility_css" | "dev_generation" | "open_window" | "app_window" | "session_tape" | "built_app" | "host_link" | "request_granted" | "request_kind" => "ui",
         // Math — elementwise, broadcasting, missing-propagating.
         "sqrt" | "cbrt" | "abs" | "exp" | "ln" | "log10" | "log2" | "log" | "sin" | "cos"
         | "tan" | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh" | "tanh" | "floor"
@@ -197,6 +197,8 @@ pub static BUILTINS: &[BuiltinDef] = &[
     BuiltinDef { path: "session_tape", pure: false },
     BuiltinDef { path: "built_app", pure: false },
     BuiltinDef { path: "host_link", pure: false },
+    BuiltinDef { path: "request_granted", pure: false },
+    BuiltinDef { path: "request_kind", pure: true },
     BuiltinDef { path: "read_bytes", pure: false },
     BuiltinDef { path: "read_bytes_at", pure: false },
     BuiltinDef { path: "from_hex", pure: true },
@@ -688,10 +690,12 @@ mod tests {
         // in every build and answers `missing` where there is no window to open. 172 as of
         // `session_tape` (the black box, ADR 0063), plain std in every build. 173 as of
         // `built_app` (ADR 0063 D4), a flag read, in every build. 174 as of `host_link` (ADR 0069
-        // D3), plain std in every build: an embedded app's link to its host, `missing` elsewhere.
+        // D3), plain std in every build: an embedded app's link to its host, `missing` elsewhere. 176 as of
+        // `request_granted` and `request_kind` (ADR 0071 D4): a read of the authority in force and a
+        // table, in every build.
             assert_eq!(
             BUILTINS.len(),
-            174,
+            176,
             "a builtin was added or removed — decide whether it needs a Cargo feature, add it \
              to `feature_of` if it does, and update this count in the same change"
         );

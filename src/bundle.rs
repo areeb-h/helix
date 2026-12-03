@@ -425,6 +425,11 @@ fn build_with(
                 return Err(mkerr(format!("the app's code needs to {what}, which helix.toml's [capabilities] does not allow"))
                     .hint(format!("allow it with `{key} = …` under [capabilities], or remove the code that needs it (`helix effects` shows where).")));
             }
+            // A host request's family (ADR 0071 D4) is held to the ceiling the same way.
+            if let Some(f) = crate::capability::FAMILIES.iter().find(|f| inf.caps.family_on(f) && !d.family_on(f)) {
+                return Err(mkerr(format!("the app's code requests the `{f}` family of its host, which helix.toml's [capabilities] does not allow"))
+                    .hint(format!("allow it with `{f} = \"on\"` under [capabilities], or remove the `ui.request` that needs it (`helix effects` shows where).")));
+            }
         }
     }
     let caps = match &inferred {
