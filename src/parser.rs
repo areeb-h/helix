@@ -115,6 +115,8 @@ fn parse_expression_at(src: &str, at: (usize, usize, bool), outer: &Parser) -> R
         loop_depth: outer.loop_depth,
         rebound: outer.rebound.clone(),
         gone_uses: Vec::new(),
+        let_value_from: None,
+        let_body_at: None,
     };
     let loops_before = p.loops;
     p.skip_newlines();
@@ -981,6 +983,8 @@ pub fn parse_after(tokens: Vec<Token>, bound: &[String], temps: &mut usize) -> R
         loop_depth: 0,
         rebound,
         gone_uses: Vec::new(),
+        let_value_from: None,
+        let_body_at: None,
     };
     // EVERY SIGNATURE BEFORE THE FIRST CALL IS PARSED — a function may be called above
     // its definition, and its defaults and parameter names must be known there too.
@@ -1320,6 +1324,14 @@ struct Parser {
     /// Every read of a name that only a finished loop had bound, for the checker's hint
     /// ([`loop_local_hint`]): handed over when the file has parsed.
     gone_uses: Vec<GoneUse>,
+    /// The token index where the value of the innermost `let` binding being read began, if
+    /// the cursor is inside one (ADR 0073). There an `in` outside any bracket opened since
+    /// is the `let`'s own (`let x = 1 in x`), never membership; inside a bracket it is
+    /// membership again (`let ok = (x in xs) in …`).
+    let_value_from: Option<usize>,
+    /// The token index where the body of the innermost `let` begins: a body that is itself
+    /// `a in b` (`let x = 1 in x in xs`) reads two ways and is refused (ADR 0073).
+    let_body_at: Option<usize>,
 }
 
 impl Parser {
@@ -2579,9 +2591,103 @@ impl Parser {
         Ok(left)
     }
 
+    /// Where the `in` is, when the `do` line whose value began at `from` is `x = e in body`
+    /// written as a `let`: a membership at the top of the value, and the block ending right
+    /// after it — a block that ends on a binding is refused anyway.
+    fn do_line_let_in(&self, from: usize) -> Option<(usize, usize)> {
+        let mut k = self.pos;
+        while matches!(self.tok(k), Tok::Newline) {
+            k += 1;
+        }
+        if !matches!(self.tok(k), Tok::RBrace) {
+            return None;
+        }
+        let mut open = 0i64;
+        for t in &self.toks[from.min(self.pos)..self.pos] {
+            match t.tok {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => open += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => open -= 1,
+                Tok::In if open == 0 => return Some((t.line, t.col)),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether an `in` here is membership: everywhere except directly in a `let` binding's
+    /// value, where it ends the value — unless a bracket opened since the value began.
+    fn membership_ok(&self) -> bool {
+        let Some(from) = self.let_value_from else { return true };
+        let mut open = 0i64;
+        for t in &self.toks[from.min(self.pos)..self.pos] {
+            match t.tok {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => open += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => open -= 1,
+                _ => {}
+            }
+        }
+        open > 0
+    }
+
+    /// `x in xs` and `x not in xs` (ADR 0073), at the level of `<`: `xs.contains(x)` and
+    /// `not xs.contains(x)`, built here, so the program is that one to everything after the
+    /// parser. `Err(left)` hands the operand back when the cursor is not at one.
+    fn membership(&mut self, left: Expr, start: usize, starts_with_not: bool) -> Result<Result<Expr, Expr>, HelixError> {
+        let negated = matches!(self.peek(), Tok::Not) && matches!(self.peek_at(1), Tok::In);
+        if !(negated || matches!(self.peek(), Tok::In)) || !self.membership_ok() {
+            return Ok(Err(left));
+        }
+        let (l, c) = self.pos();
+        if self.let_body_at == Some(start) {
+            return Err(HelixError::new("`let x = a in b in c` reads two ways", l, c).hint(
+                "say which with parentheses: `let x = a in (b in c)` tests membership in the body; \
+                 `let x = (a in b) in c` binds the test.",
+            ));
+        }
+        // `not x in xs` would read as `(not x) in xs`: `not` binds tighter than any operator.
+        if starts_with_not {
+            return Err(HelixError::new("`not x in xs` would test whether `not x` is in `xs`", l, c).hint(
+                "write `x not in xs`, or `not (x in xs)`: `not` applies to the value right after it.",
+            ));
+        }
+        self.advance();
+        if negated {
+            self.advance();
+        }
+        self.deepen()?;
+        let collection = self.bit_or()?;
+        let test = Expr::Method {
+            recv: Box::new(collection),
+            name: "contains".into(),
+            args: vec![left],
+            named: vec![],
+            ufcs: None,
+            line: l,
+            col: c,
+        };
+        Ok(Ok(if negated { Expr::Unary { op: UnOp::Not, expr: Box::new(test), line: l, col: c } } else { test }))
+    }
+
     fn comparison(&mut self) -> Result<Expr, HelixError> {
         let saved = self.depth;
-        let mut left = self.bit_or()?;
+        let starts_with_not = matches!(self.peek(), Tok::Not);
+        let start = self.pos;
+        let left = self.bit_or()?;
+        let mut left = match self.membership(left, start, starts_with_not)? {
+            Ok(test) => {
+                if matches!(self.peek(), Tok::Lt | Tok::Gt | Tok::Le | Tok::Ge | Tok::In)
+                    || (matches!(self.peek(), Tok::Not) && matches!(self.peek_at(1), Tok::In))
+                {
+                    let (l2, c2) = self.pos();
+                    self.depth = saved;
+                    return Err(HelixError::new("comparisons cannot be chained", l2, c2)
+                        .hint("split it with `and`, e.g. `x in xs and xs in groups`."));
+                }
+                self.depth = saved;
+                return Ok(test);
+            }
+            Err(left) => left,
+        };
         if let Some(op) = match self.peek() {
             Tok::Lt => Some(BinOp::Lt),
             Tok::Gt => Some(BinOp::Gt),
@@ -2602,7 +2708,10 @@ impl Parser {
             };
             // Same chain rejection as `equality` — `a < b < c` compared a Bool
             // to `c` (a type error at best, a silent wrong answer with bools).
-            if matches!(self.peek(), Tok::Lt | Tok::Gt | Tok::Le | Tok::Ge) {
+            if matches!(self.peek(), Tok::Lt | Tok::Gt | Tok::Le | Tok::Ge)
+                || (matches!(self.peek(), Tok::In) && self.membership_ok())
+                || (matches!(self.peek(), Tok::Not) && matches!(self.peek_at(1), Tok::In))
+            {
                 let (l2, c2) = self.pos();
                 self.depth = saved;
                 return Err(HelixError::new("comparisons cannot be chained", l2, c2)
@@ -2682,20 +2791,31 @@ impl Parser {
     /// with no further changes. `..` binds looser than `+`/`-` (so `0..n+1` is
     /// `0..(n+1)`) but tighter than comparisons; it does not chain (`a..b..c` is a
     /// parse error). Exclusive of the upper bound, matching `range`.
+    ///
+    /// `a..=b` (ADR 0073) is the same call with the end one further: `range(a, b + 1)`,
+    /// built here, so it is the program `range(a, b + 1)` to everything after the parser —
+    /// same tree, same fold, same bytecode — and an empty or reversed `5..=1` is as empty as
+    /// `range(5, 2)`.
     fn range_expr(&mut self) -> Result<Expr, HelixError> {
         let left = self.term()?;
-        if matches!(self.peek(), Tok::DotDot) {
+        if matches!(self.peek(), Tok::DotDot | Tok::DotDotEq) {
+            let inclusive = matches!(self.peek(), Tok::DotDotEq);
             let (l, c) = self.pos();
             self.advance();
             self.deepen()?;
             let right = self.term()?;
-            if matches!(self.peek(), Tok::DotDot) {
+            if matches!(self.peek(), Tok::DotDot | Tok::DotDotEq) {
                 return Err(HelixError::new("a range `a..b` cannot be chained", l, c)
                     .hint("write a single `start..end`, e.g. `0..n`."));
             }
+            let end = if inclusive {
+                Expr::Binary { op: BinOp::Add, left: Box::new(right), right: Box::new(Expr::Int(1)), line: l, col: c }
+            } else {
+                right
+            };
             return Ok(Expr::Call {
                 name: "range".into(),
-                args: vec![left, right],
+                args: vec![left, end],
                 line: l,
                 col: c,
             });
@@ -2867,6 +2987,18 @@ impl Parser {
                     self.deepen()?;
                     let (l, c) = self.pos();
                     self.advance();
+                    // `t.0` — a position (ADR 0073): `t[0]`, the same node at the same place,
+                    // so every engine, the checker and every error are `t[0]`'s.
+                    if let Tok::Int(k) = *self.peek() {
+                        self.advance();
+                        e = Expr::Index { recv: Box::new(e), index: Box::new(Expr::Int(k)), line: l, col: c };
+                        continue;
+                    }
+                    if let Tok::BigInt(..) | Tok::Float(_) = self.peek() {
+                        let (il, ic) = self.pos();
+                        return Err(HelixError::new("a position after `.` is a whole number, like `pair.0`", il, ic)
+                            .hint("`t.0` is the first part of a tuple, `t.1` the second: `t.N` is `t[N]`."));
+                    }
                     let name = self.member_name("after `.`")?;
                     // `.name(...)` is a method call; `.name` (no parens) is record
                     // field access — one obvious way: parens mean a call.
@@ -3346,6 +3478,15 @@ impl Parser {
         l: usize,
         c: usize,
     ) -> Result<crate::ast::Pattern, HelixError> {
+        // `lo..=hi` as a pattern is refused rather than read as `lo..hi + 1`: a range pattern
+        // matches any NUMBER in it, so `1..=5` would have to match 5.5 too (ADR 0073).
+        if matches!(self.peek(), Tok::DotDotEq) {
+            return Err(HelixError::new("a range pattern is `lo..hi`; `..=` is not a pattern", l, c).hint(
+                "`lo..hi` matches every number from lo up to but not including hi (`200..300` for \
+                 the 2xx codes), so the whole numbers 1 to 5 are `1..6`. `..=` makes a range of \
+                 values: `(1..=5).sum()`.",
+            ));
+        }
         if !matches!(self.peek(), Tok::DotDot) {
             return Ok(plain);
         }
@@ -3546,11 +3687,14 @@ impl Parser {
     /// A `let` after its keyword: the bindings, `in`, the body.
     fn let_rest(&mut self) -> Result<Expr, HelixError> {
         let mut bindings = Vec::new();
+        let outer_value = self.let_value_from;
         loop {
             if matches!(self.peek(), Tok::Mut) {
                 let (ml, mc) = self.pos();
                 return Err(mut_inside_a_body(ml, mc));
             }
+            // The `in` that ends this binding's value is the `let`'s (ADR 0073).
+            self.let_value_from = Some(self.pos);
             let from = bindings.len();
             if matches!(self.peek(), Tok::LBrace) {
                 let tmp = format!("$rec{}", bindings.len());
@@ -3572,9 +3716,22 @@ impl Parser {
                 break;
             }
         }
+        self.let_value_from = outer_value;
         self.eat(&Tok::In, "after `let` bindings")
             .map_err(|e| e.hint("a `let` needs an `in` body: `let x = 1 in x + 1`."))?;
-        let body = self.expr()?;
+        let outer_body = self.let_body_at.replace(self.pos);
+        let body = self.expr();
+        self.let_body_at = outer_body;
+        let body = body?;
+        // `let ok = x in xs in ok` read its `x` as the value and `xs` as the body; the second
+        // `in` is the giveaway. Only when no enclosing `let` value could own that `in`.
+        if outer_value.is_none() && matches!(self.peek(), Tok::In) {
+            let (il, ic) = self.pos();
+            return Err(HelixError::new("a second `in` after a `let` body", il, ic).hint(
+                "inside a `let` value, `in` ends the value; membership there goes in parentheses: \
+                 `let ok = (x in xs) in …`.",
+            ));
+        }
         Ok(Expr::Let { bindings, body: Box::new(body), from_do: false })
     }
 
@@ -3637,7 +3794,14 @@ impl Parser {
                 let (bl, bc) = self.pos();
                 self.advance(); // IDENT
                 self.advance(); // =
+                let from = self.pos;
                 let value = self.expr()?;
+                // `do { x = e in body }` — `let … in` habit. Since ADR 0073 that parses as
+                // `x = body.contains(e)`, and the block then ends on a binding, which no block
+                // may: name the habit, as before `in` was an operator.
+                if let Some((il, ic)) = self.do_line_let_in(from) {
+                    return Err(HelixError::new("unexpected `in` inside a `do` block", il, ic).hint(DO_LET_IN));
+                }
                 self.do_bindings.push((name.clone(), bl, bc));
                 self.bind(&name);
                 bindings.push((name, value));
@@ -3686,11 +3850,7 @@ impl Parser {
             // mistake instead of a generic "unexpected `in`".
             if matches!(self.peek(), Tok::In) {
                 let (il, ic) = self.pos();
-                return Err(HelixError::new("unexpected `in` inside a `do` block", il, ic).hint(
-                    "`do {}` and `let … in …` are different binding forms. A `do` block \
-                     separates statements by newlines and has no `in` — either drop the `in` \
-                     (`do { x = e\\n  result }`), or use `let x = e in result` without the `do {}`.",
-                ));
+                return Err(HelixError::new("unexpected `in` inside a `do` block", il, ic).hint(DO_LET_IN));
             }
             let expr = self.expr()?;
             self.skip_newlines();
@@ -5696,5 +5856,126 @@ fn below(a, b = "x", c = [1, 2]) = a
             let Expr::Call { args, .. } = got else { unreachable!() };
             assert_eq!(args.len(), 3, "`{held}`: defaults filled");
         }
+    }
+}
+
+const DO_LET_IN: &str = "`do {}` and `let … in …` are different binding forms. A `do` block \
+     separates statements by newlines and has no `in` — either drop the `in` \
+     (`do { x = e\\n  result }`), or use `let x = e in result` without the `do {}`.";
+
+/// ADR 0073: `t.0`, `a..=b` and `x in xs` are spellings, not features. Each pair below is
+/// the new spelling and the old one; both go through the whole front end (load, check, fold,
+/// the UFCS pass, compile) and must come out as the same bytecode, so no engine can tell them
+/// apart and neither can cost anything at run time. Positions are compared too where the two
+/// spellings put their nodes in the same columns (`t.0` against `t[0]`); elsewhere they are
+/// set aside, since an error must point at what was written.
+#[cfg(test)]
+mod spelling_tests {
+    fn compiled(src: &str, keep_positions: bool) -> String {
+        let src = src.to_string();
+        std::thread::Builder::new()
+            .stack_size(crate::serve::eval_stack_size())
+            .spawn(move || {
+                let loaded = match crate::module::load_alone(&src, "spelling.helix") {
+                    Ok(l) => l,
+                    Err(d) => return format!("load error: {}", d.rendered),
+                };
+                let mut stmts = loaded.stmts;
+                let mut types = match crate::types::check(&stmts) {
+                    Ok(t) => t,
+                    Err(e) => return format!("check error: {e:?}"),
+                };
+                if let Err(e) = crate::fold::fold_program(&mut stmts, &mut types) {
+                    return format!("fold error: {e:?}");
+                }
+                crate::ufcs::resolve_by_type(&mut stmts, &types);
+                match crate::bytecode::compile_with_types(&stmts, Some(types)) {
+                    Ok(mut prog) => {
+                        if !keep_positions {
+                            for f in &mut prog.funcs {
+                                f.pos.clear();
+                            }
+                        }
+                        let text = format!("{prog:?}");
+                        if keep_positions {
+                            return text;
+                        }
+                        // The JIT's kernels carry the lambda's tree, positions and all.
+                        let mut out = String::with_capacity(text.len());
+                        let mut rest = text.as_str();
+                        while let Some(at) = rest.find(": ") {
+                            let (head, tail) = rest.split_at(at + 2);
+                            out.push_str(head);
+                            let digits = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                            if digits > 0 && (head.ends_with("line: ") || head.ends_with("col: ")) {
+                                out.push('_');
+                                rest = &tail[digits..];
+                            } else {
+                                rest = tail;
+                            }
+                        }
+                        out.push_str(rest);
+                        out
+                    }
+                    Err(e) => format!("compile error: {e:?}"),
+                }
+            })
+            .expect("spawn")
+            .join()
+            .expect("the front end panicked")
+    }
+
+    fn same(new: &str, old: &str, keep_positions: bool) {
+        let (a, b) = (compiled(new, keep_positions), compiled(old, keep_positions));
+        assert!(!a.contains(" error"), "`{new}` did not compile: {a}");
+        assert_eq!(a, b, "`{new}` and `{old}` compile differently");
+    }
+
+    #[test]
+    fn a_position_is_an_index() {
+        same("t = (1, \"two\")\nprint(t.0)\nprint(t.1)", "t = (1, \"two\")\nprint(t[0])\nprint(t[1])", true);
+        same("fn f(p) = p.0 + p.1\nprint(f((2, 3)))", "fn f(p) = p[0] + p[1]\nprint(f((2, 3)))", false);
+        // `t.1.0` is two positions, not `t` then the Float `1.0`.
+        same("t = (1, (2, 3))\nprint(t.1.0)", "t = (1, (2, 3))\nprint(t[1][0])", false);
+        same("xs = [4, 5]\nprint(xs.1)", "xs = [4, 5]\nprint(xs[1])", true);
+    }
+
+    #[test]
+    fn an_inclusive_range_is_the_range_one_further() {
+        same("fn f(n) = (1..=n).sum()\nprint(f(4))", "fn f(n) = range(1, n + 1).sum()\nprint(f(4))", false);
+        same("fn f(n) = (1..=n).sum()\nprint(f(4))", "fn f(n) = (1..n + 1).sum()\nprint(f(4))", false);
+        same("fn f(a, b) = (a..=b).map((x) => x * x)\nprint(f(2, 5))", "fn f(a, b) = range(a, b + 1).map((x) => x * x)\nprint(f(2, 5))", false);
+        same("print((0..=3).count())", "print(range(0, 3 + 1).count())", false);
+    }
+
+    #[test]
+    fn membership_is_contains() {
+        same("fn f(x, xs) = x in xs\nprint(f(2, [1, 2]))", "fn f(x, xs) = xs.contains(x)\nprint(f(2, [1, 2]))", false);
+        same("fn f(x, xs) = x not in xs\nprint(f(2, [1, 2]))", "fn f(x, xs) = not xs.contains(x)\nprint(f(2, [1, 2]))", false);
+        same("fn f(s) = \"ell\" in s\nprint(f(\"hello\"))", "fn f(s) = s.contains(\"ell\")\nprint(f(\"hello\"))", false);
+        same(
+            "fn f(x, xs, y) = x in xs and y\nprint(f(1, [1], true))",
+            "fn f(x, xs, y) = xs.contains(x) and y\nprint(f(1, [1], true))",
+            false,
+        );
+        same("fn f(x) = let ok = (x in [1, 2]) in ok\nprint(f(1))", "fn f(x) = let ok = [1, 2].contains(x) in ok\nprint(f(1))", false);
+        same("fn f(n) = n in 0..=9\nprint(f(9))", "fn f(n) = range(0, 9 + 1).contains(n)\nprint(f(9))", false);
+    }
+
+    /// What `in` meant before keeps meaning it: a `let`'s separator, and a loop's.
+    #[test]
+    fn the_other_ins_are_unchanged() {
+        let p = |s: &str| super::parse(crate::lexer::lex(s).unwrap()).map(|t| format!("{t:?}")).map_err(|e| e.message);
+        assert!(p("x = let a = 1 in a + 1").unwrap().contains("Let"));
+        assert!(!p("x = let a = 1 in a + 1").unwrap().contains("contains"));
+        assert!(p("mut t = 0\nfor x in [1, 2] {\n  t += x\n}").is_ok());
+        // A `do` line is membership when the block goes on, and the `let` habit when it ends.
+        assert!(p("x = do {\n  ok = 1 in [1]\n  ok\n}").unwrap().contains("contains"));
+        assert!(p("x = do { y = 1 in y + 1 }").unwrap_err().contains("unexpected `in` inside a `do` block"));
+        assert!(p("x = let a = [1] in let b = 2 in b in a").unwrap_err().contains("reads two ways"));
+        assert!(p("x = not 1 in [1]").unwrap_err().contains("`not x in xs`"));
+        assert!(p("x = 1 in [1] in [true]").unwrap_err().contains("cannot be chained"));
+        assert!(p("x = match 3 { 1..=5 => 1, _ => 2 }").unwrap_err().contains("not a pattern"));
+        assert!(p("x = (1, 2).0.5").is_ok());
     }
 }

@@ -2213,14 +2213,17 @@ confidently wrong claim: that Helix had no unary minus. It has one. What it lack
       since 2026-09-05 it prints in exponent form, `-9.223372036854776e18`, so the type change
       is visible — the old positional `-9223372036854775808.0` was the same silent-boundary
       shape as the `dot` defect.
-- [ ] **No tuple field access.** `(1, 2).0` is "expected a name after `.`, found a number".
+- [x] **No tuple field access.** `(1, 2).0` is "expected a name after `.`, found a number".
       `(1, 2)[0]` DOES work, so this is pure sugar, but records use `.name` and the asymmetry
-      surprises.
+      surprises. *Done (ADR 0073): `t.0` is `t[0]`, written by the parser; `t.1.0` is two.*
 - [ ] **No record destructuring.** `a, b = [1, 2]` and tuple destructuring both work;
       `{a: x} = {a: 7}` does not parse. Records are a core type, so this is an inconsistency
       rather than a missing nicety.
-- [ ] **No inclusive range.** `(0..3)` is exclusive and `(0..=3)` does not parse, so an
-      inclusive bound must be written `(0..n + 1)`.
+- [x] **No inclusive range.** `(0..3)` is exclusive and `(0..=3)` does not parse, so an
+      inclusive bound must be written `(0..n + 1)`. *Done (ADR 0073): `a..=b` is
+      `range(a, b + 1)`; not a `match` pattern.*
+- [x] **No membership operator.** `in` was reserved and `x in xs` did not parse. *Done (ADR
+      0073): `x in xs` is `xs.contains(x)`, `x not in xs` its negation.*
 - [ ] **No `~`** (bitwise NOT), though `&`, `|`, `^`, `<<`, `>>` are all present.
 - [x] **No `+` on strings.** `"a" + "b"` raises, and STRING_METHODS has no `concat`/`join`,
       so interpolation is the ONLY way to join two strings. Arguably correct under

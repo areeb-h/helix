@@ -21907,3 +21907,44 @@ print(if kept == fresh then "" else "kept:  {kept}\nfresh: {fresh}")
         );
     }
 }
+
+/// ADR 0073's spellings, at the command line: `t.5` is refused exactly as `t[5]` is (same
+/// words, same place), each misuse names its fix, and `helix fmt` leaves the new spellings as
+/// they are written.
+#[test]
+fn positions_inclusive_ranges_and_membership_say_what_their_old_spellings_say() {
+    let dir = std::env::temp_dir().join(format!("hx_spellings_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = |name: &str, src: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, src).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let (_, dotted, c1) = run(&["run", &file("a.helix", "t = (1, 2)\nprint(t.5)\n")], &[], "");
+    let (_, indexed, c2) = run(&["run", &file("b.helix", "t = (1, 2)\nprint(t[5])\n")], &[], "");
+    assert_eq!(c1, c2);
+    assert!(dotted.contains("index 5 is out of bounds for a tuple of 2 values"), "{dotted}");
+    assert_eq!(
+        dotted.replace("a.helix", "x").replace("t.5", "t[5]"),
+        indexed.replace("b.helix", "x"),
+        "`t.5` and `t[5]` are refused in the same words at the same place"
+    );
+    for (src, says) in [
+        ("print(not 2 in [1])\n", "write `x not in xs`, or `not (x in xs)`"),
+        ("print(match 3 { 1..=5 => 1, _ => 2 })\n", "`..=` is not a pattern"),
+        ("print(1 in [1] in [true])\n", "comparisons cannot be chained"),
+        ("x = let a = [1] in let b = 2 in b in a\n", "reads two ways"),
+        ("x = 1\nprint(x.99999999999999999999)\n", "a position after `.` is a whole number"),
+    ] {
+        let (_, err, code) = run(&["check", &file("c.helix", src)], &[], "");
+        assert_ne!(code, Some(0), "{src}");
+        assert!(err.contains(says), "{src}: {err}");
+    }
+    let src = "t = (1, (2, 3))\nprint(t.1.0 + t.0)\nprint((1..=3).sum())\nprint(2 in [1, 2] and 3 not in [1])\n";
+    let f = file("d.helix", src);
+    let (out, err, code) = run(&["fmt", "--check", &f], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (out, _, _) = run(&["run", &f], &[], "");
+    assert_eq!(out, "3\n6\ntrue\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -247,6 +247,48 @@ pub static SYNTAX: &[SyntaxDoc] = &[
                 Keywords: loop, for, each, iterate, element, current, implicit, placeholder, underscore.",
     },
     SyntaxDoc {
+        name: "range",
+        form: "a..b, a..=b",
+        doc: "The whole numbers from `a` up to `b`: `..` stops before `b`, `..=` includes it.",
+        example: "print(0..3, 1..=3, (1..=100).sum())",
+        example_out: "[0, 1, 2] [1, 2, 3] 5050",
+        notes: "`a..b` is `range(a, b)` and `a..=b` is `range(a, b + 1)`, written by the parser, so \
+                they cost what `range` costs and the JIT fuses them the same. `..` binds looser than \
+                `+` (`0..n + 1` is `0..(n + 1)`) and does not chain; a reversed range is empty, never \
+                counting down — `range(hi, lo, -1)` does that. In a `match` arm, `200..300` matches \
+                any NUMBER in the half-open interval; `..=` is not a pattern there, because `1..=5` \
+                would have to match 5.5. \
+                Keywords: range, interval, inclusive, exclusive, upto, through, sequence, count, \
+                integers, 1 to n.",
+    },
+    SyntaxDoc {
+        name: "in",
+        form: "x in xs, x not in xs",
+        doc: "Membership: `x in xs` is `xs.contains(x)`; `x not in xs` is `not xs.contains(x)`.",
+        example: "print(2 in [1, 2], \"ell\" in \"hello\", \"b\" not in [(\"a\", 1)].to_dict(), 3 in 1..=3)",
+        example_out: "true true true true",
+        notes: "It means what `contains` means on the right-hand value: an ELEMENT of an array, a \
+                SUBSTRING of a string, a KEY of a dict or of headers. A record has no `contains`; \
+                ask it `rec.has(\"key\")`. It binds like `<`, so `x in xs and ok` is \
+                `(x in xs) and ok`, and it does not chain. `not x in xs` is refused, because `not` \
+                binds tighter than any operator: write `x not in xs`. Inside a `let` value, `in` \
+                ends the value — `let ok = (x in xs) in …` needs the parentheses — and `for x in xs` \
+                is still a loop. The collection is evaluated before the item, as in `xs.contains(x)`. \
+                Keywords: in, membership, contains, includes, has, element of, member, not in, \
+                substring, key exists.",
+    },
+    SyntaxDoc {
+        name: "position",
+        form: "t.0, t.1",
+        doc: "A part of a tuple (or an element of an array) by position: `t.0` is `t[0]`.",
+        example: "pair = (\"Ada\", 36)\nnested = (1, (2, 3))\nprint(pair.0, pair.1, nested.1.0)",
+        example_out: "Ada 36 2",
+        notes: "Written by the parser as `t[0]`, so an out-of-range position is `t[5]`'s error and \
+                costs nothing more. `t.1.0` is two positions. The position is a literal whole \
+                number; a computed one is `t[i]`. \
+                Keywords: tuple, field, index, element, first, second, pair, position, .0, .1.",
+    },
+    SyntaxDoc {
         name: "column",
         form: "df.where(@name > 1)",
         doc: "`@name` refers to a DataFrame column inside a frame verb. Anywhere else a column expression is a VALUE — the record that describes it (ADR 0052): `@age > lo` is `{kind: \"bin\", op: \">\", left: {kind: \"col\", name: \"age\"}, right: {kind: \"lit\", value: lo}}`, which a library reads like any record and a frame verb takes back through a name: `p = @age > lo` then `df.where(p)`.",
