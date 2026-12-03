@@ -22,6 +22,7 @@ Several come from building a real app this month (the rust-mobile calculator).
 | S10 | Small gaps: `t.0`, `..=`, `x in xs` | papercuts | parser |
 | S11 | Destructuring in parameters | `fn area(r) = r.w * r.h` noise | parser (desugar) |
 | S12 | Generic annotations | `Array[Int]` unwritable | parser, checker |
+| S13-S22 | [The zero-cost tier](#further-the-zero-cost-tier) | checked, then erased | none at run time |
 
 ## S1. Tagged unions and exhaustive `match`
 
@@ -208,6 +209,144 @@ fn index(d: Dict[String, Int], k: String) -> Int = d.get(k) ?? 0
 
 The checker already models `Array(T)` internally; this lets users write it. `Bytes`, `Rational`
 and `GroupBy` become writable too.
+
+## Further: the zero-cost tier
+
+**The rule for everything below:** a proposal either disappears at check time (the checker uses
+it and the program it hands on is unchanged) or is rewritten by the parser into constructs the
+three engines already run. Runtime cost is therefore zero by construction, and two tests hold it
+there: the compiled bytecode equals the hand-written spelling's, and the `bench/embed` instruction
+counts do not move (the v0.17 CI gate). The one real cost is check time, which is about a fifth
+of a small app's start-up, so each proposal states its checker work and is measured on the
+gallery before it lands. Several *remove* runtime work (S21, S20).
+
+| # | Proposal | Erased at | Beats |
+|---|---|---|---|
+| S13 | Units of measure | check | Rust needs a crate (`uom`), Go and PHP have none |
+| S14 | Tensor shapes in types | check | none of the three check shapes |
+| S15 | DataFrame schemas: a misspelt column is a check error | check | Eloquent and Polars find it at run time |
+| S16 | One query syntax for arrays of records and DataFrames | parse | three syntaxes elsewhere |
+| S17 | Injection-safe tagged strings: `sql"…"`, `html"…"` | parse | Laravel's raw queries and Go's `fmt.Sprintf` SQL |
+| S18 | Patterns in function heads | parse | Rust and Go need a `match`/`switch` |
+| S19 | `match` lambdas | parse | — |
+| S20 | Declared effects (`pure fn`), checked | check | none of the three |
+| S21 | `const`: guaranteed load-time evaluation | load | Rust `const fn` is restricted; Go has none |
+| S22 | Duration literals: `500ms`, `2s` | lexer | Go's `500 * time.Millisecond` |
+
+### S13. Units of measure
+
+```helix
+g = 9.81 m/s^2
+t = 3.0 s
+fall = 0.5 * g * t ** 2          # checked as m; a value in m/s^2 here is a check error
+speed: Float<m/s> = fall / t
+fall + t                         # check error: m + s
+```
+
+Units are part of the type, not the value (as in F#): at run time `g` is the Float `9.81`, so
+arithmetic is exactly today's. Conversions are explicit (`to(fall, km)`) and fold to a constant
+multiply. Unitless code is unchanged. Needs its own ADR (PLAN.md §7.5).
+
+### S14. Tensor shapes
+
+```helix
+fn layer(x: Tensor[Float, [n, 784]], w: Tensor[Float, [784, 128]]) = x @ w   # Tensor[Float, [n, 128]]
+layer(batch, weights_t)          # check error when a known dimension disagrees: [128, 784] vs [784, 128]
+```
+
+Known dimensions are checked at check time; named ones (`n`) unify; unknown ones keep today's run
+time check. Shapes are erased.
+
+### S15. DataFrame schemas
+
+```helix
+type People = Frame{name: String, age: Int, joined: Date}
+people: People = read_parquet("people.parquet")      # checked once, at load: one schema compare
+people.where(@agee > 30)         # check error: People has no column `agee` (did you mean `age`?)
+people.agg({n: count(), m: mean(@name)})   # check error: mean needs a number, `name` is String
+```
+
+The only run-time work is the one schema comparison where the annotation meets the data, and the
+reader already has the schema in hand. Every verb downstream is checked statically.
+
+### S16. One query syntax
+
+```helix
+# Today: arrays use `it`, DataFrames use `@`
+adults = people_list.where(it.age >= 18).sort_by(it.age)
+adults = people_frame.where(@age >= 18).sort(@age)
+
+# Proposed: `@field` also reads a field of each element of an array of records
+adults = people_list.where(@age >= 18).sort(@age)
+```
+
+`@age` on an array of records is rewritten to `it.age` at parse time (where ADR 0052's predicate
+values do not already apply), so the array path and its JIT kernels are unchanged. The same
+query now reads the same over a list, a frame and (later) a SQL table.
+
+### S17. Injection-safe tagged strings
+
+```helix
+rows = postgres_query(db, sql"select name from users where age > {min_age} and team = {team}")
+page = html"<p>Hello, {name}</p>"       # {name} is escaped
+```
+
+`sql"…"` is rewritten at parse time into the text with placeholders (`$1`, `$2`) and the list of
+values, which is what `postgres_query(url, text, params)` already takes; an interpolated value can
+never become SQL. `html"…"` applies `html_escape` to each interpolation. A plain `"…"` given to
+`postgres_query` with interpolations becomes a lint ("use sql\"…\""). It costs less than today's
+string building.
+
+### S18. Patterns in function heads
+
+```helix
+fn area(Circle(r)) = pi * r ** 2
+fn area(Rect(w, h)) = w * h      # clauses of one function, checked exhaustive over Shape
+
+fn fib(0) = 0
+fn fib(1) = 1
+fn fib(n) = fib(n - 1) + fib(n - 2)
+```
+
+Consecutive clauses with the same name become one function whose body is a `match`, so the JIT
+still sees one function (`fib` stays eligible for native code).
+
+### S19. `match` lambdas
+
+```helix
+labels = counts.map(match { 0 => "none", 1 => "one", n => "{n}" })
+```
+
+Rewritten to `(x) => match x { … }`.
+
+### S20. Declared effects, checked
+
+```helix
+pure fn risk(p: Patient) = p.age * 0.02            # check error if it could reach a file, the network, a clock
+fn save(inv) effects [db_write] = postgres_execute(db, sql"insert …", [])
+```
+
+Uses the effect analysis `helix effects` already does; the declaration is erased. `pure` also
+lets fold evaluate and memoise calls it must skip today, so it can make programs faster.
+
+### S21. `const`
+
+```helix
+const PRIMES = primes_below(100_000)     # evaluated at load (ADR 0050 fold), or a check error
+const TABLE = build_lookup()             # never recomputed at run time
+```
+
+Today fold evaluates such calls when it can, silently. `const` makes it a promise: if fold cannot
+(an effect, the fuel budget), it is an error naming why, rather than a silent run-time cost.
+
+### S22. Duration literals
+
+```helix
+subscriptions: (m) => [ui.every(1s, "tick"), ui.after(800ms, "hint")]
+```
+
+`800ms` lexes to the Int `800` with the unit `ms` (S13), so `ui.every` keeps taking milliseconds
+and a bare number still works. `2s` is `2000`, `1.5min` is `90000`.
 
 ## Declined
 
