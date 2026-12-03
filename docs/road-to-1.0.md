@@ -70,7 +70,7 @@ Exit: std.ui and the example apps use typed messages; a misspelt message is a ch
 ## v0.20 — Everyday ergonomics
 
 Nested record update, `try … else`, exact decimal literals, `fn f(x) { … }` block bodies, `t.0`,
-`..=`, `x in xs`, destructuring in parameters, `fn` inside `do` (S4-S7, S9-S12). Trailing blocks
+`..=`, `x in xs`, destructuring in parameters, `fn` inside `do`, and `while` (S4-S7, S9-S12, S23). Trailing blocks
 for UI children (S6) only if the parsing rule proves unambiguous over the corpus.
 
 Exit: every proposal has its ADR, three-engine tests and a corpus program; the agent benchmark

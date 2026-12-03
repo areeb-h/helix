@@ -23,6 +23,7 @@ Several come from building a real app this month (the rust-mobile calculator).
 | S11 | Destructuring in parameters | `fn area(r) = r.w * r.h` noise | parser (desugar) |
 | S12 | Generic annotations | `Array[Int]` unwritable | parser, checker |
 | S13-S22 | [The zero-cost tier](#further-the-zero-cost-tier) | checked, then erased | none at run time |
+| S23 | [`while` loops](#s23-while) | loops of unknown length written as recursion | parser (desugar, ADR 0066 phase 2) |
 
 ## S1. Tagged unions and exhaustive `match`
 
@@ -348,12 +349,47 @@ subscriptions: (m) => [ui.every(1s, "tick"), ui.after(800ms, "hint")]
 `800ms` lexes to the Int `800` with the unit `ms` (S13), so `ui.every` keeps taking milliseconds
 and a bare number still works. `2s` is `2000`, `1.5min` is `90000`.
 
+### S23. `while`
+
+```helix
+# Today: a loop of unknown length is a tail-recursive function
+fn root(x, g) = if abs(g * g - x) < 1e-12 then g else root(x, (g + x / g) / 2)
+
+# Proposed (ADR 0066 phase 2, designed but not built)
+fn root(x) = do {
+  g = x
+  while abs(g * g - x) > 1e-12 { g = (g + x / g) / 2 }
+  g
+}
+```
+
+For convergence, retries and simulations, where the number of steps is not known in advance and
+`for` (a `reduce` over a known sequence) does not fit. **Lowering:** the parser writes a hidden
+top-level tail-recursive function whose parameters are the names the loop carries (`g`) and the
+outer names the condition and body read (`x`), and replaces the loop with a call to it:
+
+```helix
+fn __while_1(g, x) = if abs(g * g - x) > 1e-12 then __while_1((g + x / g) / 2, x) else g
+```
+
+The VM already runs a tail call as a jump (`tco_peephole`) and the JIT compiles numeric tail
+loops natively, so `root` runs exactly as the hand-written recursion does: zero cost, checked by
+comparing the bytecode of the two spellings. Tail calls do not count toward the recursion limit,
+so a long loop does not hit it.
+
+Rules, as for `for` (ADR 0066 phase 1): only names bound before the loop carry through it; a name
+first bound inside the body is local to one pass; the loop's value is nothing, the carried names
+are what it changes. No `break` or `continue`: put the stopping condition in the `while`. A loop
+that never ends runs forever, like today's recursion; the v0.17 budgets (instruction count,
+deadline, cancel) are what will stop it.
+
 ## Declined
 
 Still declined, with the reasons recorded where they were decided:
 
-- **`return`, `while`, statement `if`, `break`.** Helix is expression-oriented; ADR 0066 gives
-  loops a fold meaning. Early exit is `if … then … else`.
+- **`return`, statement `if`, `break`, `continue`.** Helix is expression-oriented; ADR 0066 gives
+  loops a fold meaning, and `while` (S23) a tail-recursive one. Early exit is `if … then … else`;
+  a loop stops through its condition.
 - **`Result<T, E>` and a `?` operator.** A raise already propagates and `try` catches it; a second
   error model would split every library (syntax-and-dx.md; ADR 0004 left it to a future ADR).
 - **`|>`.** Methods resolve on the receiver (ADR 0045): `xs.map(f).sum()` already reads left to
