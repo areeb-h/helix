@@ -169,6 +169,8 @@ fn update(m, e) = match e.msg {
   "pick-plan" => toast(m, "Chose the {e.value} plan.", "accent"),
   # Toasts expire five seconds after the first tick that sees them.
   "tick" => {...m, toasts: m.toasts.map((t) => if t.born.is_missing() then {...t, born: e.value} else t).filter((t) => e.value - t.born < 5.0)},
+  # The invite field is a sketch: what is typed goes nowhere yet.
+  "noop" => m,
   _ => m,
 }
 

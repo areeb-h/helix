@@ -21908,6 +21908,82 @@ print(if kept == fresh then "" else "kept:  {kept}\nfresh: {fresh}")
     }
 }
 
+/// The message lint (ADR 0072): the planted typo and the planted dead arm in `tests/lint/` are
+/// found, each where it was written and with its help line; the fixtures whose messages are
+/// only known at run time, every example app and every corpus app give nothing; and a finding
+/// is a note, never a failure.
+#[test]
+fn the_message_lint_finds_a_typo_and_a_dead_arm_and_nothing_else() {
+    fn findings(path: &str) -> Vec<String> {
+        let (out, err, code) = run(&["check", "--lint", path], &[], "");
+        assert_eq!(code, Some(0), "a lint never fails the check: {path}\n{out}{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        let mut found = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            if l.starts_with("lint ") && (l.contains("the view sends `") || l.contains("but nothing sends it")) {
+                let help = lines.get(i + 1).copied().unwrap_or("");
+                assert!(help.starts_with("  help: "), "a finding has a help line: {l}\n{help}");
+                found.push(format!("{l}\n{help}"));
+            }
+        }
+        found
+    }
+
+    let typo = findings("tests/lint/messages_typo.helix");
+    assert_eq!(typo.len(), 2, "{typo:#?}");
+    assert!(
+        typo[0].starts_with("lint tests/lint/messages_typo.helix:10: `update` handles `increment`, but nothing sends it")
+            && typo[0].contains("the view sends `incremnt`, which no arm handles"),
+        "{typo:#?}"
+    );
+    assert!(
+        typo[1].starts_with("lint tests/lint/messages_typo.helix:21: the view sends `incremnt`, but `update` has no arm for it")
+            && typo[1].contains("`update`'s `_ => m` drops it without a word")
+            && typo[1].contains("help: did you mean `increment`?"),
+        "{typo:#?}"
+    );
+
+    let dead = findings("tests/lint/messages_dead_arm.helix");
+    assert_eq!(dead.len(), 1, "{dead:#?}");
+    assert!(dead[0].starts_with("lint tests/lint/messages_dead_arm.helix:11: `update` handles `load_old`"), "{dead:#?}");
+
+    for quiet in ["tests/lint/messages_quiet.helix", "tests/lint/messages_forwarded.helix"] {
+        assert_eq!(findings(quiet), Vec::<String>::new(), "{quiet}");
+    }
+
+    // Every app in the tree: the examples, and the corpus programs that use std.ui.
+    let mut apps: Vec<String> = Vec::new();
+    for dir in ["examples/apps", "tests/corpus"] {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        names.sort();
+        for p in names {
+            let src = std::fs::read_to_string(&p).unwrap_or_default();
+            if p.extension().is_some_and(|x| x == "helix") && src.contains("import std.ui") && src.contains("update") {
+                apps.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    assert!(apps.len() >= 6, "{apps:?}");
+    for app in &apps {
+        let (out, _, _) = run(&["check", "--lint", app], &[], "");
+        assert!(
+            !out.contains("the view sends `") && !out.contains("but nothing sends it"),
+            "the message lint must be silent on {app}:\n{out}"
+        );
+    }
+
+    // In JSON a finding is a note on a file that is `ok`.
+    let (out, _, code) = run(&["check", "--lint", "--json", "tests/lint/messages_dead_arm.helix"], &[], "");
+    assert_eq!(code, Some(0));
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let file = &doc["files"][0];
+    assert_eq!(file["ok"], true, "{out}");
+    let notes: Vec<&serde_json::Value> =
+        file["diagnostics"].as_array().unwrap().iter().filter(|d| d["rendered"].as_str().unwrap_or("").contains("load_old")).collect();
+    assert_eq!(notes.len(), 1, "{out}");
+    assert_eq!(notes[0]["severity"], "note");
+}
+
 /// ADR 0073's spellings, at the command line: `t.5` is refused exactly as `t[5]` is (same
 /// words, same place), each misuse names its fix, and `helix fmt` leaves the new spellings as
 /// they are written.

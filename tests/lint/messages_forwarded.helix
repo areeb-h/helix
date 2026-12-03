@@ -1,0 +1,20 @@
+# What `helix check --lint`'s message lint must NOT report (ADR 0072): `update` hands every
+# message it does not name to another function, which this pass does not follow, so a message
+# no arm names may still be handled.
+
+import std.ui
+
+init = {n: 0}
+
+fn more(m, e) = if e.msg == "double" then {...m, n: m.n * 2} else m
+
+fn update(m, e) = match e.msg {
+  "add" => {...m, n: m.n + 1},
+  _ => more(m, e),
+}
+
+fn view(m) = ui.column([ui.button("Add", "add"), ui.button("Double", "double")])
+
+spec = {title: "Forwarded", init: init, update: update, view: view}
+
+fn main(port: Int = 8080) = ui.app({...spec, port: port})

@@ -345,6 +345,15 @@ x not in xs            # not xs.contains(x)
 - **Cost:** three rules to learn, each one line, and one refusal (`not x in xs`) that Python
   readers will meet once.
 
+## The message lint (ADR 0072, shipped 2026-12-03)
+
+Not syntax, but the cheapest defence against the cost of stringly messages until tagged unions
+(S1 in `syntax-proposals.md`): `helix check --lint` follows each message from where it is
+written (markup `click="…"`, a props record, `ui.every`, and through wrapper functions) to the
+prop that sends it, and holds the set against `update`'s `match e.msg`. "the view sends `lpa`,
+but `update` has no arm for it" and "`update` handles `clear`, but nothing sends it" — and
+silence whenever a message or an arm is only known at run time.
+
 ## Anti-proposals — what NOT to do (the evidence forbids it)
 
 - **Don't add C-style symbols** (`&&`, `||`, `?:`, `++`, `x++`) — Stefik shows they perform

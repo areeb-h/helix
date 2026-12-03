@@ -1,0 +1,27 @@
+# What `helix check --lint`'s message lint must NOT report (ADR 0072): every message here is
+# handled or could be, but only at run time can that be known. The lint stays silent.
+
+import std.ui
+
+init = {next: "jump", picked: 0, menu: [{label: "Rename", msg: "rename"}]}
+
+fn update(m, e) = match e.msg {
+  # Sent from the model: `m.next` could be any string, so no arm is dead.
+  "jump" => m,
+  # Sent with an interpolated suffix and handled by a prefix guard.
+  x if x.starts_with("pick:") => {...m, picked: to_int(x.drop(5))},
+  # A menu item's message, held in the model.
+  "rename" => m,
+  "menu" => m,
+  _ => m,
+}
+
+fn view(m) = ui.column([
+  ui.button("Next", m.next),
+  ui.cluster(range(0, 3).map((i) => ui.button("Pick {i}", "pick:{i}"))),
+  ui.menu("more", "More", false, "menu", m.menu),
+])
+
+spec = {title: "Quiet", init: init, update: update, view: view}
+
+fn main(port: Int = 8080) = ui.app({...spec, port: port})

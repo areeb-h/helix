@@ -1061,6 +1061,8 @@ pub fn run_check(args: &[String]) -> ExitCode {
         // Every file linted in this invocation, canonical path, so a module imported by
         // two entries is reported once.
         let mut linted: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // The message lint's notes already printed, so two entries sharing an app report it once.
+        let mut messages_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for path in &resolved {
             let shown = path.display().to_string();
             if json {
@@ -1087,6 +1089,11 @@ pub fn run_check(args: &[String]) -> ExitCode {
                             }));
                         }
                     }
+                    for (file, note) in message_lint(path, &shown, &mut messages_seen) {
+                        diags.push(serde_json::json!({
+                            "severity": "note", "file": file, "rendered": note
+                        }));
+                    }
                 }
                 if !ok {
                     failed += 1;
@@ -1104,6 +1111,9 @@ pub fn run_check(args: &[String]) -> ExitCode {
                             for note in lint_source(&file, &src) {
                                 println!("lint {note}");
                             }
+                        }
+                        for (_, note) in message_lint(path, &shown, &mut messages_seen) {
+                            println!("lint {note}");
                         }
                     }
                 }
@@ -2632,6 +2642,23 @@ fn lint_units(
         out.push((name, sp.source.clone()));
     }
     out
+}
+
+/// The message lint (ADR 0072, `src/msglint.rs`) for one entry, as `(file, note)` pairs, each
+/// note `file:line: …` with its `help:` line. It reads the program as loaded, before the fold
+/// and the specialisation rewrite it, so it loads the entry again: only with `--lint`. A load
+/// that fails gives no notes — `check` has already said why.
+fn message_lint(
+    path: &std::path::Path,
+    shown: &str,
+    seen: &mut std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    let Ok(loaded) = module::load_diag(path) else { return Vec::new() };
+    crate::msglint::lint(&loaded, shown)
+        .into_iter()
+        .map(|f| (f.file.clone(), format!("{}:{}: {}", f.file, f.line, f.text)))
+        .filter(|(_, note)| seen.insert(note.clone()))
+        .collect()
 }
 
 /// ADR 0037 D6: a `fn main` parameter that cannot be built from a command-line string is

@@ -1,0 +1,25 @@
+# A planted dead arm for `helix check --lint` (ADR 0072): `update` handles `load_old`, and
+# nothing in the program sends it. Every message the view sends is handled.
+
+import std.ui
+
+init = {items: [], draft: ""}
+
+fn update(m, e) = match e.msg {
+  "draft" => {...m, draft: e.value ?? ""},
+  "save" => {...m, items: m.items.concat([m.draft]), draft: ""},
+  "load_old" => {...m, items: []},
+  "choose" => {...m, draft: e.value},
+  _ => m,
+}
+
+fn view(m) = ui.column([
+  ui.text_input("draft", "New item", m.draft, "draft"),
+  ui.button("Save", "save", variant: "primary"),
+  ui.chips("pick", "Pick one", m.draft, [["a", "A"], ["b", "B"]], "choose"),
+  ui.el("ul", {}, m.items.map((x) => ui.el("li", {key: x}, [ui.text(x)]))),
+])
+
+spec = {title: "Items", init: init, update: update, view: view}
+
+fn main(port: Int = 8080) = ui.app({...spec, port: port})

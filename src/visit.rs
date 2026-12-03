@@ -15,7 +15,7 @@ pub fn walk_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
 /// Call `f` on each DIRECT child of `e`, in evaluation order — the one exhaustive match
 /// every walk goes through. A pass that has to treat a node's children differently (a
 /// branch counted as "either", not "both") recurses through this instead of `walk_expr`.
-pub fn for_each_child(e: &Expr, f: &mut impl FnMut(&Expr)) {
+pub fn for_each_child<'e>(e: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
     match e {
         Expr::Int(_)
         | Expr::Float(_)
