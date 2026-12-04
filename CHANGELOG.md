@@ -20,6 +20,19 @@
 
 ### Added
 
+- **The device's environment before the first frame, and the lifecycle, for embedding hosts**
+  (ADR 0075). `helix::embed::Config::environment` (an `Environment`, the record
+  `ui.environment` gives) is heard by `update` before the app's first view, so an app whose
+  `theme:` follows the device starts in the device's theme with no second frame to correct it.
+  `ui.lifecycle(msg)` gives `update` "foreground" or "background" once per change, reported by
+  the host with `Event::lifecycle(Lifecycle::Background)` (the report `{"environment": {"lifecycle": …}}`;
+  any other value is refused); the runtime pauses nothing, so an app lists its timers only while
+  shown. `Event::environment(&env)` reports a change. A renderer subscribing over TCP may send
+  its environment with the subscription (`GET /events?env=…`). `ui.simulate` takes
+  `{environment: …}` at start and both reports among its events; `helix check --lint` counts
+  `ui.lifecycle`'s message as sent; `helix doc lifecycle`. Frames are unchanged: an app that
+  uses neither sends the same bytes, at the same cost. The browser page and the desktop window
+  do not send either report yet (ADR 0075 D8).
 - **`helix check --lint` holds the view's messages against `update`** (ADR 0072). "the view
   sends `lpa`, but `update` has no arm for it — `update`'s `_ => m` drops it without a word"
   (with "did you mean `lap`?" when an arm is close), and "`update` handles `clear`, but nothing

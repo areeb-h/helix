@@ -446,7 +446,8 @@ pub static SYNTAX: &[SyntaxDoc] = &[
                 one period after it first asks; clicks and keys carry no time, so keep the last tick's); `ui.after(800, \"flip-back\")` \
                 is sent ONCE, 800 ms after the model first lists it (stop listing it and ask again to rerun \
                 it). `ui.environment(\"env\")` sends the safe area, light or dark, reduced motion, contrast, pointer and \
-                size, and again when they change (see `environment`). DATA: `data: {variant: \"primary\"}` is \
+                size, and again when they change (see `environment`); `ui.lifecycle(\"life\")` sends \"foreground\" or \
+                \"background\" (see `lifecycle`). DATA: `data: {variant: \"primary\"}` is \
                 `data-variant=\"primary\"` (see `styling`). A `value` reaches `update` as the type \
                 the view gave it — `value={7}` is 7, `value={true}` is true, text is text — in a browser as \
                 in `ui.replay`. \
@@ -556,9 +557,36 @@ pub static SYNTAX: &[SyntaxDoc] = &[
                 surroundings is exactly this list; the page reports it only to its own app, and the app hears it only when it \
                 listens. It arrives as an ordinary event, so a recorded session holds it like a click and `helix replay` plays \
                 it back exactly. A model that first lists it after a timer's tick hears it at the next event or change. \
+                THE FIRST FRAME (ADR 0075): a native host gives the environment it knows when it starts the app \
+                (`Config::environment` in `helix::embed`), and a renderer may send it with its subscription (`/events?env=…`), so \
+                `update` hears it before the first view and an app whose `theme:` follows the device starts in the \
+                device's theme, with no second frame to correct it (the page script does not send it yet). \
                 Keywords: environment, safe area, safe-area-inset, notch, cutout, corner, rounded corners, dark mode, \
                 prefers-color-scheme, reduced motion, prefers-reduced-motion, reduced transparency, contrast, high contrast, \
                 prefers-contrast, pointer, touch, coarse, viewport, window size, resize, media query, matchMedia.",
+    },
+    SyntaxDoc {
+        name: "lifecycle",
+        form: "subscriptions: (m) => (if m.running and m.shown then [ui.every(50, \"tick\")] else []).concat([ui.lifecycle(\"life\")])",
+        doc: "Whether the app is shown, as an input: `ui.lifecycle(msg)` sends \"foreground\" or \"background\" when it changes.",
+        example: "import std.ui\nprint(ui.lifecycle(\"life\"))",
+        example_out: "{lifecycle: \"life\"}",
+        notes: "ADR 0075. `ui.lifecycle(msg)` in `subscriptions` sends `{msg, value: \"foreground\" | \"background\"}` to \
+                `update` once when the model first lists it (if the host has said which) and again whenever it \
+                changes — never twice for the same state. \"background\" is NOT SHOWN at all: another app in front, the \
+                screen off; a screen that shows the app is \"foreground\", focused \
+                or not. Until it is told, an app is shown. THE RUNTIME PAUSES NOTHING BY ITSELF: a timer runs while the \
+                model lists it, so list it only while shown — `\"life\" => {...m, shown: e.value == \"foreground\"}` and \
+                `if m.running and m.shown then [ui.every(50, \"tick\")] else []` — and keep time from the clock, not from \
+                counting ticks. WHO SAYS IT: a native host with `Event::lifecycle(Lifecycle::Background)` (Android's \
+                `onStop`; `Foreground` at `onStart`), or any renderer with the report `{\"environment\": {\"lifecycle\": \"background\"}}`; \
+                the browser page and the desktop window do not report it yet, so there an app stays shown. A host keeps the model when the app goes \
+                to the background (`App::model`, after the report, so the kept model has heard it). A state that is not one \
+                of the two is refused and never reaches `update`; an app that does not list it runs nothing and draws \
+                nothing for it. An ordinary event: a recorded session holds it and `helix replay` plays it back; \
+                `ui.simulate(spec, [{environment: {lifecycle: \"background\"}}])` tests it. Keywords: lifecycle, foreground, background, \
+                pause, resume, onPause, onStop, onResume, visibility, visibilitychange, hidden, minimised, suspend, sleep, \
+                app state, scene phase.",
     },
     SyntaxDoc {
         name: "requests",

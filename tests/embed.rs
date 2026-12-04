@@ -27,7 +27,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use helix::embed::{App, Config, Event, Exit, Grants, ModelError, OnOutput, Program, StartError, Stream};
+use helix::embed::{App, Config, Environment, Event, Exit, Grants, Lifecycle, ModelError, OnOutput, Program, StartError, Stream};
 
 #[path = "frames/check.rs"]
 #[allow(dead_code)]
@@ -861,4 +861,187 @@ fn a_change_of_theme_alone_reaches_the_host() {
     assert_eq!(theme_of(&next_frame(&rx, "light again")), "light");
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "no frame for the round that changed nothing");
     assert_eq!(app.stop(), Exit::Stopped);
+}
+
+// --- The device: the environment at start, and the lifecycle (ADR 0075). ----------------------
+
+/// The device's environment as a host reports it.
+fn device(theme: &str) -> Environment {
+    Environment::from_json(&format!(r#"{{"theme":"{theme}","reduced_motion":false,"pointer":"coarse","safe_area":{{"top":47,"right":0,"bottom":34,"left":0}}}}"#)).expect("an environment")
+}
+
+/// `Config::environment` (ADR 0075): an app whose theme follows the device draws its FIRST frame
+/// in the device's theme — the frame an app whose `init` was already light draws, byte for byte —
+/// and no second frame follows to correct it. A report of the same environment afterwards
+/// changes nothing; a change is a frame, as before. An app that does not listen draws what it
+/// draws without one. The session replays, on the three engines.
+#[test]
+fn the_first_frame_follows_the_environment_the_host_gave_at_start() {
+    let _one = one_at_a_time();
+    let dir = scratch("environment");
+    let session = dir.join("follows.jsonl");
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config {
+        environment: Some(device("light")),
+        record: Some(session.clone()),
+        ..Config::new(Program::source("follows.helix", FOLLOWS_THE_DEVICE), on_frame)
+    })
+    .expect("it starts");
+    let first = next_frame(&rx, "the first screen");
+    assert_eq!(theme_of(&first), "light", "{first}");
+    assert!(whole(&first), "the first frame is the whole screen: {first}");
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "no second frame: the first was already right");
+    // The same report again: heard already, so nothing.
+    app.send(Event::environment(&device("light"))).unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the environment it started with, again: no frame");
+    // A change is a frame, as before.
+    app.send(Event::environment(&device("dark"))).unwrap();
+    assert_eq!(theme_of(&next_frame(&rx, "the dark theme")), "dark");
+    assert_eq!(app.stop(), Exit::Stopped);
+
+    // The frame of an app whose model was light from the start: the same bytes.
+    let (on_frame, rx) = frames_into();
+    let light = FOLLOWS_THE_DEVICE.replace(r#"init: {theme: "dark"}"#, r#"init: {theme: "light"}"#);
+    let app = App::start(Config::new(Program::source("follows.helix", light), on_frame)).expect("it starts");
+    assert_eq!(next_frame(&rx, "a light start"), first, "the first frame is the one a light init draws");
+    assert_eq!(app.stop(), Exit::Stopped);
+
+    // Without it, the theme the app chose: dark.
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config::new(Program::source("follows.helix", FOLLOWS_THE_DEVICE), on_frame)).expect("it starts");
+    assert_eq!(theme_of(&next_frame(&rx, "no environment")), "dark");
+    assert_eq!(app.stop(), Exit::Stopped);
+
+    // An app that does not listen: the same first frame with or without it.
+    let mut firsts = Vec::new();
+    for environment in [None, Some(device("dark"))] {
+        let (on_frame, rx) = frames_into();
+        let app = App::start(Config { environment, ..Config::new(stopwatch(), on_frame) }).expect("the stopwatch starts");
+        firsts.push(next_frame(&rx, "the stopwatch"));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "nothing follows");
+        assert_eq!(app.stop(), Exit::Stopped);
+    }
+    assert_eq!(firsts[0], firsts[1], "an app that does not listen is not touched by it");
+
+    // The environment it started with is an event in the session, before the first screen.
+    let tape = std::fs::read_to_string(&session).expect("the session");
+    let events: Vec<serde_json::Value> =
+        tape.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|e: &serde_json::Value| e["kind"] == "event").collect();
+    assert_eq!(events.len(), 2, "the environment at start, and its change:\n{tape}");
+    let first_event = events[0]["event"].to_string();
+    assert!(first_event.contains(r#"["msg","env"]"#) && first_event.contains(r#"["theme","light"]"#), "{tape}");
+    let file = dir.join("follows.helix");
+    std::fs::write(&file, FOLLOWS_THE_DEVICE).unwrap();
+    let (out, err, code) = helix(&["replay", file.to_str().unwrap(), session.to_str().unwrap(), "--engines"], &[], root());
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 2 events: 1 of 1 screens identical") && out.contains("(3 engines agree)"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stopwatch that stops ticking while it is not shown: it lists its timer only while its model
+/// says it is shown (ADR 0075: the runtime pauses nothing by itself).
+const SHOWN_ONLY: &str = r#"import std.ui
+
+fn update(m, e) = match e.msg {
+  "life" => {...m, shown: e.value == "foreground", heard: m.heard.concat([e.value])},
+  "tick" => {...m, ticks: m.ticks + 1},
+  _ => m,
+}
+
+fn main() = ui.app({title: "Shown", init: {shown: true, ticks: 0, heard: []}, update: update,
+  view: (m) => ui.el("p", {}, [ui.text("{m.heard.join(",")}")]),
+  subscriptions: (m) => (if m.shown then [ui.every(40, "tick")] else []).concat([ui.lifecycle("life")])})
+"#;
+
+/// `Event::lifecycle` (ADR 0075): it reaches `update` as `{msg, value: "background"}` in order
+/// with the events around it, once per change; an app that derives its timers from it stops
+/// ticking in the background and starts again in the foreground; the model the host keeps after
+/// it has heard it. An app that does not listen runs nothing for it and sends no frame. A state
+/// that is not one of the two is refused, and said.
+#[test]
+fn a_lifecycle_report_reaches_update_and_an_app_that_does_not_listen_sends_no_frame() {
+    let _one = one_at_a_time();
+    assert_eq!(Event::lifecycle(Lifecycle::Background).as_json(), r#"{"environment":{"lifecycle":"background"}}"#);
+    assert_eq!(Event::lifecycle(Lifecycle::Foreground).as_json(), r#"{"environment":{"lifecycle":"foreground"}}"#);
+    assert_eq!(Event::environment(&device("dark")).as_json(), format!(r#"{{"environment":{}}}"#, device("dark").as_json()));
+    assert!(Environment::from_json("[1]").is_err() && Environment::from_json("{theme").is_err());
+
+    let (on_output, said) = output_into();
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config { on_output, ..Config::new(Program::source("shown.helix", SHOWN_ONLY), on_frame) }).expect("it starts");
+    next_frame(&rx, "the first screen");
+    // Shown: it ticks (its view does not show the ticks, so only the model says).
+    std::thread::sleep(Duration::from_millis(300));
+    let ticks = |app: &App| -> i64 {
+        let m: serde_json::Value = serde_json::from_str(&app.model(Duration::from_secs(30)).unwrap()).unwrap();
+        m["ticks"].as_i64().unwrap()
+    };
+    assert!(ticks(&app) >= 2, "it ticks while shown");
+    // To the background: heard, drawn, and kept in the model read after it.
+    app.send(Event::lifecycle(Lifecycle::Background)).unwrap();
+    let kept = app.model(Duration::from_secs(30)).unwrap();
+    assert!(kept.contains(r#""shown":false"#) && kept.contains(r#""heard":["background"]"#), "{kept}");
+    let f = next_frame(&rx, "background");
+    assert!(f.contains("background"), "{f}");
+    // Its timer is gone: the ticks stand still.
+    let before = ticks(&app);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(ticks(&app), before, "no tick in the background");
+    // The same state again: nothing.
+    app.send(Event::lifecycle(Lifecycle::Background)).unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the same state again is no event");
+    // A state it does not know: refused, said, never heard.
+    app.send(Event::from_json(r#"{"environment":{"lifecycle":"paused"}}"#).unwrap()).unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    // Back: heard, and the ticks run again.
+    app.send(Event::lifecycle(Lifecycle::Foreground)).unwrap();
+    assert!(next_frame(&rx, "foreground").contains("background,foreground"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(ticks(&app) > before, "it ticks again in the foreground");
+    assert_eq!(app.stop(), Exit::Stopped);
+    let err = stream_of(&said, Stream::Err);
+    assert!(err.contains(r#"a lifecycle report is "foreground" or "background", not "paused""#), "{err}");
+
+    // The stopwatch does not listen: no frame, and the next event's frame is the next one.
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config::new(stopwatch(), on_frame)).expect("the stopwatch starts");
+    let first = next_frame(&rx, "the first screen");
+    app.send(Event::lifecycle(Lifecycle::Background)).unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "an app that does not listen sends no frame");
+    app.send(Event::from_json(r#"{"mods":"","msg":"lap","value":null}"#).unwrap()).unwrap();
+    assert!(next_frame(&rx, "a lap").contains("Lap 1"));
+    assert_eq!(app.resend(), Ok(()));
+    let again = next_frame(&rx, "the whole screen");
+    assert!(again.contains("Lap 1") && first != again);
+    assert_eq!(app.stop(), Exit::Stopped);
+}
+
+/// A session with the lifecycle in it replays: the reports `update` heard are events like any
+/// other, on the three engines.
+#[test]
+fn a_session_with_lifecycle_events_replays() {
+    let _one = one_at_a_time();
+    let dir = scratch("lifecycle_replay");
+    let session = dir.join("shown.jsonl");
+    // Without the timer, so the session holds only what the host did.
+    let src = SHOWN_ONLY.replace("[ui.every(40, \"tick\")]", "[]");
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config { record: Some(session.clone()), ..Config::new(Program::source("shown.helix", src.clone()), on_frame) }).expect("it starts");
+    next_frame(&rx, "the first screen");
+    for (state, n) in [(Lifecycle::Foreground, 1), (Lifecycle::Background, 1), (Lifecycle::Background, 0), (Lifecycle::Foreground, 1)] {
+        app.send(Event::lifecycle(state)).unwrap();
+        for _ in 0..n {
+            next_frame(&rx, "a state");
+        }
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(app.stop(), Exit::Stopped);
+    let tape = std::fs::read_to_string(&session).unwrap();
+    assert_eq!(tape.lines().filter(|l| l.contains(r#""kind":"event""#)).count(), 3, "{tape}");
+    let file = dir.join("shown.helix");
+    std::fs::write(&file, &src).unwrap();
+    let (out, err, code) = helix(&["replay", file.to_str().unwrap(), session.to_str().unwrap(), "--engines"], &[], root());
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 3 events: 3 of 3 screens identical") && out.contains("(3 engines agree)"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -574,3 +574,72 @@ change's cost either, which is one field read per event. Before the loop was spl
 request code behind a flag inside the one loop, the same measurement read +0.20% for a tick and
 +0.3 to +0.8% on the tail; with the code inline in every frame's construction, +0.7 to +0.9%
 per event.
+
+### 9.8 The device's environment and the lifecycle, for an app that uses neither (ADR 0075)
+
+ADR 0075 adds `Config::environment` and `ui.lifecycle` (std.ui: about 60 lines of code). The
+rule for it: an app that uses neither sends the same bytes and costs nothing measurable. Base:
+`main` at `34c9929`; after: `claude/environment`. Both `embedbench` builds, measured
+INTERLEAVED — base, after, base, after, base, after — with `run.py events` (the stopwatch, 4
+cycles of 4 events; the gallery's three tabs), `run.py idle-ir` (the clock's tick rounds) and
+`run.py startup`: the median of the three runs, and each column's spread across them (the
+base's is the base-vs-base noise).
+
+| | base (3 runs) | after (3 runs) | change | base spread | after spread |
+|---|---:|---:|---:|---:|---:|
+| stopwatch `start`, send → on_frame (Ir) | 455,376 | 455,907 | +0.12% | 0.04% | 0.06% |
+| stopwatch `lap` | 490,328 | 491,264 | +0.19% | 0.02% | 0.06% |
+| stopwatch `stop` | 496,631 | 496,838 | +0.04% | 0.01% | 0.06% |
+| stopwatch `reset` | 425,761 | 426,724 | +0.23% | 0.10% | 0.07% |
+| stopwatch on_frame → wait (4 events) | 37,618–40,637 | 37,615–41,016 | −0.01 to +0.93% | ≤0.57% | 0.00% |
+| gallery tab, send → on_frame (3 tabs) | 33.06–33.15 M | 33.11–33.16 M | +0.02 to +0.18% | ≤0.03% | ≤0.02% |
+| clock tick, one round (median of 8) | 352,548 | 353,465 | +0.26% | 0.01% | 0.17% |
+| **stopwatch start-up**, `App::start` → first frame | 187,769,190 | 193,632,002 | **+3.12%** | 0.03% | 0.04% |
+| **gallery start-up** | 480,748,361 | 488,400,936 | **+1.59%** | 0.00% | 0.02% |
+| frames (bytes) | 262 / 181 / 261 / 67; 344 | the same | 0 | | |
+
+**Per event the loop runs less, not more.** Nothing is reported to these apps, so
+`environment_due` reads one field (`rt.device`) and returns: before, it read the environment
+and tested for its message. The lifecycle's report rides on the environment's key
+(`{"environment": {"lifecycle": …}}`), so `route` reads no more of an event than it did. In a
+`lap`, callgrind's self cost of the VM's dispatch is −849 Ir; what is up (+352 Ir net) is the
+allocator's slow path, `memcmp` and the view diff's allocations: the heap is laid out
+differently after a different start-up, the effect 9.6 and 9.7 saw between identical programs.
+A first version that gave the lifecycle its own body (`{"lifecycle": …}`, one more field read
+on every event) and ran the two inputs' common rule on every event measured **+1.0%** per
+stopwatch event (+4,800 Ir: two `get`s and `is_missing`s on the interpreted path); it is gone.
+
+**Start-up is over, and cannot be under with any std.ui code.** The run itself, from the
+program's start to the first frame, is the same (+14 k Ir of 13.1 M for the stopwatch; −187 k
+for the gallery). The cost is std.ui's front end, which runs over all of std.ui at every
+start whatever the app uses:
+
+| stopwatch start-up, by phase (Ir) | base | after | change |
+|---|---:|---:|---:|
+| std.ui's image decoded | 19,624,801 | 20,220,726 | +595,925 |
+| type check | 32,769,558 | 34,445,593 | +1,676,035 |
+| fold | 77,951,373 | 80,234,494 | +2,283,121 |
+| resolve | 3,635,887 | 3,756,668 | +120,781 |
+| compile | 39,418,754 | 40,611,653 | +1,192,899 |
+| the program, to its first frame | 13,138,349 | 13,152,263 | +13,914 |
+
+What each part costs, measured with `helix run` on a two-line program that imports std.ui (std
+from `HELIX_PATH`, so parsed; Ir of the whole process): the whole change +6.93 M; without its
+`ui.simulate` support +5.33 M; without that and the subscription's `?env=` +4.40 M (the
+embedded host's part alone, still +2.3% of the stopwatch's start-up). And the floor: one more
+function in std.ui, `fn f(x) = x`, never called, costs +90 k Ir at every start (0.05%);
+`ui.lifecycle`'s one-line constructor alone +320 k (0.17%). So ±0.1% admits about one small function: no
+std.ui feature can meet it while std.ui is checked, folded and compiled whole at every start.
+
+What would meet it:
+
+1. **Front-end only what the program reaches**: check, fold and compile the std.ui
+   definitions an app's program can reach (from `ui.app`, the loop, and what the app calls),
+   not all of them. A feature an app does not use would then cost its start-up nothing, and
+   every app would start faster than today (most of std.ui is components a given app does not
+   use). The largest change; a framework item of its own.
+2. **Put std.ui's checked and compiled form in the binary**, as ADR 0070 put its parse: a
+   start would decode what it now computes. New std code would still cost its decode (here
+   the "decoded" row is +0.3% alone) until (1).
+3. **Accept the cost**: +3.1% stopwatch, +1.6% gallery start-up (+5.9 M and +7.7 M Ir), or
+   about +2.3% for the host's part alone, without `ui.simulate` and `?env=`.

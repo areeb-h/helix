@@ -10,7 +10,10 @@ component gallery and the file manager send in CI is checked against it on all t
 
 Version 1 is current, at revision 1.1: [host requests](#requests-11) (ADR 0071 D5) added the
 `requests` field. A top-level field is a compatible addition (below), so its frames still carry
-`"v": 1`, and a frame with no requests is the same bytes as before 1.1.
+`"v": 1`, and a frame with no requests is the same bytes as before 1.1. The device's
+environment at subscription and the lifecycle report (ADR 0075) changed no frame: they are what
+a renderer sends up (the subscription's `env`, the report `{"environment": {"lifecycle": …}}`),
+and a renderer that sends neither is served exactly as before, byte for byte.
 
 ## Compatibility
 
@@ -35,7 +38,7 @@ whole protocol; they arrive over TCP or over an in-process link, and the loop tr
 | Request | Over TCP (`src/serve.rs`) | Over the in-process link (`src/localnet.rs`) |
 |---|---|---|
 | Load the page | `GET /` → `200`, `text/html` | `GET /` on the private `helix:` scheme (the window's page load), answered through the link's reply |
-| Subscribe to frames | `GET /events` → `200`, `text/event-stream`; each frame is one SSE event | the page posts `{"path": "/events"}`; each frame is a call to the page's `window.__hx_frame(text)` |
+| Subscribe to frames | `GET /events` (optionally `?env=<an environment report's record, URL-encoded JSON>`, ADR 0075) → `200`, `text/event-stream`; each frame is one SSE event | the page posts `{"path": "/events"}`; each frame is a call to the page's `window.__hx_frame(text)` |
 | Send an event | `POST /event` with the event as its body → `204` | the page posts `{"path": "/event", "body": "<the event, as JSON text>"}`; no reply |
 
 **Over TCP** the app listens on `127.0.0.1` only, behind a session (ADR 0055, `std/ui.helix`
@@ -270,15 +273,34 @@ An event is a JSON object, `POST`ed as the body of `/event` (or sent over the li
 a request a frame's `requests.add` carried (see [Requests](#requests-11)). The runtime turns it
 into `update`'s event `{msg, value: <result>, key}`.
 
-**An environment report** is the other body a renderer posts: `{"environment": {safe_area:
+**An environment report** is another body a renderer posts: `{"environment": {safe_area:
 {top, right, bottom, left}, corner_radius, theme, reduced_motion, reduced_transparency, contrast,
 pointer, width, height}}` — sizes in CSS pixels (`corner_radius` `null` where the renderer cannot
 know it, as a browser cannot), `theme` `"light"`/`"dark"`, `contrast` `"more"`, `"less"`,
 `"no-preference"` or `"custom"`, `pointer` `"coarse"`, `"fine"` or `"none"`. The page sends one
-when it loads and again whenever it changes (continuous: only the latest waits). The runtime
-keeps exactly these fields, each of its kind or `missing`, and when the model listens
+when it loads and again whenever it changes (continuous: only the latest waits). The
+runtime keeps exactly these fields, each of its kind or `missing`, and when the model listens
 (`ui.environment(msg)` among its subscriptions) gives `update` `{msg, value: <that record>}`
 once per change. It carries no `seq` and is never `update`'s event as posted.
+
+**The environment at subscription** (ADR 0075). A renderer that knows the environment when it
+subscribes over TCP may send it there, so the subscription's first frame already follows it:
+the query `env=` with the report's record as URL-encoded JSON (`GET
+/events?env=%7B%22theme%22%3A%22dark%22…`). It is taken as a report is, in the round of the
+loop that takes the subscription, before that round's frames are made; one that is not JSON is
+ignored and the subscription stands. An embedded host gives it instead with
+`Config::environment`, which `update` hears before the app's first view. Either way, the first
+frame of an app whose `theme` follows the device is already in the device's theme. The page
+script does not send it yet (ADR 0075, "The page"): a change to the page script changes the
+`client` of every first frame.
+
+**A lifecycle report** (ADR 0075) is an environment report whose record has `lifecycle`:
+`{"environment": {"lifecycle": "foreground"}}` or the same with `"background"`: whether the app
+is on the screen. It leaves the environment as it was. An embedded host sends it with
+`Event::lifecycle`; the page script does not send it yet (ADR 0075, "The page"). The runtime
+keeps the state, and when the model listens (`ui.lifecycle(msg)`) gives `update` `{msg, value:
+"foreground" | "background"}` once per change. Any other value is refused (`400` over TCP) and
+never reaches `update`. With several renderers, the latest report is the state.
 
 `update` receives the whole object as its event: `{msg, value}` and whatever else it carried.
 The runtime checks only that the body is a JSON object; `msg`, `value` and the rest are the

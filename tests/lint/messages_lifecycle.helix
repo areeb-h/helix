@@ -1,0 +1,21 @@
+# The lifecycle for `helix check --lint` (ADR 0072, 0075): `ui.lifecycle(msg)` sends `msg` as a
+# timer does. `env` comes from `ui.environment`, so its arm is not dead; the planted `shwon` is
+# a lifecycle no arm handles, and the `shown` arm it misspells is dead.
+
+import std.ui
+
+init = {running: false, shown: true, t: 0.0, dark: false}
+
+fn update(m, e) = match e.msg {
+  "go" => {...m, running: not m.running},
+  "shown" => {...m, shown: e.value == "foreground"},
+  "tick" => {...m, t: m.t + 0.05},
+  "env" => {...m, dark: (e.value.get("theme") ?? "") == "dark"},
+  _ => m,
+}
+
+fn view(m) = ui.column([ui.button(if m.running then "Stop" else "Start", "go", "primary"), ui.text(if m.running then "Running" else "Stopped")])
+
+fn subscriptions(m) = (if m.running and m.shown then [ui.every(50, "tick")] else []).concat([ui.lifecycle("shwon"), ui.environment("env")])
+
+spec = {title: "Lifecycle", init: init, update: update, view: view, subscriptions: subscriptions}

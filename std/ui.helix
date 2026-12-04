@@ -865,14 +865,34 @@ export fn after(ms, msg) = {...every(ms, msg), once: true}
 # browser cannot know a screen's corners, so `corner_radius` is `missing` there, and a native
 # host that can sends the same record with it. A field that is not one of these, or not of its
 # kind, never reaches `update`: what the app can learn of its surroundings is exactly this list.
-# It arrives as an ordinary event, so a recorded session holds it and replays it exactly.
+# It arrives as an ordinary event, so a recorded session holds it and replays it exactly. A
+# native host gives the environment it knows when it starts the app (`Config::environment`), and
+# a renderer may send it with its subscription (`/events?env=…`), so the first frame already
+# follows it (ADR 0075).
 export fn environment(msg) = if type_of(msg) != "String" then raise("the environment's message is a string, not {type_of(msg)}", "`ui.environment(\"env\")`") else {environment: msg}
 
-# The message the model listens for the environment on, or `missing`.
-fn environment_msg(spec, model) = if spec.get("subscriptions").is_missing() then missing else do {
+# Whether the app is shown, as an input (ADR 0075): `subscriptions: (m) => [ui.lifecycle("life")]`
+# sends `{msg: "life", value: "foreground" | "background"}` once when the app starts listing it
+# (when its host or page has said which) and again whenever it changes. "background" is not
+# shown at all — another app in front, the screen off; a screen that shows the app is
+# "foreground", focused or not. A native host reports it (`Event::lifecycle`); the browser page
+# and the desktop window do not yet, so there an app is always shown. The runtime pauses nothing by
+# itself: an app stops its own timers by listing them only while it is shown —
+# `if m.running and m.shown then [ui.every(50, "tick")] else []`. An ordinary event, recorded
+# and replayed like any other.
+export fn lifecycle(msg) = if type_of(msg) != "String" then raise("the lifecycle's message is a string, not {type_of(msg)}", "`ui.lifecycle(\"life\")`") else {lifecycle: msg}
+LIFECYCLE = ["foreground", "background"]
+
+# What the model listens for among its subscriptions: the environment's message and the
+# lifecycle's, each `missing` when it does not, from one call of `subscriptions`. The lifecycle
+# is looked for only when there is a state to give (`life`).
+NOT_LISTENING = {env: missing, life: missing}
+fn listens(spec, model, life) = if spec.get("subscriptions").is_missing() then NOT_LISTENING else do {
   s = try (spec.subscriptions)(model)
-  hits = if s.ok and type_of(s.value) == "Array" then s.value.filter((x) => type_of(x) == "Record" and type_of(x.get("environment")) == "String") else []
-  if hits.count() == 0 then missing else hits[0].environment
+  xs = if s.ok and type_of(s.value) == "Array" then s.value else []
+  e = xs.filter((x) => type_of(x) == "Record" and type_of(x.get("environment")) == "String")
+  l = if life then xs.filter((x) => type_of(x) == "Record" and type_of(x.get("lifecycle")) == "String") else []
+  {env: if e.count() == 0 then missing else e[0].environment, life: if l.count() == 0 then missing else l[0].lifecycle}
 }
 
 # A report of the environment (from the page, or a native host: the event body
@@ -900,15 +920,73 @@ fn environment_record(r0) = do {
   }
 }
 
-# The environment goes to `update` when the model listens for it and has not been given this
-# one on this message: so once when it starts listening (with what the page last reported) and
-# once per change, and never twice for the same thing — a second tab with the same window, or a
-# report that changed nothing, sends nothing.
-fn environment_due(spec, st) = do {
-  env = st.rt.get("env")
-  m = if env.is_missing() then missing else environment_msg(spec, st.model)
-  given = if m.is_missing() then "" else "{m}\n{env.to_json()}"
-  if m.is_missing() or given == (st.rt.get("env_given") ?? "") then st else {...st, model: step(spec, st.model, {msg: m, value: env}), rt: {...st.rt, env_given: given}, changed: true}
+# What the page or host reported of the device (ADR 0075) is kept in the runtime's `device`:
+# `env` (the record), `life` (the state), and what was given of each (`env_given`, `life_given`).
+# Both go to `update` when the model listens for them and has not been given this one on this
+# message: so once when it starts listening (with what was last reported) and once per change,
+# and never twice for the same thing — a second tab with the same window, or a report that
+# changed nothing, sends nothing. Until something is reported, `device` is `missing` and this is
+# one field read.
+fn environment_due(spec, st) = if st.rt.get("device").is_missing() then st else do {
+  g = inputs_given(spec, st.model, st.rt.device, (m, ev) => step(spec, m, ev))
+  if g.given then {...st, model: g.model, rt: {...st.rt, device: g.dev}, changed: true} else st
+}
+
+# The rule, on `dev`; `upd` is the loop's `step` (taped) or `ui.simulate`'s `update`. The
+# environment is given first, and what the model listens for is read again only if hearing it
+# changed what there is to give. Answers `{given, model, dev, first, second}` (the events given,
+# or `missing`).
+fn inputs_given(spec, model, dev, upd) = do {
+  env = dev.get("env")
+  life = dev.get("life")
+  hear = listens(spec, model, not life.is_missing())
+  eg = if hear.env.is_missing() or env.is_missing() then "" else "{hear.env}\n{env.to_json()}"
+  e_due = eg != "" and eg != (dev.get("env_given") ?? "")
+  ev1 = if e_due then {msg: hear.env, value: env} else missing
+  m1 = if e_due then upd(model, ev1) else model
+  hear2 = if e_due and not life.is_missing() then listens(spec, m1, true) else hear
+  lg = if hear2.life.is_missing() or life.is_missing() then "" else "{hear2.life}\n{life}"
+  l_due = lg != "" and lg != (dev.get("life_given") ?? "")
+  ev2 = if l_due then {msg: hear2.life, value: life} else missing
+  m2 = if l_due then upd(m1, ev2) else m1
+  dev1 = if e_due then {...dev, env_given: eg} else dev
+  {given: e_due or l_due, model: m2, dev: if l_due then {...dev1, life_given: lg} else dev1, first: ev1, second: ev2}
+}
+# The events `inputs_given` gave `update`, in order (for `ui.simulate`'s `events`).
+fn heard(g) = if g.is_missing() then [] else [g.first, g.second].filter((x) => not x.is_missing())
+
+# A report's body, `{"environment": …}`, into `dev`: a record with `lifecycle` reports the
+# lifecycle (`{"environment": {"lifecycle": "background"}}`, ADR 0075), and its state is one of
+# `LIFECYCLE` or the report is refused; anything else is the environment (`environment_record`).
+# Answers `{ok, dev}` or `{ok: false, error}`.
+fn device_report(dev, v) = do {
+  lc = if env_fields(v) then v.get("lifecycle") else missing
+  if lc.is_missing() then {ok: true, dev: {...dev, env: environment_record(v)}} else if type_of(lc) == "String" and LIFECYCLE.contains(lc) then {ok: true, dev: {...dev, life: lc}} else {ok: false, error: "a lifecycle report is \"foreground\" or \"background\", not {if type_of(lc) == "String" then lc.to_json() else type_of(lc)}; it was ignored"}
+}
+
+# The environment a renderer measured and sent with its subscription (`GET /events?env=…`, ADR
+# 0075), taken as a report is, in the round the subscription is: the first frame the page is
+# sent already follows it. One that is not JSON, or not taken, is ignored, as the subscription
+# is not refused for it.
+fn subscribed(spec, st, q) = do {
+  hits = "{q}".split("&").filter((p) => p.starts_with("env="))
+  p = if hits.count() == 0 then missing else try url_decode_lenient(hits[0].drop(4)).parse_json()
+  r = if p.is_missing() or not p.ok then missing else device_report(st.rt.get("device") ?? {}, p.value)
+  if r.is_missing() or not r.ok then st else environment_due(spec, {...st, rt: {...st.rt, device: r.dev}})
+}
+
+# The environment the host knew when it started the app (`Config::environment`, ADR 0075): given
+# to `update` before the first view, so the first frame already follows it, and kept, so a later
+# report of the same thing gives nothing. Answers the model and what the runtime keeps (`rt`).
+fn hosted_env(spec, model, text) = do {
+  p = try "{text}".parse_json()
+  if not p.ok then do {
+    logged = elog("environment: the host's environment is not JSON ({p.error}); the app starts without it")
+    {model: model, rt: {}}
+  } else do {
+    g = inputs_given(spec, model, {env: environment_record(p.value)}, (m, ev) => step(spec, m, ev))
+    {model: g.model, rt: {device: g.dev}}
+  }
 }
 
 # No timer is faster than this, so a period of 0 cannot spin the loop.
@@ -1174,7 +1252,11 @@ fn begin_asking(spec, init, in_flight) = if spec.get("requests").is_missing() th
 #   - `fakes.grants` lists the families the app is granted (all, when absent): a request outside
 #     them is answered `refused` and never sent;
 #   - `fakes.in_flight` lists the keys a restarted host already sent (D3): start from a kept
-#     model (`{...spec, init: kept}`) and they are not sent again.
+#     model (`{...spec, init: kept}`) and they are not sent again;
+#   - `fakes.environment` is the environment the host knew at start (`Config::environment`, ADR
+#     0075), heard before the first view; `events` may also hold the reports a page or host
+#     sends, `{environment: {…}}` and `{environment: {lifecycle: "background"}}`, which reach
+#     `update` as the loop gives them (`ui.environment`, `ui.lifecycle`).
 #
 # `screens` are the HTML after each round, as `ui.replay` gives them; `sent` is every request in
 # the order it was sent (`{key, kind, args}`), `cancelled` every key cancelled, `dropped` every
@@ -1185,8 +1267,10 @@ export fn simulate(spec, events, fakes = {}) = do {
   grants = fakes.get("grants")
   granted = (f) => grants.is_missing() or grants.contains(f)
   upd = (m, ev) => (spec.update)(m, ev)
-  b = requests_begun(spec, spec.init, dict(), fakes.get("in_flight") ?? [], granted, upd)
-  st0 = sim_host({model: b.model, rq: b.rq, queue: [], screens: [], sent: [], cancelled: [], dropped: [], events: b.given}, b.out, fakes.get("requests") ?? {})
+  start = fakes.get("environment")
+  dev = if start.is_missing() then missing else inputs_given(spec, spec.init, {env: environment_record(start)}, upd)
+  b = requests_begun(spec, if dev.is_missing() then spec.init else dev.model, dict(), fakes.get("in_flight") ?? [], granted, upd)
+  st0 = sim_host({model: b.model, rq: b.rq, queue: [], screens: [], sent: [], cancelled: [], dropped: [], events: heard(dev).concat(b.given), dev: if dev.is_missing() then missing else dev.dev}, b.out, fakes.get("requests") ?? {})
   st1 = sim_drain(spec, st0, fakes, granted, upd, 1000)
   st = events.reduce(st1, (s, ev) => sim_drain(spec, sim_round(spec, s, ev, fakes, granted, upd), fakes, granted, upd, 1000))
   {model: st.model, screens: st.screens, sent: st.sent, cancelled: st.cancelled, dropped: st.dropped, events: st.events, in_flight: st.rq.keys().filter((k) => st.rq.get(k).flight)}
@@ -1195,9 +1279,17 @@ export fn simulate(spec, events, fakes = {}) = do {
 # One round of the simulated loop: the event (an answer, or what the person did), the requests,
 # the screen, and the fake host's turn.
 fn sim_round(spec, st, ev, fakes, granted, upd) = do {
-  answer = type_of(ev) == "Record" and not ev.get("request").is_missing()
+  rec = type_of(ev) == "Record"
+  r = if rec and not ev.get("environment").is_missing() then device_report(st.dev ?? {}, ev.environment) else missing
+  answer = rec and r.is_missing() and not ev.get("request").is_missing()
   t = if answer then request_taken(st.rq, ev, ((try ev.to_json()).value ?? "").count()) else missing
-  st1 = if not answer then {...st, model: upd(st.model, ev), events: st.events.concat([ev])} else if t.ok then {...st, model: upd(st.model, t.event), rq: t.rq, events: st.events.concat([t.event])} else {...st, dropped: st.dropped.concat([ev.request])}
+  st0 = if not r.is_missing() then (if r.ok then {...st, dev: r.dev} else do {
+    logged = elog(r.error)
+    st
+  }) else if not answer then {...st, model: upd(st.model, ev), events: st.events.concat([ev])} else if t.ok then {...st, model: upd(st.model, t.event), rq: t.rq, events: st.events.concat([t.event])} else {...st, dropped: st.dropped.concat([ev.request])}
+  # The environment and the lifecycle, as the loop gives them after every event (ADR 0075).
+  g = if st0.dev.is_missing() then missing else inputs_given(spec, st0.model, st0.dev, upd)
+  st1 = if g.is_missing() or not g.given then st0 else {...st0, model: g.model, dev: g.dev, events: st0.events.concat(heard(g))}
   a = asked(spec, st1.model, st1.rq, NO_REQUESTS, granted, upd, REQUEST_PASSES)
   st2 = {...st1, model: a.model, rq: a.rq, events: st1.events.concat(a.given), screens: st1.screens.concat([render((spec.view)(a.model))])}
   sim_host(st2, a.out, fakes.get("requests") ?? {})
@@ -4186,7 +4278,10 @@ fn route(spec, st, c, req) = match "{req.method} {req.path}" {
   },
   "GET /events" => do {
     opened = c.sse()
-    {...st, streams: st.streams.concat([c])}
+    st1 = {...st, streams: st.streams.concat([c])}
+    # A renderer may send the environment it measured with its subscription (ADR 0075).
+    q = req.get("query") ?? ""
+    if q == "" then st1 else subscribed(spec, st1, q)
   },
   "POST /event" => do {
     # A body that is not an event record is refused, not raised: one bad request — a stale tab,
@@ -4194,9 +4289,17 @@ fn route(spec, st, c, req) = match "{req.method} {req.path}" {
     parsed = try req.body.parse_json()
     ev = if parsed.ok then parsed.value else missing
     if type_of(ev) != "Record" then refuse(st, c, 400, "an event is a JSON record {{msg, value}}") else if not ev.get("environment").is_missing() then do {
-      # A report of the environment (`ui.environment`): kept, and given to `update` if it listens.
-      sent = c.respond({status: 204, text: ""})
-      environment_due(spec, {...st, rt: {...st.rt, env: environment_record(ev.environment)}, keep: st.keep.concat([c])})
+      # A report of the environment (`ui.environment`) or of the lifecycle (`ui.lifecycle`, ADR
+      # 0075): kept, and given to `update` if it listens. A lifecycle state that is not one of
+      # the two is refused, never given to `update`.
+      r = device_report(st.rt.get("device") ?? {}, ev.environment)
+      if r.ok then do {
+        sent = c.respond({status: 204, text: ""})
+        environment_due(spec, {...st, rt: {...st.rt, device: r.dev}, keep: st.keep.concat([c])})
+      } else do {
+        logged = elog(r.error)
+        refuse(st, c, 400, r.error)
+      }
     } else if st.rt.asks and not ev.get("request").is_missing() then do {
       # The host's answer to a request (ADR 0071), read only by an app that has requests: the
       # event its message names, when its key is in flight; dropped, and said, when it is not.
@@ -4870,8 +4973,12 @@ export fn app(spec) = if stylesheet_of(spec) != "" and TAPE == "replay" then rep
   # Embedded in a native shell (ADR 0069 D3), the app runs on its host's link, from the model
   # the host kept if it gave one; a recording starts from that model, so it replays.
   host = host_link()
-  init = if host.is_missing() then spec.init else restored(spec, host.model)
-  recording = if TAPE == "record" then session_tape("start", {app: "{spec.title}", init: init}) else false
+  init0 = if host.is_missing() then spec.init else restored(spec, host.model)
+  recording = if TAPE == "record" then session_tape("start", {app: "{spec.title}", init: init0}) else false
+  # The device's environment as the host knew it at start (ADR 0075): `update` hears it before
+  # the first view, so the first frame already follows it.
+  dev = if host.is_missing() or host.get("environment").is_missing() then {model: init0, rt: {}} else hosted_env(spec, init0, host.environment)
+  init = dev.model
   generation = dev_generation()
   win = spec.get("window")
   # An app made by `helix build --app` always has its own window (ADR 0063 D4).
@@ -4891,7 +4998,7 @@ export fn app(spec) = if stylesheet_of(spec) != "" and TAPE == "replay" then rep
     began = if host.is_missing() and spec.get("requests").is_missing() then spec else {...spec, init: b.model}
     rt = runtime(began, 0, generation)
     noted = unset_said(rt)
-    rt1 = {...rt, transport: if host.is_missing() then "window" else "host", rq: b.rq, rq_out: b.out}
+    rt1 = {...rt, ...dev.rt, transport: if host.is_missing() then "window" else "host", rq: b.rq, rq_out: b.out}
     timers = schedule([], subs_of(spec, b.model), clock_monotonic())
     if rt.asks then serve_asking(local, spec, rt1, b.model, (spec.view)(b.model), [], [], timers) else serve(local, spec, rt1, b.model, (spec.view)(b.model), [], [], timers)
   }

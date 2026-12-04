@@ -277,6 +277,9 @@ pub struct Host {
     /// The keys of the host requests the host sent before this process and has not answered
     /// (`Config::requests_in_flight`, ADR 0071 D3): in flight from the start, never sent again.
     pub in_flight: Vec<String>,
+    /// The device's environment as the host knew it at start (`Config::environment`, ADR 0075),
+    /// as JSON text: `update` hears it before the first view.
+    pub environment: Option<String>,
 }
 
 thread_local! {
@@ -293,10 +296,11 @@ pub fn offer(host: Option<Host>) {
 }
 
 /// `host_link()` — in an app a native shell embeds (`helix::embed`, ADR 0069 D3), its host's
-/// link, once: `{link, model, in_flight}`, the listener its renderer feeds (no port), the model
-/// the host asked to restore (JSON text, or `missing`), and the keys of the host requests it
-/// already sent (ADR 0071 D3; a list of strings, empty unless it said). `missing` everywhere
-/// else, and after the first call.
+/// link, once: `{link, model, in_flight, environment}`, the listener its renderer feeds (no
+/// port), the model the host asked to restore (JSON text, or `missing`), the keys of the host
+/// requests it already sent (ADR 0071 D3; a list of strings, empty unless it said), and the
+/// device's environment it gave at start (ADR 0075; JSON text, or `missing`). `missing`
+/// everywhere else, and after the first call.
 pub fn host_link(args: &[Value], line: usize, col: usize) -> Result<Value, HelixError> {
     if !args.is_empty() {
         return Err(HelixError::new(format!("`host_link` takes no arguments, got {}", args.len()), line, col));
@@ -307,6 +311,7 @@ pub fn host_link(args: &[Value], line: usize, col: usize) -> Result<Value, Helix
         (Symbol::intern("link"), Value::Net(Rc::new(crate::serve::NetHandle::Local(Rc::new(link))))),
         (Symbol::intern("model"), h.restore.map(|m| Value::Str(Rc::new(m))).unwrap_or(Value::Missing)),
         (Symbol::intern("in_flight"), Value::array(h.in_flight.into_iter().map(|k| Value::Str(Rc::new(k))).collect())),
+        (Symbol::intern("environment"), h.environment.map(|e| Value::Str(Rc::new(e))).unwrap_or(Value::Missing)),
     ]))
 }
 
@@ -445,12 +450,23 @@ mod tests {
     fn host_link_is_given_once_and_only_where_offered() {
         assert!(matches!(host_link(&[], 1, 1), Ok(Value::Missing)));
         let (_tx, rx) = std::sync::mpsc::channel();
-        offer(Some(Host { rx, push: Box::new(|_| true), restore: Some("{\"n\":1}".into()), in_flight: vec!["photo".into()] }));
+        offer(Some(Host {
+            rx,
+            push: Box::new(|_| true),
+            restore: Some("{\"n\":1}".into()),
+            in_flight: vec!["photo".into()],
+            environment: Some("{\"theme\":\"dark\"}".into()),
+        }));
         let got = host_link(&[], 1, 1).unwrap();
         assert!(matches!(field(&got, "link"), Some(Value::Net(_))), "{got:?}");
         assert!(matches!(field(&got, "model"), Some(Value::Str(m)) if m.as_str() == "{\"n\":1}"));
         assert!(matches!(field(&got, "in_flight"), Some(Value::Array(_))), "{got:?}");
+        assert!(matches!(field(&got, "environment"), Some(Value::Str(e)) if e.as_str() == "{\"theme\":\"dark\"}"), "{got:?}");
         assert!(matches!(host_link(&[], 1, 1), Ok(Value::Missing)), "a second call");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        offer(Some(Host { rx, push: Box::new(|_| true), restore: None, in_flight: Vec::new(), environment: None }));
+        let got = host_link(&[], 1, 1).unwrap();
+        assert!(matches!(field(&got, "environment"), Some(Value::Missing)), "no environment given: {got:?}");
         assert!(host_link(&[Value::Int(1)], 1, 1).is_err());
     }
 }

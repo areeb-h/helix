@@ -83,6 +83,16 @@
 //! Pausing needs nothing from Helix: an idle app sleeps in its wait, and a frozen process
 //! freezes the runtime's thread with it.
 //!
+//! # The device (ADR 0075)
+//!
+//! [`Config::environment`] is the device's environment as the host knows it at start — light or
+//! dark, the safe area, reduced motion…: an app that listens (`ui.environment(msg)`) hears it
+//! before its first view, so its first frame already follows it. Changes go in as events
+//! ([`Event::environment`]). [`Event::lifecycle`] says whether the app is shown
+//! ([`Lifecycle::Foreground`]) or not ([`Lifecycle::Background`]); an app that listens
+//! (`ui.lifecycle(msg)`) hears it, and one that does not is not woken by it. The runtime pauses
+//! nothing by itself: an app stops its own timers from its model.
+//!
 //! # The black box (D6)
 //!
 //! [`Config::record`] records the session to a file, in the same format as
@@ -312,6 +322,11 @@ pub struct Config {
     /// [`Event::result`], reaches the app as the ordinary event. A key the restored model no
     /// longer asks for is cancelled on the first frame (`requests.cancel`), and logged.
     pub requests_in_flight: Vec<String>,
+    /// The device's environment as the host knows it at start (ADR 0075), or `None`: the app's
+    /// `update` hears it (`ui.environment(msg)`) before the first view, so the first frame is
+    /// already in the device's theme, inside its safe area. Later changes are events
+    /// ([`Event::environment`]); one that repeats this changes nothing.
+    pub environment: Option<Environment>,
     /// Called with each frame (one JSON object, docs/frames.md), in order, on the runtime's
     /// thread.
     pub on_frame: OnFrame,
@@ -337,6 +352,7 @@ impl Config {
             record: None,
             restore: None,
             requests_in_flight: Vec::new(),
+            environment: None,
             on_frame: Box::new(on_frame),
             on_output: Box::new(|_, _| {}),
             stack_size: crate::serve::eval_stack_size(),
@@ -344,9 +360,51 @@ impl Config {
     }
 }
 
+/// The device's environment (docs/frames.md, "Events (up)"; ADR 0075): what `ui.environment(msg)`
+/// gives an app, as the JSON object a renderer reports — `{"theme": "dark", "safe_area": {"top":
+/// 47, "right": 0, "bottom": 34, "left": 0}, "corner_radius": 55, "reduced_motion": false,
+/// "reduced_transparency": false, "contrast": "no-preference", "pointer": "coarse", "width": 393,
+/// "height": 852}`, whole or in part, lengths in density-independent pixels (CSS px). The app
+/// keeps exactly these fields, each of its kind: a field it does not know is dropped and one of
+/// the wrong kind is `missing`, never an error. For [`Config::environment`] and
+/// [`Event::environment`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Environment {
+    json: String,
+}
+
+impl Environment {
+    /// The environment as this JSON object. An error unless it is one.
+    pub fn from_json(text: &str) -> Result<Environment, EventError> {
+        match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(serde_json::Value::Object(_)) => Ok(Environment { json: text.to_string() }),
+            Ok(_) => Err(EventError("an environment is a JSON object, `{\"theme\": \"dark\", …}`".to_string())),
+            Err(e) => Err(EventError(format!("an environment is a JSON object, and this is not JSON: {e}"))),
+        }
+    }
+
+    /// Its JSON text, as it was given.
+    pub fn as_json(&self) -> &str {
+        &self.json
+    }
+}
+
+/// Whether the app is shown (ADR 0075), for [`Event::lifecycle`]: what `ui.lifecycle(msg)` gives
+/// an app as `"foreground"` or `"background"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifecycle {
+    /// On the screen, focused or not: Android between `onStart` and `onStop`, iOS's scene
+    /// active or inactive.
+    Foreground,
+    /// Not on the screen at all: Android after `onStop`, iOS's scene in the background. Keep the
+    /// model then ([`App::model`]): the OS may end the process without a word.
+    Background,
+}
+
 /// One event for the app, as a renderer posts it (docs/frames.md, "Events (up)"): a JSON
 /// object, `{"msg": …, "value": …, "mods": …}` and whatever else the renderer sends with it
-/// (`seq`, `drag`, …), or an environment report, `{"environment": {…}}`.
+/// (`seq`, `drag`, …), an environment report, `{"environment": {…}}`, or a lifecycle report,
+/// `{"environment": {"lifecycle": "background"}}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     json: String,
@@ -374,6 +432,28 @@ impl Event {
             Ok(_) => Err(EventError("a request's result is a JSON object, `{\"status\": …}`".to_string())),
             Err(e) => Err(EventError(format!("a request's result is a JSON object, and this is not JSON: {e}"))),
         }
+    }
+
+    /// A change of the device's environment (ADR 0075): the event body `{"environment": …}`.
+    /// An app that listens (`ui.environment(msg)`) hears it when it differs from the last it
+    /// heard; one that does not keeps it for when it starts to.
+    pub fn environment(environment: &Environment) -> Event {
+        Event { json: format!(r#"{{"environment":{}}}"#, environment.json) }
+    }
+
+    /// The app went to the foreground or the background (ADR 0075): the event body
+    /// `{"environment": {"lifecycle": "foreground"}}` (or `"background"`), a report like the
+    /// environment's, which leaves the environment as it was. An app that listens
+    /// (`ui.lifecycle(msg)`) hears it when it changes; for one that does not, nothing runs and no
+    /// frame is sent. Send `Foreground` when the app's screen shows (Android's `onStart`, also
+    /// after a restored start) and `Background` when it does not (`onStop`), before
+    /// [`App::model`]: events are handled in order, so the model kept is the one that heard it.
+    pub fn lifecycle(state: Lifecycle) -> Event {
+        let word = match state {
+            Lifecycle::Foreground => "foreground",
+            Lifecycle::Background => "background",
+        };
+        Event { json: format!(r#"{{"environment":{{"lifecycle":"{word}"}}}}"#) }
     }
 
     /// The event's JSON text, as it was given.
@@ -486,7 +566,7 @@ impl App {
     /// Returns once the program is loaded and about to run; its first frame follows when it
     /// reaches `ui.app`. Refused, with the reason, while another app runs in this process.
     pub fn start(config: Config) -> Result<App, StartError> {
-        let Config { program, args, authority, record, restore, requests_in_flight, on_frame, on_output, stack_size } = config;
+        let Config { program, args, authority, record, restore, requests_in_flight, environment, on_frame, on_output, stack_size } = config;
         let hold = crate::launch::start(authority.authority()).map_err(|r| StartError::Refused(r.to_string()))?;
         let (tx, rx) = channel::<Incoming>();
         // The renderer's subscription is the first request: its first frame is the whole screen.
@@ -496,7 +576,8 @@ impl App {
         let (ready_tx, ready_rx) = sync_channel::<Result<(), StartError>>(1);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop_flag = stopping.clone();
-        let runtime = Runtime { program, args, record, restore, requests_in_flight, on_frame, on_output, rx, ready: ready_tx, stopping: stop_flag };
+        let environment = environment.map(|e| e.json);
+        let runtime = Runtime { program, args, record, restore, requests_in_flight, environment, on_frame, on_output, rx, ready: ready_tx, stopping: stop_flag };
         let thread = std::thread::Builder::new()
             .name("helix-app".into())
             .stack_size(stack_size)
@@ -624,6 +705,7 @@ struct Runtime {
     record: Option<PathBuf>,
     restore: Option<String>,
     requests_in_flight: Vec<String>,
+    environment: Option<String>,
     on_frame: OnFrame,
     on_output: OnOutput,
     rx: Receiver<Incoming>,
@@ -643,7 +725,7 @@ impl Runtime {
     }
 
     fn run_program(self) -> Exit {
-        let Runtime { program, args, record, restore, requests_in_flight, mut on_frame, mut on_output, rx, ready, stopping } = self;
+        let Runtime { program, args, record, restore, requests_in_flight, environment, mut on_frame, mut on_output, rx, ready, stopping } = self;
         // This thread's own state, set before any of the program runs: where its output goes,
         // its link to the host, and its session.
         crate::interp::set_sink(Some(Box::new(move |to, text| {
@@ -664,6 +746,7 @@ impl Runtime {
             }),
             restore,
             in_flight: requests_in_flight,
+            environment,
         }));
         crate::tape::record_to(record.map(PathBuf::into_os_string));
         let ran = match program {

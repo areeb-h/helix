@@ -67,10 +67,12 @@ with `window: true` in a desktop window, and here. `ui.app` takes the host's lin
 | `App::model(&self, Duration) -> Result<String, ModelError>` | The app's model now, as JSON, for `Config::restore` in a later process. |
 | `App::is_running(&self) -> bool` | Whether the program is still running (it can end by itself). |
 | `App::stop(self) -> Exit` | Ends the loop at its next wait, joins the thread, says how it ended. `Drop` does the same. |
-| `Config` | `program`, `args`, `authority`, `record`, `restore`, `requests_in_flight`, `on_frame`, `on_output`, `stack_size`. `Config::new(program, on_frame)` fills in the rest. |
+| `Config` | `program`, `args`, `authority`, `record`, `restore`, `requests_in_flight`, `environment`, `on_frame`, `on_output`, `stack_size`. `Config::new(program, on_frame)` fills in the rest. |
 | `Program` | `Source { name, text }` (one file; imports only the standard library) or `File(path)` (loaded as `helix run` loads it, with its project's `helix.toml` and `helix.lock`). |
 | `Grants` | `none()`, then `read_files()`, `write_files()`, `network()`, `processes()`, `write_databases()`; the device families an app may request (ADR 0071): `camera()`, `photos()`, `location()`, `notifications()`, `clipboard()`, `contacts()`, `biometric()`, `sign_in()`, `share()`, `haptics()`, or `devices()` for all. |
-| `Event` | `Event::from_json(text)`: a JSON object, as a renderer posts it (an event, or an environment report). `Event::result(key, json)`: the host's answer to a request. |
+| `Event` | `Event::from_json(text)`: a JSON object, as a renderer posts it (an event, or an environment report). `Event::result(key, json)`: the host's answer to a request. `Event::environment(&Environment)`: the device's environment changed. `Event::lifecycle(Lifecycle)`: the app went to the foreground or the background (ADR 0075). |
+| `Environment` | `Environment::from_json(text)`: the device's environment as the JSON object `ui.environment` gives an app (theme, safe area, corner radius, reduced motion and transparency, contrast, pointer, size), for `Config::environment` and `Event::environment`. |
+| `Lifecycle` | `Foreground` (on the screen, focused or not) or `Background` (not on the screen). |
 | `Stream` | `Out` (`print`, `emit`, `write`) or `Err` (`elog`, and what the app's loop logs). |
 | `Exit` | `Stopped`, `Finished`, `Failed(text)`, `Panicked(message)`. |
 | `StartError`, `EventError`, `Stopped`, `ModelError` | Why something did not happen; each displays as the text to show. |
@@ -101,7 +103,45 @@ browser over SSE for the same events — `tests/embed.rs` holds the embedded sto
 published fixture `tests/frames/stopwatch.frames.jsonl` — so a renderer that reads one reads
 the other. Events are `{"msg", "value", "mods", "seq", …}` exactly as the page script posts
 them; an environment report (`{"environment": {…}}`: safe area, theme, reduced motion, size…)
-is an event too. See [docs/frames.md](frames.md).
+and a lifecycle report (`{"environment": {"lifecycle": "background"}}`) are events too. See
+[docs/frames.md](frames.md).
+
+## The device: its environment and the lifecycle
+
+An app whose look follows the device — `theme: (m) => m.theme` with `ui.environment("env")` —
+learns the device's theme from its host. Give it **before the first frame**, with
+`Config::environment` (ADR 0075):
+
+```rust
+let env = Environment::from_json(r#"{"theme":"dark","safe_area":{"top":47,"right":0,"bottom":34,"left":0},
+    "corner_radius":55,"reduced_motion":false,"reduced_transparency":false,"contrast":"no-preference",
+    "pointer":"coarse","width":393,"height":852}"#)?;
+let app = App::start(Config { environment: Some(env), ..Config::new(program, on_frame) })?;
+```
+
+`update` hears it (`{msg: "env", value: {…}}`) before the app's first view, so the first frame
+is already dark, inside the safe area: no light frame, no second frame to correct it. The record
+is the one `ui.environment` documents, lengths in density-independent pixels (Android's `dp`,
+iOS's points); send what you know (a field left out is `missing`). When it changes — the person
+switches to dark mode, the window is resized — send `Event::environment(&env)`; a report of what
+the app already heard changes nothing. An app that does not listen is not touched: its first
+frame is the same bytes with or without it.
+
+Whether the app is on the screen is `Event::lifecycle` (ADR 0075):
+
+| Platform | `Lifecycle::Foreground` | `Lifecycle::Background` |
+|---|---|---|
+| Android | `onStart` (also after a restored start) | `onStop` |
+| iOS | `sceneWillEnterForeground` | `sceneDidEnterBackground` |
+
+Paused but visible (Android's `onPause` in multi-window, an iOS scene that is inactive) is still
+the foreground. An app that lists `ui.lifecycle("life")` hears `{msg: "life", value:
+"background"}` once per change; one that does not runs nothing and draws nothing for it. The
+runtime pauses nothing by itself: an app stops its timers by listing them only while it is shown
+(`if m.running and m.shown then [ui.every(50, "tick")] else []`). **Keep the model after the
+report**: send `Background`, then call `app.model(timeout)` — events are handled in order, so the
+model kept is the one that heard it — and in the next process `Config::restore` starts from it;
+send `Foreground` when its screen shows, as at every start.
 
 ## Host requests
 
@@ -214,9 +254,11 @@ stopwatch through `embed` and replays it with the `helix` binary on all three en
   model, and leaves nothing in a recorded session. (Stopping the app and starting it again from
   `model` with `restore` also gives a new renderer a first frame, but restarts the app: its
   `main`, its timers, anything it holds.)
-- **The background.** Nothing is needed from Helix: an idle app sleeps in its wait, and when the
-  OS freezes the process (Android's cached-app freezer, iOS suspension) the runtime's thread is
-  frozen with it. An app's own timers (`ui.every`) keep running until then.
+- **The background.** Tell the app (`Event::lifecycle(Lifecycle::Background)`, above): an app
+  that listens stops its own timers. Nothing else is needed from Helix: an idle app sleeps in its
+  wait, and when the OS freezes the process (Android's cached-app freezer, iOS suspension) the
+  runtime's thread is frozen with it. The timers of an app that does not listen keep running
+  until then.
 
 ## Errors and panics
 
@@ -247,9 +289,6 @@ does not add.
 - **Several apps in one process.** One runs at a time; the authority and ceiling are the
   process's. In a `--features python` build, one app in a process's life (CPython's names are
   the process's).
-- **Lifecycle events for the app.** An app cannot yet learn that it went to the background (a
-  `ui.lifecycle(msg)` subscription beside `ui.environment(msg)` would carry it); until then a
-  host that must stop an app's timers stops the app and restores it.
 - **Interrupting a running `update`.** `stop` waits for it.
 - **Hot reload on a device**, through the same channel (D7): a development-build feature of the
   shell, later.

@@ -1,0 +1,9 @@
+exit: 0
+--- stdout ---
+lifecycle: {lifecycle: "life"}; a number: the lifecycle's message is a string, not Int
+at start: ["env:dark"], events ["env"]
+lifecycle: ["background", "foreground"]; ticking while hidden: false
+all device checks passed
+--- stderr ---
+a lifecycle report is "foreground" or "background", not "paused"; it was ignored
+a lifecycle report is "foreground" or "background", not Int; it was ignored

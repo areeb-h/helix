@@ -1,0 +1,56 @@
+# The device as an input (ADR 0075): the environment a host gives at start (`Config::environment`)
+# is heard before the first view; `ui.lifecycle(msg)` gives "foreground" or "background" once per
+# change; an app stops its own timer in the background by listing it only while shown; a state
+# that is not one of the two never reaches `update`. Against ui.simulate's fake host, which runs
+# the loop's own rule, on the three engines.
+import std.ui
+
+base = {theme: "light", shown: true, running: true, heard: []}
+
+fn update(m, e) = match e.msg {
+  "env" => {...m, theme: e.value.theme ?? m.theme, heard: m.heard.concat(["env:{e.value.theme ?? "-"}"])},
+  "life" => {...m, shown: e.value == "foreground", heard: m.heard.concat([e.value])},
+  "go" => {...m, running: not m.running},
+  "tick" => m,
+  _ => m,
+}
+
+fn subs(m) = (if m.running and m.shown then [ui.every(50, "tick")] else []).concat([ui.environment("env"), ui.lifecycle("life")])
+fn view(m) = ui.text("{m.theme} {m.heard.join(" ")}")
+spec = {title: "Device", init: base, update: update, view: view, theme: (m) => m.theme, subscriptions: subs}
+ticking = (m) => subs(m).filter((s) => not s.get("every").is_missing()).count() > 0
+
+# The constructors.
+assert_eq([ui.lifecycle("life"), ui.environment("env")], [{lifecycle: "life"}, {environment: "env"}])
+bad = try ui.lifecycle(7)
+assert_eq(bad.ok, false)
+print("lifecycle: {ui.lifecycle("life")}; a number: {bad.error}")
+
+# The environment at start: heard before the first screen, which is already dark.
+a = ui.simulate(spec, [], {environment: {theme: "dark", reduced_motion: false, pointer: "coarse"}})
+assert_eq([a.model.theme, a.events.count(), a.screens.count()], ["dark", 1, 0])
+print("at start: {a.model.heard}, events {a.events.map((e) => e.msg)}")
+# The same report afterwards gives nothing; a change gives it.
+b = ui.simulate(spec, [{environment: {theme: "dark", reduced_motion: false, pointer: "coarse"}}, {environment: {theme: "light"}}], {environment: {theme: "dark", reduced_motion: false, pointer: "coarse"}})
+assert_eq(b.model.heard, ["env:dark", "env:light"])
+
+# The lifecycle: once per change; the timer is listed only while shown.
+c = ui.simulate(spec, [{environment: {lifecycle: "background"}}, {environment: {lifecycle: "background"}}, {msg: "noise"}, {environment: {lifecycle: "foreground"}}])
+assert_eq(c.model.heard, ["background", "foreground"])
+assert_eq([ticking(base), ticking({...base, shown: false}), ticking(c.model)], [true, false, true])
+print("lifecycle: {c.model.heard}; ticking while hidden: {ticking({...base, shown: false})}")
+
+# An app that does not listen hears nothing; its model is untouched.
+deaf = {...spec, subscriptions: (m) => [ui.every(50, "tick")]}
+d = ui.simulate(deaf, [{environment: {lifecycle: "background"}}, {environment: {theme: "dark"}}], {environment: {theme: "dark"}})
+assert_eq([d.model, d.events], [base, []])
+
+# One that starts listening later hears the state it was last told, once.
+late = {...spec, subscriptions: (m) => if m.running then [] else [ui.lifecycle("life")]}
+later = ui.simulate(late, [{environment: {lifecycle: "background"}}, {msg: "go"}, {msg: "noise"}])
+assert_eq(later.model.heard, ["background"])
+
+# A state that is not one of the two is ignored, and said.
+f = ui.simulate(spec, [{environment: {lifecycle: "paused"}}, {environment: {lifecycle: 3}}])
+assert_eq(f.model.heard, [])
+print("all device checks passed")

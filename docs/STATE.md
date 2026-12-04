@@ -120,7 +120,17 @@ carries one has to be cut as `minor` by hand. This cycle is one.
 
 ## In flight for the next release
 
-Nothing yet: everything that was on `main` since v0.15.0 is in v0.16.0. After the tag,
+- **The device for embedding hosts (ADR 0075, 2026-12-04).** `Config::environment` gives an
+  embedded app the device's environment before its first view: an app whose theme follows the
+  device draws its first frame in the device's theme, byte-identical to one whose `init` was
+  already that theme, with no second frame (the Android calculator's theme flash).
+  `ui.lifecycle(msg)` and `Event::lifecycle` give "foreground"/"background"; the runtime
+  pauses nothing, an app lists its timers only while shown. An app that uses neither sends the
+  same frames (the stopwatch fixture is unchanged) at the same per-event cost, but starts
+  1.6–3.1% slower (bench/embed/RESULTS.md 9.8), so it is held. The page script's part (the environment with the subscription, `visibilitychange`) is
+  held back: it changes every first frame's `client` hash (ADR 0075 D8, options listed).
+
+Earlier: everything that was on `main` since v0.15.0 is in v0.16.0. After the tag,
 `scripts/post-release.sh 0.16.0` re-arms the tree and reopens CHANGELOG.md's "Unreleased".
 
 ## What landed in v0.12.0

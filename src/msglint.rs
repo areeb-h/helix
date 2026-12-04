@@ -8,7 +8,7 @@
 //!
 //! - **sent, not handled**: a string literal that reaches a message prop (`click`, `input`,
 //!   `change`, `submit`, … the renderer's hooks, `docs/frames.md`), a subscription
-//!   (`ui.every`, `ui.after`, `ui.environment`) or a host request (`ui.request`, ADR 0071)
+//!   (`ui.every`, `ui.after`, `ui.environment`, `ui.lifecycle`) or a host request (`ui.request`, ADR 0071)
 //!   from the code the app's `view`, `subscriptions` and `requests` reach, when `update` is
 //!   one `match e.msg` whose arms are literals and whose catch-all returns the model
 //!   unchanged (or that has no catch-all at all, so the event fails with "no arm matched").
@@ -471,13 +471,13 @@ impl<'a> An<'a> {
                 {
                     self.sinks.push(Sink { kind: SinkKind::Props, expr: p, here: here.clone() });
                 }
-                // A timer and an environment subscription, where they are made: anywhere in
-                // the program's own code, and in std.ui only by `every` and `environment` —
-                // its runtime copies the timers it was given (`{every, msg: x.msg, …}`), and
-                // those copies send nothing new.
+                // A timer, an environment or lifecycle subscription (ADR 0075), where they are
+                // made: anywhere in the program's own code, and in std.ui only by `every`,
+                // `environment` and `lifecycle` — its runtime copies the timers it was given
+                // (`{every, msg: x.msg, …}`), and those copies send nothing new.
                 let constructor = !self.in_std[here.region]
                     || here.func.is_some_and(|f| {
-                        matches!(crate::module::bare_name(self.funcs[f].name), "every" | "environment" | "request")
+                        matches!(crate::module::bare_name(self.funcs[f].name), "every" | "environment" | "lifecycle" | "request")
                     });
                 if constructor
                     && has("every")
@@ -485,7 +485,7 @@ impl<'a> An<'a> {
                 {
                     self.sinks.push(Sink { kind: SinkKind::Msg, expr: m, here: here.clone() });
                 }
-                if constructor && fields.len() == 1 && fields[0].0 == "environment" {
+                if constructor && fields.len() == 1 && (fields[0].0 == "environment" || fields[0].0 == "lifecycle") {
                     self.sinks.push(Sink { kind: SinkKind::Msg, expr: &fields[0].1, here: here.clone() });
                 }
                 // A host request (ADR 0071): `ui.request(msg, kind, …)` makes `{request: kind,

@@ -7230,6 +7230,79 @@ fn the_environment_is_an_input_the_black_box_records() {
     let _ = std::fs::remove_file(&qs);
 }
 
+/// A page sends the environment it measured WITH its subscription (`GET /events?env=…`, ADR
+/// 0075), so the first frame that subscription is sent already follows it — an app whose theme
+/// follows the device starts in the device's theme, with no frame to correct it — and the pages
+/// already open are sent the change. A query that is not an environment leaves the subscription
+/// as it was. A lifecycle report (`{"environment": {"lifecycle": …}}`) reaches an app that
+/// listens, once per change; a state that is not one of the two is refused (400) and never
+/// reaches `update`. Both are events in the session, and it replays on three engines.
+#[test]
+fn a_subscription_carries_the_environment_and_the_lifecycle_is_an_input() {
+    let dir = std::env::temp_dir().join(format!("helix_subscribed_env_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("follows.helix");
+    std::fs::write(
+        &app,
+        "import std.ui\n\
+         fn update(m, e) = match e.msg { \"env\" => {...m, theme: e.value.get(\"theme\") ?? m.theme}, \"life\" => {...m, life: e.value}, _ => m }\n\
+         ui.app({title: \"F\", init: {theme: \"dark\", life: \"-\"}, update: update, view: (m) => <p>{m.life}</p>, theme: (m) => m.theme,\n\
+           subscriptions: (m) => [ui.environment(\"env\"), ui.lifecycle(\"life\")], port: 18534})\n",
+    )
+    .unwrap();
+    let session = dir.join("s.jsonl");
+    let theme = |f: &str| serde_json::from_str::<serde_json::Value>(f).unwrap()["theme"].as_str().unwrap().to_string();
+    let encode = |t: &str| t.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    let subscribe = |w: &AppWire, query: &str| {
+        let p = w.port;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", p)).expect("the app has stopped");
+        let sub = format!("GET /events{query} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\nAccept: text/event-stream\r\n\r\n", w.cookie);
+        std::io::Write::write_all(&mut s, sub.as_bytes()).unwrap();
+        AppWire::first_event(&mut s, &mut SseBuf::new(true), &w.log)
+    };
+    {
+        let mut w = AppWire::start(&[app.to_str().unwrap()], &[("HELIX_RECORD", session.to_str().unwrap())]);
+        assert_eq!(theme(&w.subscribed()), "dark", "a subscription without an environment: the app's own");
+        // Not an environment: the subscription stands, and nothing changes.
+        assert_eq!(theme(&subscribe(&w, "?env=%7Bnot%20json")), "dark");
+        assert_eq!(theme(&subscribe(&w, "?other=1")), "dark");
+        // A page in a light browser: its first frame is light already.
+        let env = r#"{"safe_area":{"top":0,"right":0,"bottom":0,"left":0},"corner_radius":null,"theme":"light","reduced_motion":false,"reduced_transparency":false,"contrast":"no-preference","pointer":"fine","width":800,"height":600}"#;
+        let first = subscribe(&w, &format!("?env={}", encode(env)));
+        assert_eq!(theme(&first), "light", "{first}");
+        // The page already open is sent the change.
+        let _ = w.probe();
+        let open: Vec<String> = w.frames();
+        assert_eq!(open.last().map(|f| theme(f)).as_deref(), Some("light"), "{open:?}");
+        // The lifecycle: heard once per change.
+        w.post(r#"{"environment":{"lifecycle":"background"}}"#);
+        w.post(r#"{"environment":{"lifecycle":"background"}}"#);
+        let _ = w.probe();
+        let after: Vec<String> = w.frames();
+        assert_eq!(after.len(), 1, "one change, one frame: {after:?}");
+        assert!(after[0].contains("background"), "{after:?}");
+        let p = w.port;
+        let bad = r#"{"environment":{"lifecycle":"asleep"}}"#;
+        let r = w.ask(&format!(
+            "POST /event HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\nOrigin: http://127.0.0.1:{p}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad}",
+            w.cookie,
+            bad.len()
+        ));
+        assert!(r.starts_with("HTTP/1.1 400") && r.contains("a lifecycle report is"), "{r}");
+        assert!(w.probe().contains("background"), "a refused state changes nothing");
+    }
+    let tape = std::fs::read_to_string(&session).unwrap();
+    let events: Vec<serde_json::Value> = tape.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|j: &serde_json::Value| j["kind"] == "event").collect();
+    assert_eq!(events.len(), 2, "the environment and the lifecycle, each once:\n{tape}");
+    assert!(events[0]["event"].to_string().contains(r#"["msg","env"]"#), "{tape}");
+    assert!(events[1]["event"].to_string().contains(r#"["value","background"]"#), "{tape}");
+    let (out, err, code) = run_cmd(&["replay", app.to_str().unwrap(), session.to_str().unwrap(), "--engines"]);
+    assert_eq!(code, Some(0), "out:\n{out}\nerr:\n{err}");
+    assert!(out.contains("replayed 2 events: 2 of 2 screens identical") && out.contains("(3 engines agree)"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Markup's `data-…` attributes are the `data` prop, checked by the same rule when the program
 /// is parsed: a runtime hook is refused with the prop that sets it (`data-click` is an event
 /// wire), and so is a name that is not plain.
@@ -22246,6 +22319,31 @@ fn the_message_lint_counts_what_requests_send() {
     let (out, _, code) = run(&["check", "--lint", "tests/lint/messages_requests_computed.helix"], &[], "");
     assert_eq!(code, Some(0));
     assert!(!out.contains("but nothing sends it") && !out.contains("the view sends `"), "{out}");
+}
+
+/// A lifecycle subscription's message is sent, for the message lint (ADR 0072, 0075), as a
+/// timer's and the environment's are: a misspelt `ui.lifecycle(msg)` is "sent, not handled",
+/// with the arm it is close to, and that arm is "handled, not sent"; `ui.environment`'s message
+/// keeps its arm alive.
+#[test]
+fn the_message_lint_counts_what_the_lifecycle_sends() {
+    let (out, err, code) = run(&["check", "--lint", "tests/lint/messages_lifecycle.helix"], &[], "");
+    assert_eq!(code, Some(0), "a lint never fails the check\n{out}{err}");
+    let found: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("lint ") && (l.contains("the view sends `") || l.contains("but nothing sends it")))
+        .collect();
+    assert_eq!(found.len(), 2, "{out}");
+    assert!(
+        found[0].starts_with("lint tests/lint/messages_lifecycle.helix:11: `update` handles `shown`, but nothing sends it"),
+        "{out}"
+    );
+    assert!(
+        found[1].starts_with("lint tests/lint/messages_lifecycle.helix:19: the view sends `shwon`, but `update` has no arm"),
+        "{out}"
+    );
+    assert!(out.contains("help: did you mean `shown`?"), "{out}");
+    assert!(!out.contains("`env`") && !out.contains("`tick`"), "the environment's and the timer's messages are sent: {out}");
 }
 
 /// ADR 0073's spellings, at the command line: `t.5` is refused exactly as `t[5]` is (same

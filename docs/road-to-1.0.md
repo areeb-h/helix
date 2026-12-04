@@ -29,7 +29,10 @@ The runtime can be stopped, bounded and embedded more than once.
 - **Memory accounting** for the large allocators (strings, arrays, tensors, frames) against a
   per-runtime quota.
 - **An initial environment for hosts** (`Config::environment`): the first frame already knows the
-  device's theme and safe areas. `ui.lifecycle(msg)` for foreground/background.
+  device's theme and safe areas. `ui.lifecycle(msg)` for foreground/background. **Built, held**
+  ([ADR 0075](adr/0075-the-device-environment-and-lifecycle.md)) for embedding hosts: every
+  app's start-up would cost 1.6–3.1% more (std.ui's new code is checked and compiled at every
+  start); the page script's part waits on D8.
 - **Benchmark gate in CI:** `bench/embed` instruction counts (stable to 0.1%) fail CI on a
   regression above a threshold; the language benchmarks re-measured as the new baseline.
 - **Network authority (web plan W1):** host-scoped `net` grants, an SSRF guard checked after DNS
@@ -153,7 +156,7 @@ Helix's side and the Android shell's side of making apps feel native and ship sa
 
 | Item | Where | When |
 |---|---|---|
-| Initial environment before the first frame (no theme flash), `ui.lifecycle` | Helix (`Config::environment`) | v0.17 |
+| Initial environment before the first frame (no theme flash), `ui.lifecycle` ([ADR 0075](adr/0075-the-device-environment-and-lifecycle.md)) | Helix (`Config::environment`, `Event::lifecycle`) | **built, held** (v0.17; its start-up cost, ADR 0075); rust-mobile passes it at start and reports `onStart`/`onStop` |
 | **Host requests** ([ADR 0071](adr/0071-host-requests.md)): camera, notifications, clipboard, share, location, sign-in, as keyed requests derived from the model, with permission outcomes, survival across process death, and permissions generated from the code | Helix (protocol 1.1, capabilities, `ui.simulate`); each kind on Android in rust-mobile | v0.18 (first kinds), then one kind at a time |
 | Shipped bytecode: launch without compiling the app | Helix | v0.18 |
 | Release packages that ask for nothing they do not use: no Internet unless `network` is granted, no session recording, no developer menu, no backup, no renderer choice from intents; a growing version code | rust-mobile (`mobile package --release`) | now |
