@@ -42,8 +42,8 @@ code), each at a `file:line` with a `help:` line:
 
 1. **Sent, not handled.** "the view sends `kye`, but `update` has no arm for it — `update`'s
    `_ => m` drops it without a word", with "did you mean `key`?" when an arm is close. Reported
-   for a string literal that reaches a message from the code the app's `view` and
-   `subscriptions` reach, when `update` is one `match e.msg` whose arms this pass can read and
+   for a string literal that reaches a message from the code the app's `view`,
+   `subscriptions` and `requests` (ADR 0071) reach, when `update` is one `match e.msg` whose arms this pass can read and
    whose catch-all returns the model unchanged (or there is no catch-all, and the event fails
    with "no arm matched").
 2. **Handled, not sent.** "`update` handles `clear`, but nothing sends it". Reported for a
@@ -89,8 +89,9 @@ references. A sender in a library function nobody calls sends nothing.
 
 The requirement is no false positives, so each finding needs proof:
 
-- **Sent, not handled** needs a literal from the app's own view or subscriptions (a second app
-  in the same program is not this one's), at an event prop or a timer (not merely any prop), and
+- **Sent, not handled** needs a literal from the app's own view, subscriptions or host
+  requests (ADR 0071; a second app in the same program is not this one's), at an event prop, a
+  timer or a `ui.request`'s message (not merely any prop), and
   an `update` whose every arm it can read: string literals and or-patterns of them, a guard of
   the one form `x if x.starts_with("lit")` (it handles what starts with `lit`), and a catch-all.
   Any other pattern or guard, or a catch-all that does anything but return the model

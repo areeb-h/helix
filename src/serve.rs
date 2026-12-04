@@ -1239,9 +1239,31 @@ pub fn poll_request(handle: &Rc<NetHandle>, line: usize, col: usize) -> Result<V
 /// `conn.is_open()` — whether a cooperative-event-loop connection is still open (the peer
 /// hasn't closed and it hasn't been dropped). The loop keeps open connections and discards
 /// closed ones.
+///
+/// A STREAMING connection (`sse`) is never read, so a peer that went away showed only when a
+/// write to it failed — which, for an idle app, may be never. Asked, it is probed: a
+/// non-blocking peek (its socket is non-blocking) that reads the end of the stream, or fails,
+/// means the peer is gone. Nothing is consumed. This is how a host request (ADR 0071) learns
+/// that every page that took it has closed.
 pub fn is_open(handle: &Rc<NetHandle>, line: usize, col: usize) -> Result<Value, HelixError> {
     match &**handle {
-        NetHandle::Conn { open, .. } => Ok(Value::Bool(open.get())),
+        NetHandle::Conn { open, stream, stream_mode, .. } => {
+            // `try_borrow`: a socket another call holds is simply not probed this time.
+            if open.get()
+                && stream_mode.get() != Streaming::No
+                && let Ok(held) = stream.try_borrow()
+                && let Some(s) = held.as_ref()
+            {
+                let mut b = [0u8; 1];
+                match s.peek(&mut b) {
+                    Ok(0) => open.set(false),
+                    Ok(_) => {}
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+                    Err(_) => open.set(false),
+                }
+            }
+            Ok(Value::Bool(open.get()))
+        }
         NetHandle::LocalConn(c) => Ok(Value::Bool(c.open.get())),
         _ => Err(HelixError::new("`is_open` works on a connection", line, col)),
     }
@@ -1675,7 +1697,7 @@ pub fn send(handle: &Rc<NetHandle>, value: &Value, line: usize, col: usize) -> R
                 v => v.to_string(),
             },
         };
-        let alive = c.link.push(&text);
+        let alive = c.link.push(&text).map_err(|why| HelixError::new(why, line, col))?;
         if !alive {
             c.open.set(false);
         }

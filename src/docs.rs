@@ -1216,6 +1216,22 @@ pub static BUILTIN_DOCS: &[DocEntry] = &[
         notes: "ADR 0069 D3: how `ui.app` runs inside a host that links Helix as a library (`helix::embed`), as `app_window` is how it runs in a window. `link` is a listener answering the same verbs as `listen`'s (`accept_poll`, `wait`, and on a connection `poll_request`, `respond`, `sse`, `send`), fed by the host's renderer through a channel in the same process, so the app OPENS NO PORT and needs no `net` authority to show its own screen; each request carries `transport: \"host\"`. `model` is the model the host asked to restore (JSON text, from `App::model`), or missing. Given once: a second call answers missing. Missing in every program the `helix` command line runs. Keywords: embed, host, mobile, android, ios, library, in-process, no port, app.",
     },
     DocEntry {
+        name: "request_granted",
+        sig: "request_granted(family)",
+        doc: "Whether this app may request a device family (camera, share, …) of its host: the authority in force.",
+        example: "request_granted(\"share\")",
+        example_out: "true",
+        notes: "ADR 0071 D4. Apps do not call this; `ui.app` does, before a host request leaves: a request whose family is not granted is answered `{status: \"refused\"}` and never reaches the host or the page. The families are camera, photos, location, notifications, clipboard, contacts, biometric, sign_in, share and haptics. With no capability gate (no `HELIX_CAP`, no `[capabilities]`) every family is granted; under one, a family is granted by `camera = \"on\"` in `[capabilities]`, `HELIX_ALLOW_CAMERA=on`, or `helix::embed::Grants::none().camera()` in a host. A name that is not a family is an error. Keywords: request, host, device, capability, permission, grant, camera, share, clipboard, notifications.",
+    },
+    DocEntry {
+        name: "request_kind",
+        sig: "request_kind(name)",
+        doc: "A kind of host request's `{family, secret}` — the device family it needs and whether its result is secret — or missing for a name that is no kind.",
+        example: "request_kind(\"camera.take\")",
+        example_out: "{family: \"camera\", secret: false}",
+        notes: "ADR 0071. Apps do not call this; `ui.request` does, to refuse a kind Helix does not know, and the loop, to know a kind's family (answered `refused` unless granted, see `request_granted`) and whether its result is redacted from a recorded session (D6). `family` is missing for a kind that needs none (`settings.open_app`, `permission.status`). The kinds and what each takes and answers are in docs/frames.md, \"Requests\". Keywords: request, host, device, kind, capability, camera, share, clipboard, secret.",
+    },
+    DocEntry {
         name: "session_tape",
         sig: "session_tape(op, value?)",
         doc: "The black box's controls, used by `std.ui` to record and replay an app session.",
@@ -4035,7 +4051,7 @@ pub static METHOD_DOCS: &[(&str, DocEntry)] = &[
             doc: "Writes one SSE event without blocking; false means the client left or fell behind.",
             example: "conn.send(update.to_json())",
             example_out: "",
-            notes: " It sends the next piece of WHATEVER YOU STARTED: an SSE event after `sse()`, a body chunk after `stream()`. One verb, because the difference is framing and framing is the connection's business — and `write` was unavailable anyway, being already a builtin. An empty piece is skipped rather than sent, because in chunked encoding a zero-length chunk is the terminator.",
+            notes: " It sends the next piece of WHATEVER YOU STARTED: an SSE event after `sse()`, a body chunk after `stream()`. One verb, because the difference is framing and framing is the connection's business — and `write` was unavailable anyway, being already a builtin. An empty piece is skipped rather than sent, because in chunked encoding a zero-length chunk is the terminator. On a window's or a host's link, a frame carrying host requests the app is not granted (ADR 0071) is refused with an error and never delivered.",
         },
     ),
     (

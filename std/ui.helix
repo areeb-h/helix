@@ -950,6 +950,277 @@ fn sleep_ms(timers0, t, transport = "") = do {
   if timers.count() == 0 then cap else clamp(round((timers.map((x) => x.due).min() - t) * 1000.0), 0, cap)
 }
 
+# --- Host requests (ADR 0071). -------------------------------------------------------------
+#
+# An app reaches the device — the share sheet, the clipboard, a notification, the camera — by
+# listing REQUESTS as a function of its model, as it lists its timers: `requests: (m) => if
+# m.sharing then [ui.request("shared", "share", {text: m.note})] else []`. After every round that
+# changed the model the runtime compares the list with the last one, by key (D1):
+#
+#   - a key that appears is sent to the host ONCE (the next frame's `requests.add`), and is in
+#     flight until its result arrives;
+#   - a key that goes while in flight is cancelled (`requests.cancel`); a late result for it is
+#     dropped, and said on the app's error stream;
+#   - a key that stays is left alone: re-rendering, re-running `requests` or another event never
+#     sends it again, and one that was answered is not sent again while it is still listed.
+#
+# The answer is an ordinary event, `{msg, value: {status, …}, key}` (D2), so `update` stays pure
+# and a recorded session replays it. A kind whose device family the app is not granted (D4:
+# `[capabilities]`, `HELIX_ALLOW_<FAMILY>`, an embedding host's `Grants`) is answered
+# `{status: "refused"}` here and never reaches the host; arguments over REQUEST_ARGS_MAX
+# characters of JSON are answered `{status: "error"}` here too; an answer over
+# REQUEST_RESULT_MAX is replaced by one. The kinds, their arguments and their results are in
+# docs/frames.md, "Requests".
+
+# The most a request's arguments, and a host's answer, may carry: characters of JSON (D6). A
+# photo or a file comes back as a path in the app's own storage, never as bytes.
+REQUEST_ARGS_MAX = 16384
+REQUEST_RESULT_MAX = 65536
+# The longest key: a key is a name, not a payload.
+REQUEST_KEY_MAX = 128
+# How often, in one round, the runtime answers requests itself (`refused`, too large) and asks
+# the model again: an app that asks once more after each such answer stops here.
+REQUEST_PASSES = 8
+REQUEST_STATUSES = ["ok", "cancelled", "denied", "blocked", "refused", "unsupported", "error"]
+
+# One request: `msg` is the message its answer comes back as, `kind` what it asks for
+# (`"share"`, `"clipboard.write"`, `"notify.local"`, `"camera.take"`; docs/frames.md lists
+# them), `args` a record of what it needs (`{text: "…"}`), and `key` the name that makes it ONE
+# request across rounds — `msg` unless given. A one-shot (a haptic, a copy) takes a fresh key
+# each time: `ui.request("buzzed", "haptic", {style: "light"}, "buzz-{m.n}")`.
+export fn request(msg, kind, args = missing, key = missing) = if type_of(msg) != "String" then raise("a request's message is a string, not {type_of(msg)}", "`ui.request(\"shared\", \"share\", {{text: m.note}})`") else if type_of(kind) != "String" or request_kind(kind).is_missing() then raise("{if type_of(kind) == "String" then kind.to_json() else type_of(kind)} is not a kind of host request", "the kinds are share, clipboard.read, clipboard.write, haptic, open_url, notify.local, notify.cancel, settings.open_app, permission.status, camera.take, photos.pick, location.current, biometric.verify, sign_in.browser and push.token (docs/frames.md, \"Requests\")") else if not (args.is_missing() or type_of(args) == "Record" or type_of(args) == "Dict") then raise("a request's arguments are a record, not {type_of(args)}", "`ui.request(\"shared\", \"share\", {{text: \"hello\"}})`") else if not (key.is_missing() or (type_of(key) == "String" and key.count() > 0 and key.count() <= REQUEST_KEY_MAX)) then raise("a request's key is a string of 1 to {REQUEST_KEY_MAX} characters", "`ui.request(\"buzzed\", \"haptic\", {{}}, \"buzz-{{m.n}}\")`") else {request: kind, msg: msg, args: args ?? {}, key: key ?? msg}
+
+fn request_ok(x) = type_of(x) == "Record" and type_of(x.get("request")) == "String" and type_of(x.get("msg")) == "String" and type_of(x.get("key")) == "String" and not request_kind(x.request).is_missing()
+
+# The requests a model asks for, each key once, or `missing` when `requests` fails or returns
+# something else (said on the error stream): the requests in flight are then left as they are,
+# not cancelled because of a bug.
+fn requests_of(spec, model) = if spec.get("requests").is_missing() then [] else do {
+  s = try (spec.requests)(model)
+  if s.ok and type_of(s.value) == "Array" then do {
+    rs = s.value.filter(request_ok)
+    keys = rs.map((r) => r.key)
+    twice = keys.filter((k) => keys.filter((j) => j == k).count() > 1).unique()
+    logged = if twice.count() == 0 then false else elog("requests: {twice.map((k) => k.to_json()).join(", ")} {if twice.count() == 1 then "is" else "are"} the key of more than one request; the first is kept")
+    if twice.count() == 0 then rs else rs.filter((r) => rs.filter((q) => q.key == r.key)[0] == r)
+  } else do {
+    logged = elog(if s.ok then "requests returned {type_of(s.value)}, not a list of `ui.request(…)`; the requests are left as they were" else "requests failed: {s.error}; the requests are left as they were")
+    missing
+  }
+}
+
+# The keyed comparison (D1). `state` is key -> {msg, kind, flight}: every key the model listed
+# last, and every key still in flight. Answers the next state, the requests to send, and the
+# keys to cancel. An entry that was answered (`flight: false`) stays while it is listed, so it is
+# not sent again; one the model stops listing goes, so listing it again asks again.
+fn request_diff(state, wanted) = do {
+  keys = wanted.map((w) => w.key)
+  {
+    state: wanted.reduce(dict(), (d, w) => do {
+      old = state.get(w.key)
+      d.insert(w.key, if old.is_missing() then {msg: w.msg, kind: w.request, flight: true, takers: []} else {...old, msg: w.msg})
+    }),
+    add: wanted.filter((w) => state.get(w.key).is_missing()),
+    cancel: state.keys().filter((k) => state.get(k).flight and not keys.contains(k)),
+  }
+}
+
+# The answer the runtime gives a new request itself, or `missing` when it goes to the host: a
+# family the app is not granted is `refused` (D4), arguments over the cap are an `error` (D6).
+fn request_here(w, granted) = do {
+  family = request_kind(w.request).family
+  size = w.args.to_json().count()
+  if not family.is_missing() and not granted(family) then {status: "refused", error: "this app is not granted the `{family}` family, which `{w.request}` needs"} else if size > REQUEST_ARGS_MAX then {status: "error", error: "the request's arguments are {size} characters of JSON, over the {REQUEST_ARGS_MAX} a request may carry"} else missing
+}
+
+# What goes to the host this round: requests to send and keys to cancel. A key sent and then
+# cancelled before anything carried it is neither; the host applies `cancel` before `add`.
+fn out_add(out, adds) = {add: out.add.concat(adds), cancel: out.cancel}
+fn out_cancel(out, keys) = {add: out.add.filter((a) => not keys.contains(a.key)), cancel: out.cancel.concat(keys.filter((k) => not out.add.any((a) => a.key == k)))}
+NO_REQUESTS = {add: [], cancel: []}
+
+# One round's requests: the model's list compared with the last, the new ones sent or answered
+# here, the ones that went cancelled. An answer given here is an event, stepped at once with
+# `upd`, and the list is asked again, so the screen drawn after the round already shows it.
+# Answers {model, rq, out, given} — `given` the events stepped.
+fn asked(spec, model, rq, out, granted, upd, passes, given = []) = do {
+  wanted = requests_of(spec, model)
+  if wanted.is_missing() then {model: model, rq: rq, out: out, given: given} else do {
+    d = request_diff(rq, wanted)
+    here = d.add.map((w) => {w: w, answer: request_here(w, granted)})
+    sent = here.filter((h) => h.answer.is_missing()).map((h) => {key: h.w.key, kind: h.w.request, args: h.w.args})
+    out1 = out_add(out_cancel(out, d.cancel), sent)
+    done = here.filter((h) => not h.answer.is_missing())
+    if done.count() == 0 then {model: model, rq: d.state, out: out1, given: given} else do {
+      rq1 = done.reduce(d.state, (s, h) => s.insert(h.w.key, {...s.get(h.w.key), flight: false}))
+      evs = done.map((h) => {msg: h.w.msg, value: h.answer, key: h.w.key})
+      m1 = evs.reduce(model, (m, ev) => upd(m, ev))
+      if passes > 1 then asked(spec, m1, rq1, out1, granted, upd, passes - 1, given.concat(evs)) else do {
+        logged = elog("requests: the app asked again after each of {REQUEST_PASSES} answers in one round; what it asks now waits for its next change")
+        {model: m1, rq: rq1, out: out1, given: given.concat(evs)}
+      }
+    }
+  }
+}
+
+# A host's answer to a request (D2), as the event body `{request: key, result}`: the result
+# when it is one — a record whose `status` is one of REQUEST_STATUSES, within the cap — and
+# otherwise an `error` that says why.
+fn request_result(r, size) = if size > REQUEST_RESULT_MAX then {status: "error", error: "the host's answer is {size} characters of JSON, over the {REQUEST_RESULT_MAX} a result may carry"} else if (type_of(r) == "Record" or type_of(r) == "Dict") and type_of(r.get("status")) == "String" and REQUEST_STATUSES.contains(r.get("status")) then r else {status: "error", error: "the host answered {(try r.to_json()).value ?? type_of(r)}, which is not a result: a record whose `status` is {REQUEST_STATUSES.join(", ")}"}
+
+# Take an answer: `{ok: true, rq, event, taped}` when its key is in flight — `event` is what
+# `update` gets, `taped` what a recording keeps (a secret kind's value redacted, D6) — and
+# `{ok: false, why}` when it is not (unknown, cancelled, answered already).
+fn request_taken(rq, body, size) = do {
+  key = body.get("request")
+  held = if type_of(key) == "String" then rq.get(key) else missing
+  if held.is_missing() or not held.flight then {ok: false, why: "a result for the request {(try key.to_json()).value ?? "?"}, which is not in flight (never asked, cancelled, or answered already); dropped"} else do {
+    result = request_result(body.get("result"), size)
+    ev = {msg: held.msg, value: result, key: key}
+    {ok: true, rq: rq.insert(key, {...held, flight: false}), event: ev, taped: if request_kind(held.kind).secret then {...ev, value: {status: result.status, redacted: key}} else missing}
+  }
+}
+
+# The requests an app starts with: what its first model asks for, less what the host says it
+# already sent (`in_flight`, D3: kept in flight, not sent again) — and those of the host's that
+# the model no longer asks for are cancelled, and said.
+fn requests_begun(spec, model, rq0, in_flight, granted, upd) = do {
+  wanted = requests_of(spec, model) ?? []
+  keys = wanted.map((w) => w.key)
+  kept = in_flight.filter((k) => type_of(k) == "String")
+  gone = kept.filter((k) => not keys.contains(k))
+  logged = if gone.count() == 0 then false else elog("requests: the restored model no longer asks for {gone.map((k) => k.to_json()).join(", ")}, which the host had in flight; cancelled")
+  rq = wanted.filter((w) => kept.contains(w.key)).reduce(rq0, (d, w) => d.insert(w.key, {msg: w.msg, kind: w.request, flight: true, takers: []}))
+  asked(spec, model, rq, {add: [], cancel: gone}, granted, upd, REQUEST_PASSES)
+}
+
+# The runtime's own grant check: the authority in force (ADR 0021, D4).
+fn granted_here(family) = request_granted(family)
+
+# What waits to go to the host, or `missing` when nothing does.
+fn requests_pending(out) = if out.add.count() == 0 and out.cancel.count() == 0 then missing else out
+
+# The answers of a round whose view failed (ADR 0071): that round's events were undone, the
+# answers with them, and the requests went back in flight; they are taken again at the start of
+# the next round, before its own events, so `update` gets each exactly once. Not taped again:
+# the recording holds them from the round they arrived in.
+fn requests_redone(spec, rt, model) = do {
+  base = {model: model, rt: rt, keep: [], streams: [], changed: false, acks: [], resubscribed: false}
+  redo = rt.get("redo") ?? []
+  if redo.count() == 0 then base else do {
+    s = redo.reduce({model: model, rq: rt.rq, done: []}, (a, r) => do {
+      t = request_taken(a.rq, r.body, r.size)
+      if t.ok then {model: step_untaped(spec, a.model, t.event), rq: t.rq, done: a.done.concat([r])} else a
+    })
+    {...base, model: s.model, rt: {...rt, rq: s.rq, redo: [], redone: s.done}, changed: true}
+  }
+}
+
+# One event through `update` without the tape: an answer given again after an undone round.
+fn step_untaped(spec, model, ev) = do {
+  next = try (spec.update)(model, ev)
+  if next.ok then next.value else do {
+    logged = elog("update failed on {ev.to_json()}: {next.error}")
+    model
+  }
+}
+
+# A request is in flight until a renderer that took it answers. When every renderer that took
+# one has gone (a page reloaded, a tab closed) it never will: the app is told, with an `error`,
+# so it can ask again from an action of the person's. Never sent again by itself — a
+# notification must not fire twice. An embedding host keeps its requests across its own
+# renderer's recreation and the process (D3), so its link's are never lost.
+REQUEST_LOST = "the page that took this request closed before answering"
+fn requests_lost(spec, st) = if (st.rt.get("transport") ?? "") == "host" then st else do {
+  rq = st.rt.rq
+  gone = rq.keys().filter((k) => do {
+    e = rq.get(k)
+    e.flight and e.takers.count() > 0 and not e.takers.any((s) => s.is_open())
+  })
+  if gone.count() == 0 then st else do {
+    evs = gone.map((k) => {msg: rq.get(k).msg, value: {status: "error", error: REQUEST_LOST}, key: k})
+    rq1 = gone.reduce(rq, (d, k) => d.insert(k, {...d.get(k), flight: false, takers: []}))
+    {...st, model: evs.reduce(st.model, (m, ev) => step(spec, m, ev)), rt: {...st.rt, rq: rq1}, changed: true}
+  }
+}
+
+# The requests after a round's frames: who took what was sent (`takers`, the subscribers whose
+# frame carried it), what still waits for a subscriber, and — when the round's view failed —
+# the state the round found and the answers to give again.
+fn requests_after(rt0, rt2, ask, waiting, drawn, took) = do {
+  rq = if ask.is_missing() then rt2.rq else if drawn then ask.rq else rt0.rq
+  sent = not waiting.is_missing() and took.count() > 0
+  rq1 = if not sent then rq else waiting.add.reduce(rq, (d, a) => if d.get(a.key).is_missing() then d else d.insert(a.key, {...d.get(a.key), takers: took}))
+  {...rt2, rq: rq1, rq_out: if sent then missing else if waiting.is_missing() then rt2.rq_out else waiting, took: [], redone: [], redo: if drawn then [] else (rt2.get("redone") ?? []).concat(rt2.get("took") ?? [])}
+}
+
+# The loop's start: what the first model asks for (with the keys the host already sent, D3),
+# for an app that has requests. `out` waits for the first frame a subscriber is sent.
+fn begin_asking(spec, init, in_flight) = if spec.get("requests").is_missing() then {model: init, rq: dict(), out: missing} else do {
+  b = requests_begun(spec, init, dict(), in_flight, granted_here, (m, ev) => step(spec, m, ev))
+  {model: b.model, rq: b.rq, out: requests_pending(b.out)}
+}
+
+# --- Testing requests: a fake host (D7). -------------------------------------------------------
+#
+# `ui.simulate(spec, events, fakes)` runs an app's loop with a fake host, on every engine, and
+# answers what happened: `{model, screens, sent, cancelled, dropped, events, in_flight}`.
+#
+#   - `events` are what the person (or the host) did: ordinary events, and host answers as the
+#     host sends them, `{request: key, result: {status, …}}`;
+#   - `fakes.requests` answers what is sent: key (or message) -> a result, or a function of the
+#     request's arguments returning one. Each is delivered at once, as its own round, before the
+#     next event; a request with no fake stays in flight until an event answers it;
+#   - `fakes.grants` lists the families the app is granted (all, when absent): a request outside
+#     them is answered `refused` and never sent;
+#   - `fakes.in_flight` lists the keys a restarted host already sent (D3): start from a kept
+#     model (`{...spec, init: kept}`) and they are not sent again.
+#
+# `screens` are the HTML after each round, as `ui.replay` gives them; `sent` is every request in
+# the order it was sent (`{key, kind, args}`), `cancelled` every key cancelled, `dropped` every
+# answer whose key was not in flight, `events` what `update` got, and `in_flight` the keys still
+# waiting at the end. Answers given by the runtime itself (refused, too large) are in `events`
+# and never in `sent`.
+export fn simulate(spec, events, fakes = {}) = do {
+  grants = fakes.get("grants")
+  granted = (f) => grants.is_missing() or grants.contains(f)
+  upd = (m, ev) => (spec.update)(m, ev)
+  b = requests_begun(spec, spec.init, dict(), fakes.get("in_flight") ?? [], granted, upd)
+  st0 = sim_host({model: b.model, rq: b.rq, queue: [], screens: [], sent: [], cancelled: [], dropped: [], events: b.given}, b.out, fakes.get("requests") ?? {})
+  st1 = sim_drain(spec, st0, fakes, granted, upd, 1000)
+  st = events.reduce(st1, (s, ev) => sim_drain(spec, sim_round(spec, s, ev, fakes, granted, upd), fakes, granted, upd, 1000))
+  {model: st.model, screens: st.screens, sent: st.sent, cancelled: st.cancelled, dropped: st.dropped, events: st.events, in_flight: st.rq.keys().filter((k) => st.rq.get(k).flight)}
+}
+
+# One round of the simulated loop: the event (an answer, or what the person did), the requests,
+# the screen, and the fake host's turn.
+fn sim_round(spec, st, ev, fakes, granted, upd) = do {
+  answer = type_of(ev) == "Record" and not ev.get("request").is_missing()
+  t = if answer then request_taken(st.rq, ev, ((try ev.to_json()).value ?? "").count()) else missing
+  st1 = if not answer then {...st, model: upd(st.model, ev), events: st.events.concat([ev])} else if t.ok then {...st, model: upd(st.model, t.event), rq: t.rq, events: st.events.concat([t.event])} else {...st, dropped: st.dropped.concat([ev.request])}
+  a = asked(spec, st1.model, st1.rq, NO_REQUESTS, granted, upd, REQUEST_PASSES)
+  st2 = {...st1, model: a.model, rq: a.rq, events: st1.events.concat(a.given), screens: st1.screens.concat([render((spec.view)(a.model))])}
+  sim_host(st2, a.out, fakes.get("requests") ?? {})
+}
+
+# The fake host takes a round's requests: cancels are noted, sends are noted and, where a fake
+# answers, the answer waits to be delivered.
+fn sim_host(st, out, answers) = do {
+  fake = (a) => do {
+    f = answers.get(a.key)
+    g = if f.is_missing() then answers.get(st.rq.get(a.key).msg) else f
+    if type_of(g) == "Function" then g(a.args) else g
+  }
+  replies = out.add.map((a) => {a: a, r: fake(a)}).filter((x) => not x.r.is_missing()).map((x) => {request: x.a.key, result: x.r})
+  {...st, sent: st.sent.concat(out.add), cancelled: st.cancelled.concat(out.cancel), queue: st.queue.concat(replies)}
+}
+
+# Deliver the fake host's waiting answers, each its own round, before the next event.
+fn sim_drain(spec, st, fakes, granted, upd, budget) = if st.queue.count() == 0 then st else if budget <= 0 then raise("ui.simulate: the fakes kept answering requests that asked for more, 1000 rounds without an end", "a fake that answers a request whose answer asks again with a new key loops; give that one no fake") else do {
+  ev = st.queue[0]
+  sim_drain(spec, sim_round(spec, {...st, queue: st.queue.drop(1)}, ev, fakes, granted, upd), fakes, granted, upd, budget - 1)
+}
+
 # --- Motion. -----------------------------------------------------------------------------
 
 # A damped spring, solved HERE and handed to the compositor as a CSS `linear()` easing curve:
@@ -3054,7 +3325,13 @@ CLIENT = """
   // paint per display refresh, never several per refresh.
   function receive(text) {
     if (stopped) return;
-    pending.push(JSON.parse(text));
+    const d = JSON.parse(text);
+    // Host requests (ADR 0071) are acted on as the frame ARRIVES, not at the next animation
+    // frame: one that a click caused is carried out while that click's activation lasts, which
+    // a browser asks of the share sheet, the clipboard and a notification's prompt. Only from a
+    // frame this page reads, from its own runtime.
+    if (d.requests && d.v === FRAME_V && !(d.client && d.client !== built)) asked(d.requests);
+    pending.push(d);
     if (document.hidden) drain();
     else if (!scheduled) { scheduled = true; requestAnimationFrame(drain); }
   }
@@ -3089,6 +3366,95 @@ CLIENT = """
     if (continuous && last && last.continuous && last.ev.msg === ev.msg) { last.ev = ev; return; }
     queue.push({ ev, continuous });
     flush();
+  }
+  // --- Host requests (ADR 0071 D8): what a browser can do for the app. Each request is carried
+  // out once and answered as an event, `{request: key, result: {status, …}}`, through the same
+  // queue as every other event (same origin, the session's cookie). A cancelled one is never
+  // answered. What a browser cannot do is `unsupported`; a browser's refusal is `denied`, or
+  // `blocked` where it will not ask again (a notification permission the person refused).
+  const asking = new Set();
+  const notes = new Map();
+  const NO = { status: 'unsupported' };
+  const STATE = { granted: 'granted', denied: 'blocked', prompt: 'undetermined', default: 'undetermined' };
+  const failed = (e) => (e && e.name === 'AbortError' ? { status: 'cancelled' } : e && e.name === 'NotAllowedError' ? { status: 'denied' } : { status: 'error', error: String((e && e.message) || e) });
+  const text = (v) => (v == null ? undefined : String(v));
+  // A link the page will open: the web's own schemes, never script or data.
+  const linkOf = (u) => { try { const x = new URL(String(u), location.href); return ['http:', 'https:', 'mailto:', 'tel:'].includes(x.protocol) ? x.href : null; } catch (_) { return null; } };
+  function perform(kind, a) {
+    switch (kind) {
+      case 'clipboard.write':
+        return navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(String(a.text ?? '')).then(() => ({ status: 'ok' })) : NO;
+      case 'clipboard.read':
+        return navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText().then((t) => ({ status: 'ok', value: { text: t } })) : NO;
+      case 'share': {
+        const data = {};
+        for (const f of ['title', 'text', 'url']) if (a[f] != null) data[f] = String(a[f]);
+        if (!navigator.share || (navigator.canShare && !navigator.canShare(data))) return NO;
+        return navigator.share(data).then(() => ({ status: 'ok' }));
+      }
+      case 'open_url': {
+        const u = linkOf(a.url);
+        if (!u) return { status: 'error', error: 'open_url opens an http, https, mailto or tel link' };
+        // The app's own window opens no other window (ADR 0063).
+        if (LOCAL) return NO;
+        window.open(u, '_blank', 'noopener,noreferrer');
+        return { status: 'ok' };
+      }
+      case 'notify.local': {
+        if (typeof Notification === 'undefined') return NO;
+        const show = () => { const n = new Notification(String(a.title ?? ''), { body: text(a.body), tag: text(a.tag) }); if (a.tag != null) notes.set(String(a.tag), n); return { status: 'ok' }; };
+        if (Notification.permission === 'granted') return show();
+        if (Notification.permission === 'denied') return { status: 'blocked' };
+        return Promise.resolve(Notification.requestPermission()).then((p) => (p === 'granted' ? show() : p === 'denied' ? { status: 'blocked' } : { status: 'denied' }));
+      }
+      case 'notify.cancel': {
+        if (typeof Notification === 'undefined') return NO;
+        const n = notes.get(String(a.tag));
+        if (n) { n.close(); notes.delete(String(a.tag)); }
+        return { status: 'ok' };
+      }
+      case 'haptic': {
+        if (typeof navigator.vibrate !== 'function') return NO;
+        const ms = Number.isFinite(a.ms) ? Math.max(1, Math.min(1000, a.ms)) : ({ light: 10, medium: 20, heavy: 40 })[a.style] || 15;
+        return navigator.vibrate(ms) ? { status: 'ok' } : { status: 'denied' };
+      }
+      case 'location.current': {
+        if (!navigator.geolocation) return NO;
+        const opts = { enableHighAccuracy: a.high_accuracy === true, maximumAge: 0, timeout: Number.isFinite(a.timeout_ms) && a.timeout_ms > 0 ? a.timeout_ms : 30000 };
+        return new Promise((done) => navigator.geolocation.getCurrentPosition(
+          (p) => done({ status: 'ok', value: { latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: p.coords.accuracy } }),
+          (e) => {
+            if (e.code === 3) return done({ status: 'error', error: 'the position did not come within ' + opts.timeout + ' ms' });
+            if (e.code !== 1) return done({ status: 'error', error: String(e.message || 'the position is unavailable') });
+            // Refused: for good when the browser now says so without asking, else this time.
+            const q = navigator.permissions && navigator.permissions.query ? navigator.permissions.query({ name: 'geolocation' }) : Promise.reject(new Error());
+            q.then((s) => done({ status: s.state === 'denied' ? 'blocked' : 'denied' }), () => done({ status: 'denied' }));
+          },
+          opts));
+      }
+      case 'permission.status': {
+        const f = String(a.kind ?? '');
+        if (f === 'share' || f === 'haptics') return { status: 'ok', value: 'granted' };
+        if (f === 'notifications') return typeof Notification === 'undefined' ? NO : { status: 'ok', value: STATE[Notification.permission] || 'undetermined' };
+        const name = ({ camera: 'camera', location: 'geolocation', clipboard: 'clipboard-read' })[f];
+        if (!name || !navigator.permissions || !navigator.permissions.query) return NO;
+        return navigator.permissions.query({ name }).then((s) => ({ status: 'ok', value: STATE[s.state] || 'undetermined' }), () => NO);
+      }
+      default:
+        return NO;
+    }
+  }
+  function asked(r) {
+    for (const k of Array.isArray(r.cancel) ? r.cancel : []) asking.delete(k);
+    for (const q of Array.isArray(r.add) ? r.add : []) {
+      if (!q || typeof q.key !== 'string' || asking.has(q.key)) continue;
+      const key = q.key;
+      asking.add(key);
+      const done = (result) => { if (asking.delete(key)) post({ request: key, result }, false); };
+      let p;
+      try { p = Promise.resolve(perform(String(q.kind), q.args && typeof q.args === 'object' ? q.args : {})); } catch (e) { p = Promise.resolve(failed(e)); }
+      p.then(done, (e) => done(failed(e)));
+    }
   }
   // A number field that is empty (or half-typed, like `1e`) sends null — `missing` in Helix —
   // never the 0 that `Number('')` would make of it.
@@ -3831,6 +4197,17 @@ fn route(spec, st, c, req) = match "{req.method} {req.path}" {
       # A report of the environment (`ui.environment`): kept, and given to `update` if it listens.
       sent = c.respond({status: 204, text: ""})
       environment_due(spec, {...st, rt: {...st.rt, env: environment_record(ev.environment)}, keep: st.keep.concat([c])})
+    } else if st.rt.asks and not ev.get("request").is_missing() then do {
+      # The host's answer to a request (ADR 0071), read only by an app that has requests: the
+      # event its message names, when its key is in flight; dropped, and said, when it is not.
+      # It is kept for the round (`took`), so a round whose view fails gives it again.
+      sent = c.respond({status: 204, text: ""})
+      size = req.body.count()
+      t = request_taken(st.rt.rq, ev, size)
+      if not t.ok then do {
+        logged = elog(t.why)
+        {...st, keep: st.keep.concat([c])}
+      } else environment_due(spec, {...st, model: step_kept(spec, st.model, t.event, t.taped), rt: {...st.rt, rq: t.rq, took: (st.rt.get("took") ?? []).concat([{body: ev, size: size}])}, keep: st.keep.concat([c]), changed: true})
     } else do {
       sent = c.respond({status: 204, text: ""})
       environment_due(spec, {...st, model: step(spec, st.model, ev), keep: st.keep.concat([c]), changed: true, acks: st.acks.concat(ack_of(ev))})
@@ -3855,6 +4232,19 @@ fn step(spec, model, ev) = do {
   began = if taping then session_tape("begin") else ()
   next = try (spec.update)(model, ev)
   taped = if taping then session_tape("event", {event: ev, error: if next.ok then missing else "{next.error}"}) else ()
+  if next.ok then next.value else do {
+    logged = elog("update failed on {ev.to_json()}: {next.error}")
+    model
+  }
+}
+
+# `step` for a host's answer (ADR 0071 D6): a recording keeps `kept`, the answer with a secret
+# kind's value redacted, in place of the event `update` got.
+fn step_kept(spec, model, ev, kept) = do {
+  taping = TAPE == "record"
+  began = if taping then session_tape("begin") else ()
+  next = try (spec.update)(model, ev)
+  taped = if taping then session_tape("event", {event: kept ?? ev, error: if next.ok then missing else "{next.error}"}) else ()
   if next.ok then next.value else do {
     logged = elog("update failed on {ev.to_json()}: {next.error}")
     model
@@ -4086,7 +4476,8 @@ fn replay_session(spec) = do {
     match e.kind {
       "event" => do {
         played = session_tape("play", i)
-        r = try (spec.update)(st.model, e.event)
+        ev = unredacted(e.event, options.get("fixtures"), st.events + 1)
+        r = try (spec.update)(st.model, ev)
         clean = session_tape("done")
         n = st.events + 1
         was = e.get("error")
@@ -4130,6 +4521,19 @@ fn replay_session(spec) = do {
   # changing std.ui's sheet, a design system's new tokens). It is named as what it is, and
   # `--accept` takes it in one step.
   if options.accept then accepted(out, why) else if not out.diverged.is_missing() then raise("the replay differs from the recording, first at {out.diverged}{cause}", "the app's code changed since the session was recorded, or it reads something the tape does not hold. If the new screens are intended, `helix replay … --accept` records them.") else if out.restyled > 0 then raise("the replay differs from the recording, first at {out.restyled_at}: only the stylesheet changed — all {out.screens} screens are otherwise identical", "the page's CSS (std.ui's, the design's or the app's `style`) is not what it was when the session was recorded. If the new look is intended, `helix replay … --accept` records it.") else out
+}
+
+# A secret answer to a host request (ADR 0071 D6) is recorded with its status and without its
+# value — `{status, redacted: <key>}` — and replayed from the fixture `helix replay --fixtures`
+# gives for its key (or its message). Without one it is replayed as recorded, and said.
+fn unredacted(ev, fixtures, n) = do {
+  v = if type_of(ev) == "Record" then ev.get("value") else missing
+  key = if type_of(v) == "Record" then v.get("redacted") else missing
+  f = if type_of(key) != "String" or fixtures.is_missing() then missing else fixtures.get(key) ?? fixtures.get("{ev.get("msg") ?? ""}")
+  if type_of(key) != "String" then ev else if f.is_missing() then do {
+    said = elog("event #{n} is the answer to the secret request {key.to_json()}, which the session holds without its value; give it with `helix replay … --fixtures answers.json`")
+    ev
+  } else {...ev, value: f}
 }
 
 # `helix replay … --accept`: the screens changed ON PURPOSE, so make this program's screens the
@@ -4187,6 +4591,14 @@ fn frame(ops, theme, rt, restyled, acks = [], util = missing) = do {
   (if acks.count() == 0 then f else {...f, acks: acks}).to_json()
 }
 
+# The frame of an app that has host requests (ADR 0071 D5): they ride only on a frame that has
+# some, so every other frame is the same bytes as `frame`'s.
+fn frame_asking(ops, theme, rt, restyled, acks, util, asks) = if asks.is_missing() then frame(ops, theme, rt, restyled, acks, util) else do {
+  f0 = if restyled then {v: FRAME_VERSION, ops: ops, theme: theme, css: rt.css, css_hash: sheet_hash(rt.css), effects: rt.design.effects} else {v: FRAME_VERSION, ops: ops, theme: theme}
+  f = if util.is_missing() then f0 else {...f0, util: util, util_hash: sheet_hash(util)}
+  {...(if acks.count() == 0 then f else {...f, acks: acks}), requests: asks}.to_json()
+}
+
 # The utility classes a view uses (ADR 0060): those not seen before are added to what the page
 # has, and when there are any, the stylesheet for all of them rides on the frame. Classes are
 # only ever added, so a page never loses a rule a node that is leaving still uses.
@@ -4223,13 +4635,14 @@ fn unset_said(rt) = if (rt.get("unset") ?? []).count() == 0 then false else elog
 # It also acknowledges the events of the round it was made in, as every other subscriber's
 # frame of that round does: "the first frame after `update` took an event lists its `seq`"
 # holds for a page that subscribed in the same round (a reconnect, a second tab) too.
-fn first_frame(ops, theme, rt, acks = []) = do {
+fn first_frame(ops, theme, rt, acks = [], asks = missing) = do {
   # Both sheets are SENT on every first frame, hashes and all, though the subscriber may hold
   # them already: a first frame is the whole of what a renderer needs, whatever it kept or lost
   # (a page loaded by the previous run of a hot reload, a native renderer started again), and
   # the hash is what spares it the work of reading a sheet it has (docs/frames.md).
   f = {v: FRAME_VERSION, ops: ops, theme: theme, css: rt.css, css_hash: sheet_hash(rt.css), util: rt.util, util_hash: sheet_hash(rt.util), effects: rt.design.effects, title: rt.title, client: rt.client}
-  (if acks.count() == 0 then f else {...f, acks: acks}).to_json()
+  f1 = if acks.count() == 0 then f else {...f, acks: acks}
+  (if asks.is_missing() then f1 else {...f1, requests: asks}).to_json()
 }
 
 # `tree` is the view every current subscriber is showing. A change sends them its diff — and
@@ -4283,6 +4696,75 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
   }
   later = schedule(timers.map((x) => if x.due <= t then advance(x, t) else x), subs_of(spec, ticked), t)
   serve(l, spec, rt2, ticked, next, st.keep, kept.concat(first), later)
+}
+
+# The loop of an app that has host requests (ADR 0071): `serve`, round for round, plus the
+# requests — an answer given again after a failed view, an answer for a request whose every
+# renderer went away, the keyed comparison, the frames that carry requests and who took them.
+# A loop of its own, chosen once when the app starts, so an app without `requests` runs
+# `serve` exactly as it was and pays nothing (bench/embed/RESULTS.md 9.7). A change to the
+# shared part of a round is made in both.
+fn serve_asking(l, spec, rt, model, tree, conns, streams, timers) = do {
+  # The streams are waited on too: one whose reader was slower than a frame keeps the rest of
+  # it in a backlog, which `wait` writes as soon as the reader makes room — without it, an idle
+  # app's last frame stayed half-delivered until it sent another.
+  ready = l.wait(conns.concat(streams), sleep_ms(timers, clock_monotonic(), rt.get("transport") ?? ""))
+  fresh = l.accept_poll()
+  live = if fresh.is_missing() then conns else conns.concat([fresh])
+  # First the answers of a round whose view failed, taken again; after the round's requests,
+  # an answer for those whose every renderer went away.
+  st0 = requests_redone(spec, rt, model)
+  st = requests_lost(spec, live.reduce(st0, (s, c) => handle(spec, s, c)))
+  t = clock_monotonic()
+  due = timers.filter((x) => x.due <= t and not x.fired)
+  timed = due.reduce(st.model, (m, x) => step(spec, m, {msg: x.msg, value: now()}))
+  changed_now = st.changed or due.count() > 0
+  # Host requests (ADR 0071): compared only for an app that has them, and only after a round
+  # that changed its model (the list is a function of the model).
+  ask = if changed_now then asked(spec, timed, st.rt.rq, st.rt.rq_out ?? NO_REQUESTS, granted_here, (m, ev) => step(spec, m, ev), REQUEST_PASSES) else missing
+  ticked = if ask.is_missing() then timed else ask.model
+  # A view that raises must not end the app either. The events of this round are undone — the
+  # model goes back to what the screen shows — and the error is logged; the screen stays
+  # consistent with the model, and the next event starts from there.
+  began = if changed_now and TAPE == "record" then session_tape("begin") else ()
+  drawn = if changed_now then drawn_of(spec, ticked) else {ok: true, value: tree}
+  taped = if changed_now and TAPE == "record" then session_tape("view", if drawn.ok then screen_of(spec, drawn.value, ticked, st.rt.design) else drawn.error) else ()
+  logged_view = if drawn.ok then false else elog("{drawn.error}; the events that led to it were undone")
+  ticked = if drawn.ok then ticked else model
+  changed = changed_now and drawn.ok
+  next = if changed then drawn.value else tree
+  theme = theme_of(spec, ticked)
+  ops = if changed then view_diff(tree, next) else []
+  # A design that changed restyles every page: the new stylesheet rides on the frame.
+  d_now = if changed and type_of(spec.get("design")) == "Function" then design_of(spec, ticked, st.rt.design) else st.rt.design
+  restyled = changed and d_now != st.rt.design
+  rt1 = if restyled then {...st.rt, design: d_now, css: css_with(spec, d_now)} else st.rt
+  cl = if changed then with_classes(rt1, next) else {rt: rt1, util: missing}
+  rt2 = cl.rt
+  # A host that asked for the whole screen (`GET /__host/screen`) has its subscription replaced
+  # by a new one this round: the old one gets no patch, so the host is sent exactly one frame
+  # for the round, the new subscriber's whole screen, with the round's acks on it.
+  prior = if st.resubscribed then [] else streams
+  # The theme is the page's, not the tree's: a round that changes only the theme (the phone
+  # went dark, and the app follows it with `ui.environment`) has no operations but must still
+  # reach every page.
+  rethemed = changed and theme != theme_of(spec, model)
+  # The requests for the host: this round's, with any that waited for a subscriber — or, in a
+  # round that drew nothing new, those that waited, for a page that has just subscribed. They
+  # ride on every frame of the round. A round whose view failed sends none of its own: its
+  # events were undone, and the requests go back to where the round found them.
+  waiting = if not ask.is_missing() then requests_pending(if drawn.ok then ask.out else st.rt.rq_out ?? NO_REQUESTS) else if st.streams.count() > 0 then requests_pending(st.rt.rq_out ?? NO_REQUESTS) else missing
+  kept = if ops.count() == 0 and not restyled and not rethemed and st.acks.count() == 0 and cl.util.is_missing() and waiting.is_missing() then prior else do {
+    f = frame_asking(ops, theme, rt2, restyled, st.acks, cl.util, waiting)
+    prior.filter((s) => s.send(f))
+  }
+  first = if st.streams.count() == 0 then [] else do {
+    f = first_frame(view_diff(missing, next), theme, rt2, st.acks, waiting)
+    st.streams.filter((s) => s.send(f))
+  }
+  rt3 = requests_after(rt, rt2, ask, waiting, drawn.ok, kept.concat(first))
+  later = schedule(timers.map((x) => if x.due <= t then advance(x, t) else x), subs_of(spec, ticked), t)
+  serve_asking(l, spec, rt3, ticked, next, st.keep, kept.concat(first), later)
 }
 
 # --- Hot reload. ---------------------------------------------------------------------------
@@ -4376,7 +4858,8 @@ fn host_route(spec, st, c, req) = match "{req.method} {req.path}" {
 # Run an app: `spec` is a record — `title`, `init` (the first model), `update: (model, event) =>
 # model`, `view: (model) => tree`, and optionally `theme: (m) => "dark" | "light"`, `design:` (a
 # `ui.design(…)`, or a function of the model returning one), `subscriptions: (m) => [ui.every(ms,
-# msg), ui.after(ms, msg), ui.environment(msg)]`, `style:` (extra CSS, unlayered, after std.ui's),
+# msg), ui.after(ms, msg), ui.environment(msg)]`, `requests: (m) => [ui.request(msg, kind, args, key)]`
+# (what it asks the device for, ADR 0071), `style:` (extra CSS, unlayered, after std.ui's),
 # `stylesheet: "full" | "tokens" | "none"` (how much of std.ui's own CSS the page gets: all of it,
 # its custom properties only, or only what the page's script needs — for a design system that
 # brings its own look), `port` (8080; the next free one if taken), `open: true` (open the
@@ -4403,17 +4886,21 @@ export fn app(spec) = if stylesheet_of(spec) != "" and TAPE == "replay" then rep
   # permission to serve a browser with, so with no display it says so and stops.
   if local.is_missing() and built_app() then raise("{spec.title} needs a display to open its window", "a built app runs in its own window; run it in a desktop session.") else if local.is_missing() then serve_tcp(spec, windowed, generation) else do {
     logged = elog(if host.is_missing() then "{spec.title} is open in its own window (no port)" else "{spec.title} is running in its host (no port)")
-    began = if host.is_missing() then spec else {...spec, init: init}
+    # The requests its first model makes (ADR 0071), less those the host already sent (D3).
+    b = begin_asking(spec, init, if host.is_missing() then [] else host.get("in_flight") ?? [])
+    began = if host.is_missing() and spec.get("requests").is_missing() then spec else {...spec, init: b.model}
     rt = runtime(began, 0, generation)
     noted = unset_said(rt)
-    serve(local, spec, {...rt, transport: if host.is_missing() then "window" else "host"}, init, (spec.view)(init), [], [], schedule([], subs_of(spec, init), clock_monotonic()))
+    rt1 = {...rt, transport: if host.is_missing() then "window" else "host", rq: b.rq, rq_out: b.out}
+    timers = schedule([], subs_of(spec, b.model), clock_monotonic())
+    if rt.asks then serve_asking(local, spec, rt1, b.model, (spec.view)(b.model), [], [], timers) else serve(local, spec, rt1, b.model, (spec.view)(b.model), [], [], timers)
   }
 }
 
 # What every page of this run shares: the session, the design and its stylesheet, the client.
 fn runtime(spec, port, generation) = do {
   d0 = design_of(spec, spec.init, missing)
-  rt0 = {...session(port), dev: not generation.is_missing(), design: d0, css: css_with(spec, d0), title: "{spec.title}", client: sha256(CLIENT), known: {"": true}, util: "", sheet: stylesheet_of(spec), quiet: true}
+  rt0 = {...session(port), dev: not generation.is_missing(), design: d0, css: css_with(spec, d0), title: "{spec.title}", client: sha256(CLIENT), known: {"": true}, util: "", sheet: stylesheet_of(spec), quiet: true, asks: not spec.get("requests").is_missing(), rq: dict(), rq_out: missing}
   t = theme_got(spec, spec.init)
   checked = if t.ok then true else raise(t.error, "`theme: (m) => if m.dark then \"dark\" else \"light\"`")
   {...with_classes(rt0, (spec.view)(spec.init)).rt, quiet: false}
@@ -4427,7 +4914,9 @@ fn serve_tcp(spec, windowed, generation) = do {
   port = bound.port
   moved = if port == wanted or (generation ?? 1) > 1 then false else elog("port {wanted} is in use, so {spec.title} is on port {port}")
   reload = if generation.is_missing() then false else generation > 1
-  rt = runtime(spec, port, generation)
+  # The requests its first model makes (ADR 0071): they go with the first page's first frame.
+  b = begin_asking(spec, spec.init, [])
+  rt = {...runtime(if spec.get("requests").is_missing() then spec else {...spec, init: b.model}, port, generation), rq: b.rq, rq_out: b.out}
   url = "http://127.0.0.1:{port}/?token={rt.token}"
   # Under `--watch` the supervisor reads this line and shows the link once, on the first start.
   logged = elog("{spec.title} on {url}")
@@ -4436,7 +4925,8 @@ fn serve_tcp(spec, windowed, generation) = do {
   # true` opens it there, as `open: true` does. Under `--watch` it opens once, not per reload.
   wants_open = if spec.get("open").is_missing() then false else spec.open
   opened = if reload then false else if windowed or wants_open then open_url(url) else false
-  serve(l, spec, rt, spec.init, (spec.view)(spec.init), [], [], schedule([], subs_of(spec, spec.init), clock_monotonic()))
+  timers = schedule([], subs_of(spec, b.model), clock_monotonic())
+  if rt.asks then serve_asking(l, spec, rt, b.model, (spec.view)(b.model), [], [], timers) else serve(l, spec, rt, b.model, (spec.view)(b.model), [], [], timers)
 }
 
 # The first free port from `port`: another dev server on 8080 should not stop an app starting.

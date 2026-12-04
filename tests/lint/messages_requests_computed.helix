@@ -1,0 +1,23 @@
+# A request whose message is computed (ADR 0071, 0072): `requests` asks with `m.answer`, which
+# this lint cannot read, so it cannot say that nothing sends `located` — the program never
+# writes that string, but its request may. Silent.
+
+import std.ui
+
+init = {asking: false, answer: ["loc", "ated"].join(""), notice: ""}
+
+fn update(m, e) = match e.msg {
+  "locate" => {...m, asking: true},
+  "located" => {...m, asking: false, notice: "Found."},
+  _ => m,
+}
+
+fn view(m) = ui.column([ui.button("Where am I?", "locate", "primary"), ui.text(m.notice)])
+
+spec = {
+  title: "Where",
+  init: init,
+  update: update,
+  view: view,
+  requests: (m) => if m.asking then [ui.request(m.answer, "location.current")] else [],
+}

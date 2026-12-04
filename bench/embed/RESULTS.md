@@ -544,3 +544,33 @@ user `fn every` and `fn type_of` beside `ui.every`, a project's own `std/ui.heli
 three engines (`--replay` for the apps) and under `check`, `check --json --lint` and `effects`,
 and with `HELIX_PATH` pointing at a byte-identical std (read from the image) and at an edited one
 (parsed): 1,038 runs over 164 programs, exit status, stdout and stderr byte-identical in all.
+
+### 9.7 Host requests, for an app that has none (ADR 0071 D9)
+
+ADR 0071 adds `requests:` to the loop. An app that has them runs `serve_asking`, the same round
+plus the requests; an app without them runs `serve`, which is byte for byte the function it was
+(and so are `step`, `frame`, `handle` and `guard`). Its one new instruction is in `route`: an
+event body is read for a host's answer only when the app has requests (`st.rt.asks`). Base: the
+roadmap branch at `bc2c2ea`; after: `claude/host-requests`. Both `embedbench` builds,
+measured INTERLEAVED — base, after, base, after, base, after — with `run.py events` (the
+stopwatch, 4 cycles of 4 events) and `run.py idle-ir` (the clock's tick rounds): the median of
+the three runs, and the base's own spread across them.
+
+| | before (3 runs) | after (3 runs) | change | base spread |
+|---|---:|---:|---:|---:|
+| stopwatch `start`, send → on_frame (Ir) | 456,954 | 455,145 | −0.40% | 0.04% |
+| stopwatch `lap` | 490,575 | 490,198 | −0.08% | 0.03% |
+| stopwatch `stop` | 498,530 | 496,513 | −0.40% | 0.01% |
+| stopwatch `reset` | 427,807 | 425,685 | −0.50% | 0.02% |
+| stopwatch on_frame → wait (4 events) | 37,070–40,043 | 36,459–39,262 | −1.6 to −2.0% | 0.00% |
+| clock tick, one round (median of 8) | 352,180 | 351,420 | −0.22% | 0.005% |
+| frames (bytes) | 262 / 181 / 261 / 67 | the same | 0 | |
+
+Every row is FEWER instructions, not more: the loop an app without requests runs is the same
+code, and the difference is the binary's (the std image and the strings it interns are laid out
+differently), of the size 9.6 found between identical programs. It is deterministic per binary
+(each column's runs agree within 0.05%), so it is not noise in the measurement; it is not this
+change's cost either, which is one field read per event. Before the loop was split, with the
+request code behind a flag inside the one loop, the same measurement read +0.20% for a tick and
++0.3 to +0.8% on the tail; with the code inline in every frame's construction, +0.7 to +0.9%
+per event.

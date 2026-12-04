@@ -58,6 +58,10 @@ pub struct Loaded {
     /// none declared). The command line installs it while loading (`project_context`); an
     /// embedded runtime installs exactly this, refusing another (ADR 0069 D4).
     pub ceiling: Option<crate::pkg::Capabilities>,
+    /// `helix check`'s record of the program's host requests as written (ADR 0071): each
+    /// `ui.request` with a literal kind, with its line and column, taken before the fold, whose
+    /// specialisations would show it kinds the source computes. Empty until `check` fills it.
+    pub requests: Vec<(String, usize, usize)>,
 }
 
 /// Resolve a (global) error line to the file it belongs to and the line within that
@@ -503,6 +507,7 @@ fn assemble(loader: Loader) -> Result<Loaded, Diag> {
             multi_module: false,
             entry_prefix: None,
             ceiling: None,
+            requests: Vec::new(),
         });
     }
     // Modules are in post-order (each dependency before the module that imports it,
@@ -531,7 +536,7 @@ fn assemble(loader: Loader) -> Result<Loaded, Diag> {
     // Post-order: dependencies first, ENTRY LAST — the same ordering the loop above
     // relies on for define-before-use.
     let entry_prefix = Some(format!("m{}", loader.modules.len() - 1));
-    Ok(Loaded { stmts: out, spans, multi_module: true, entry_prefix, ceiling: None })
+    Ok(Loaded { stmts: out, spans, multi_module: true, entry_prefix, ceiling: None, requests: Vec::new() })
 }
 
 struct Module {

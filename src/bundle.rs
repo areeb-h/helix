@@ -407,8 +407,16 @@ fn build_with(
     // AN APP'S CEILING IS WHAT ITS CODE REACHES (ADR 0063 D3). A project that also declared a
     // ceiling keeps it as an upper bound: code that reaches past it fails the build, here,
     // rather than the app failing in a user's hands.
-    let inferred = app.map(|_| crate::appbuild::infer(&loaded.stmts, &loaded.spans));
-    if let Some(inf) = &inferred {
+    let mut inferred = app.map(|_| crate::appbuild::infer(&loaded.stmts, &loaded.spans));
+    if let Some(inf) = &mut inferred {
+        // The app's own purpose for each device family it requests (ADR 0071 D4): the
+        // platform shows it when it asks, so it is the app's to write, never a generic one.
+        inf.caps.purpose = declared.as_ref().and_then(|d| d.purpose.clone()).map(|p| p.into_iter().filter(|(f, _)| inf.caps.family_on(f)).collect()).filter(|p: &std::collections::BTreeMap<String, String>| !p.is_empty());
+        let missing = crate::appbuild::missing_purposes(inf);
+        if let Some(f) = missing.first() {
+            return Err(mkerr(format!("the app requests the `{f}` family of its host, and says nowhere why: the system shows the person the app's reason when it asks"))
+                .hint(format!("give it in helix.toml, in a sentence the person will read: `{f} = \"on\"` under [capabilities], and `{f} = \"To …\"` under [capabilities.purpose]")));
+        }
         if let Some((_, path)) = inf.refused.first() {
             return Err(mkerr(format!("this app reads environment variables (`{}`), which a built app is never granted", path.join(" -> ")))
                 .hint("pass what it needs as `fn main` arguments, or read a settings file."));
@@ -424,6 +432,11 @@ fn build_with(
             if let Some((_, what, key)) = over.iter().find(|(o, _, _)| *o) {
                 return Err(mkerr(format!("the app's code needs to {what}, which helix.toml's [capabilities] does not allow"))
                     .hint(format!("allow it with `{key} = …` under [capabilities], or remove the code that needs it (`helix effects` shows where).")));
+            }
+            // A host request's family (ADR 0071 D4) is held to the ceiling the same way.
+            if let Some(f) = crate::capability::FAMILIES.iter().find(|f| inf.caps.family_on(f) && !d.family_on(f)) {
+                return Err(mkerr(format!("the app's code requests the `{f}` family of its host, which helix.toml's [capabilities] does not allow"))
+                    .hint(format!("allow it with `{f} = \"on\"` under [capabilities], or remove the `ui.request` that needs it (`helix effects` shows where).")));
             }
         }
     }

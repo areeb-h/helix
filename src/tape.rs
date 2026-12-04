@@ -72,6 +72,9 @@ fn passes_through(name: &str) -> bool {
             // The tape's own controls, and the embedding host's link (`std.ui` asks for it
             // before the recording starts; it is how the app is reached, not what it reads).
             | "session_tape" | "host_link"
+            // Whether a device family is granted (ADR 0071): asked between steps, never by
+            // `update` or `view`, and a fact of the run, not an input.
+            | "request_granted" | "request_kind"
     )
 }
 
@@ -483,7 +486,8 @@ pub(crate) fn new_run() {
 /// `session_tape("started")` — on a replay, end the startup: `true` if it made exactly the
 /// recorded calls.
 /// `session_tape("program")` — this run's `{sha256, modules, args, helix}`, or `missing`.
-/// `session_tape("options")` — `{view, accept}`: whether `helix replay --view/--accept` asked.
+/// `session_tape("options")` — `{view, accept, fixtures}`: whether `helix replay --view/--accept`
+/// asked, and the `--fixtures` file's answers for secret host requests (or `missing`).
 /// `session_tape("viewer", page)` — write the viewer page to the `--view` path; its path.
 /// `session_tape("accept", screens)` — rewrite the session with these screens and this program:
 /// each a `{screen, tree, style}` record, or a string (a view that failed, or a `screen` alone).
@@ -542,11 +546,25 @@ pub fn session_tape(args: &[Value], line: usize, col: usize) -> Result<Value, He
             Ok(Value::Bool(divergence().is_none()))
         }
         // `--view` and `--accept`, which `helix replay` passes to the replaying run.
+        // `--fixtures`, too: the answers to give the secret host requests a recording does not
+        // hold (ADR 0071 D6), read from the file the person running `helix replay` named.
         "options" => {
             let view = crate::launch::var_os("HELIX_REPLAY_VIEW").is_some_and(|v| !v.is_empty());
+            let fixtures = match crate::launch::var_os("HELIX_REPLAY_FIXTURES").filter(|v| !v.is_empty()) {
+                None => Value::Missing,
+                Some(path) => {
+                    let shown = std::path::Path::new(&path).display().to_string();
+                    let text = std::fs::read_to_string(&path).map_err(|e| HelixError::new(format!("cannot read the fixtures `{shown}`: {e}"), line, col))?;
+                    match serde_json::from_str::<J>(&text) {
+                        Ok(j @ J::Object(_)) => decode_plain(&j),
+                        _ => return Err(HelixError::new(format!("the fixtures `{shown}` are not a JSON object of request key (or message) to result"), line, col)),
+                    }
+                }
+            };
             Ok(Value::record(vec![
                 (Symbol::intern("view"), Value::Bool(view)),
                 (Symbol::intern("accept"), Value::Bool(crate::launch::var_os("HELIX_REPLAY_ACCEPT").is_some())),
+                (Symbol::intern("fixtures"), fixtures),
             ]))
         }
         // `--view`: write the viewer page where the person running `helix replay` asked. The

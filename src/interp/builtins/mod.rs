@@ -163,6 +163,8 @@ impl super::Interp {
             "session_tape" => return crate::tape::session_tape(&args, line, col),
             "built_app" => return crate::desktop::built_app(&args, line, col),
             "host_link" => return crate::localnet::host_link(&args, line, col),
+            "request_granted" => return crate::capability::request_granted(&args, line, col),
+            "request_kind" => return crate::capability::request_kind(&args, line, col),
             "url_encode" => return encoding::a_url_encode(args, line, col),
             "url_decode" => return encoding::a_url_decode(name, args, line, col),
             "url_decode_lenient" => return encoding::a_url_decode_lenient(name, args, line, col),
