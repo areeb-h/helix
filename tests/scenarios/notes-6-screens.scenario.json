@@ -1,0 +1,101 @@
+{
+  "scenario": 1,
+  "name": "Narrow, large text, dark mode and rotation",
+  "app": "apps/notes.helix",
+  "device": {
+    "width": 320,
+    "height": 568,
+    "text_scale": 2.0,
+    "theme": "light"
+  },
+  "steps": [
+    {
+      "tap": {
+        "name": "New note"
+      }
+    },
+    {
+      "expect": {
+        "visible": {
+          "label": "Title"
+        }
+      }
+    },
+    {
+      "tap": {
+        "label": "Title"
+      }
+    },
+    {
+      "type": "Small screen"
+    },
+    {
+      "expect": {
+        "visible": "focused",
+        "value": "Small screen"
+      }
+    },
+    {
+      "tap": {
+        "name": "Back"
+      }
+    },
+    {
+      "tap": {
+        "label": "Dark"
+      }
+    },
+    {
+      "expect": {
+        "theme": "dark",
+        "model": {
+          "dark": true
+        }
+      }
+    },
+    {
+      "rotate": true
+    },
+    {
+      "expect": {
+        "theme": "dark",
+        "visible": {
+          "name": "New note"
+        }
+      }
+    },
+    {
+      "tap": {
+        "name": "New note"
+      }
+    },
+    {
+      "expect": {
+        "model": {
+          "title": "Small screen"
+        },
+        "visible": {
+          "label": "Title"
+        }
+      }
+    },
+    {
+      "rotate": true
+    },
+    {
+      "device": {
+        "text_scale": 1.0,
+        "width": 412,
+        "height": 915
+      }
+    },
+    {
+      "expect": {
+        "visible": {
+          "name": "Save"
+        },
+        "theme": "dark"
+      }
+    }
+  ]
+}

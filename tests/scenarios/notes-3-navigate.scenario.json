@@ -1,0 +1,112 @@
+{
+  "scenario": 1,
+  "name": "Navigate away and back without losing state",
+  "app": "apps/notes.helix",
+  "device": {
+    "width": 360,
+    "height": 780,
+    "text_scale": 1.0,
+    "theme": "light"
+  },
+  "xfail": "a count that appears above the body with its first word rebuilds the body field (ADR 0077 finding 2)",
+  "steps": [
+    {
+      "tap": {
+        "name": "New note"
+      }
+    },
+    {
+      "tap": {
+        "label": "Title"
+      }
+    },
+    {
+      "type": "Milk"
+    },
+    {
+      "tap": {
+        "label": "Body"
+      }
+    },
+    {
+      "type": "Two litres"
+    },
+    {
+      "tap": {
+        "name": "Back"
+      }
+    },
+    {
+      "expect": {
+        "shows": "No notes yet.",
+        "model": {
+          "screen": "list",
+          "title": "Milk",
+          "body": "Two litres"
+        }
+      }
+    },
+    {
+      "tap": {
+        "name": "New note"
+      }
+    },
+    {
+      "expect": {
+        "model": {
+          "title": "Milk",
+          "body": "Two litres"
+        }
+      }
+    },
+    {
+      "tap": {
+        "name": "Save"
+      }
+    },
+    {
+      "expect": {
+        "shows": "Milk",
+        "model": {
+          "screen": "list",
+          "title": "",
+          "notes": [
+            {
+              "id": "1",
+              "title": "Milk",
+              "body": "Two litres",
+              "tag": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tap": {
+        "name": "Milk"
+      }
+    },
+    {
+      "expect": {
+        "shows": "Two litres",
+        "model": {
+          "screen": "note",
+          "open": "1"
+        }
+      }
+    },
+    {
+      "tap": {
+        "name": "Back"
+      }
+    },
+    {
+      "expect": {
+        "shows": "Milk",
+        "model": {
+          "screen": "list"
+        }
+      }
+    }
+  ]
+}

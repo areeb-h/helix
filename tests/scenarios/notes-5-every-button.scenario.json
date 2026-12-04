@@ -1,0 +1,83 @@
+{
+  "scenario": 1,
+  "name": "Every button does something",
+  "app": "apps/notes.helix",
+  "device": {
+    "width": 360,
+    "height": 780,
+    "text_scale": 1.0,
+    "theme": "light"
+  },
+  "steps": [
+    {
+      "expect": {
+        "diagnostics": []
+      }
+    },
+    {
+      "each": {
+        "role": "button"
+      },
+      "reset": true,
+      "then": [
+        {
+          "expect": {
+            "diagnostics": [],
+            "changed": true
+          }
+        }
+      ]
+    },
+    {
+      "tap": {
+        "name": "New note"
+      }
+    },
+    {
+      "each": {
+        "role": "button"
+      },
+      "reset": true,
+      "then": [
+        {
+          "expect": {
+            "diagnostics": [],
+            "changed": true
+          }
+        }
+      ]
+    },
+    {
+      "tap": {
+        "label": "Title"
+      }
+    },
+    {
+      "type": "One"
+    },
+    {
+      "tap": {
+        "name": "Save"
+      }
+    },
+    {
+      "tap": {
+        "name": "One"
+      }
+    },
+    {
+      "each": {
+        "role": "button"
+      },
+      "reset": true,
+      "then": [
+        {
+          "expect": {
+            "diagnostics": [],
+            "changed": true
+          }
+        }
+      ]
+    }
+  ]
+}
