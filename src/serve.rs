@@ -1276,7 +1276,7 @@ pub fn wait(
         link.wait(timeout_ms);
         // An embedding host that stopped its app (ADR 0069 D3): the loop ends at this wait.
         if link.stopped_by_host() {
-            return Err(HelixError::new(crate::localnet::HOST_STOPPED, line, col));
+            return Err(crate::localnet::host_stop(line, col));
         }
         return Ok(Value::Unit);
     }

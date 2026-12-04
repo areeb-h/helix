@@ -1,6 +1,7 @@
 # ADR 0070 — The standard library's parse, compiled in
 
-- **Status:** Accepted — implemented (`src/stdimage.rs`, `src/stdimage/*.img`)
+- **Status:** Accepted — implemented (`src/stdimage.rs`, `src/stdimage/*.img`); amended
+  2026-12-04: std's text compiled in deflated (Amendment)
 - **Date:** 2026-11-30
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -112,3 +113,33 @@ it with the same differential tests. Not done here.
   that.
 - **Generated Rust that builds the tree:** megabytes of code where 220 KB of data does.
 - **An image of the checked, folded or compiled std:** see above; not app-independent.
+
+## Amendment (2026-12-04): the text, deflated and read only when needed
+
+With the parse in the image, a start had no use for std's text, yet carried it: 303 KB of
+std.ui in every binary, copied into the module and its span, its lines counted, and compared
+with itself and hashed to find the image. Now each compiled-in module's text is in the binary
+deflated (`src/stdimage/*.helix.z`, made with the images by `UPDATE_STD_IMAGE=1 cargo test --lib
+stdimage`; std.ui is 92 KB) and a module's or span's source is `module::Source`, which for a
+compiled-in module refers to it and inflates it once per process on first read.
+
+- **Point 3 holds with the hash made at compile time.** The text's length, hash (the same
+  `mix`, `stdimage::const_text_hash`) and line count are computed from `std/*.helix` when Helix
+  is compiled; an image is still used only when its header names this build's codec key and
+  that length and hash. A copy of std's text from disk or an archive is known by its length and
+  hash, the check that already said an image was made from it. A `.z` made from another text is
+  not used (the text is compiled in plain), so an edited std still runs at once.
+- **Point 4 gains a test**: each `.z` inflates to its `std/*.helix` byte for byte, and a damaged
+  one is refused (the decoder, flate2's, already in every build, errors and never panics; its
+  output is checked against the length and hash).
+- **Who reads the text**: an error located in std (caret line), `helix doc` on std.ui, a
+  recording's program hash and a built program's archive. They read the same bytes as before,
+  and each has a test. A host's stop, an error raised in std.ui's loop that nothing reads past
+  its first line, is not located, so `App::stop` does not inflate it.
+- **Measured** (`bench/embed`, interleaved with `12132fe`): stripped `helix` (gate build)
+  24,067,416 → 23,806,680 bytes and the phone's minimal host 18,317,256 → 18,055,264 (each
+  ~260 KB smaller); start-up stopwatch 156.6 M → 154.9 M Ir, clock 151.0 M → 149.3 M, gallery
+  456.4 M → 454.4 M; `App::stop` 1.1 M cheaper. One number moved the other way, and not because
+  of this change: a gallery tab switch costs 0.14% more (33.01 M → 33.06 M), because the bench
+  build's 16 codegen units compiled `BTreeSet<String>::insert` and `view::guard` differently
+  (neither changed); the stopwatch's events are 0.1–0.2% cheaper.

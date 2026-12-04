@@ -91,10 +91,15 @@ const fn mix(mut h: u64, bytes: &[u8]) -> u64 {
     h ^ bytes.len() as u64
 }
 
-/// [`mix`] of a text, at run time: it runs over the whole of `std/ui.helix` once per process,
-/// where the `const` form's byte-at-a-time indexing cost ten times as much.
-fn text_hash(text: &str) -> u64 {
-    let bytes = text.as_bytes();
+/// [`mix`] of a text from the seed, while Helix is compiled: the length and hash of each
+/// compiled-in std text ([`crate::module::EMBEDDED`]), which its image's header must name.
+pub(crate) const fn const_text_hash(bytes: &[u8]) -> u64 {
+    mix(SEED, bytes)
+}
+
+/// [`const_text_hash`] at run time, of a text read from disk or an archive: the `const`
+/// form's byte-at-a-time indexing costs ten times as much.
+pub(crate) fn text_hash_bytes(bytes: &[u8]) -> u64 {
     let (words, rest) = bytes.as_chunks::<8>();
     let mut h = SEED;
     for w in words {
@@ -106,49 +111,41 @@ fn text_hash(text: &str) -> u64 {
     h ^ bytes.len() as u64
 }
 
-/// The parse of `text`, read from a compiled-in image, when `text` is exactly the text of a
-/// compiled-in module whose image is current — else `None`, and the caller parses `text`.
-/// The noted loop-local uses are noted, as [`crate::parser::parse`] notes them.
+/// The parse of `text`, read from a compiled-in image, when `text` is a compiled-in module's
+/// text and its image is current — else `None`, and the caller parses `text`. The noted
+/// loop-local uses are noted, as [`crate::parser::parse`] notes them.
 ///
 /// Which file the text came from does not matter, only what it is: the parse depends on
 /// nothing else. A copy of `std/ui.helix` found on `HELIX_PATH` or in a built program's
-/// archive that is byte for byte the compiled-in one parses to the same tree, and gets it
-/// from the image; one that differs by a byte is parsed.
+/// archive that is the compiled-in one parses to the same tree, and gets it from the image.
+/// A copy is known by its length and hash, the very check that says an image was made from
+/// its text ([`mix`] guards against an edit, not an adversary; and a copy that met the
+/// check by design would only get the compiled-in library it imitates). The compiled-in text
+/// itself is not read for this: it is kept deflated (see [`crate::module::EMBEDDED`]).
 pub(crate) fn parse_of(text: &str) -> Option<Vec<Stmt>> {
+    let embedded = crate::module::EMBEDDED;
+    if !embedded.iter().any(|e| e.len == text.len()) {
+        return None;
+    }
+    let hash = text_hash_bytes(text.as_bytes());
+    parse_embedded(embedded.iter().position(|e| e.len == text.len() && e.hash == hash)?)
+}
+
+/// The parse of compiled-in module `i`, from its image, when the image was made from its
+/// text by this build's codec — else `None`, and the caller parses the text.
+pub(crate) fn parse_embedded(i: usize) -> Option<Vec<Stmt>> {
     #[cfg(test)]
     if tests::PARSE_STD.with(|c| c.get()) {
         return None;
     }
-    let (i, _) = crate::module::EMBEDDED
-        .iter()
-        .enumerate()
-        .find(|(_, (_, src))| src.len() == text.len() && *src == text)?;
-    let (path, src) = crate::module::EMBEDDED[i];
-    if !current(i, path, src) {
+    let e = crate::module::EMBEDDED.get(i)?;
+    let (_, image) = IMAGES.iter().find(|(p, _)| *p == e.key)?;
+    if header(image)? != (CODEC_KEY, e.len as u64, e.hash) {
         return None;
     }
-    let (_, image) = IMAGES.iter().find(|(p, _)| *p == path)?;
     let (stmts, gone) = decode(image)?;
     crate::parser::note_loop_locals(gone);
     Some(stmts)
-}
-
-/// Whether the image of embedded module `i` was made from its text by this build's codec.
-/// Hashing the text costs a few hundred thousand instructions; the answer is kept for the
-/// process (it is a fact about two constants of this binary).
-fn current(i: usize, path: &str, src: &str) -> bool {
-    use std::sync::OnceLock;
-    const _: () = assert!(crate::module::EMBEDDED.len() <= 8, "one answer per compiled-in module: make CURRENT longer");
-    static CURRENT: [OnceLock<bool>; 8] = [const { OnceLock::new() }; 8];
-    let Some(cell) = CURRENT.get(i) else {
-        return false;
-    };
-    *cell.get_or_init(|| {
-        let Some((_, image)) = IMAGES.iter().find(|(p, _)| *p == path) else {
-            return false;
-        };
-        header(image).is_some_and(|h| h == (CODEC_KEY, src.len() as u64, text_hash(src)))
-    })
 }
 
 /// The header of an image: its codec key, and the length and hash of its text.
@@ -183,7 +180,7 @@ pub(crate) fn encode(text: &str, stmts: &[Stmt], gone: &[LoopLocal]) -> Vec<u8> 
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&CODEC_KEY.to_le_bytes());
     out.extend_from_slice(&(text.len() as u64).to_le_bytes());
-    out.extend_from_slice(&text_hash(text).to_le_bytes());
+    out.extend_from_slice(&text_hash_bytes(text.as_bytes()).to_le_bytes());
     let mut table = Enc::default();
     table.usize(e.table.len());
     for s in &e.table {

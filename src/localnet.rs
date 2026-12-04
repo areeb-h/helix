@@ -174,12 +174,30 @@ thread_local! {
     /// only on an embedded runtime's own thread, which the runtime started and nothing else
     /// runs on, and it is taken once.
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+    /// Whether this thread's loop has been ended by its host's stop ([`host_stop`]). Per thread
+    /// and per run, like `HOST`: set only on an embedded runtime's own thread, cleared by
+    /// [`offer`].
+    static STOP_RAISED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Offer the host's link to the program about to run on this thread; `None` withdraws an offer
 /// the program did not take, so the host learns at once that nothing will read it.
 pub fn offer(host: Option<Host>) {
     HOST.with(|h| *h.borrow_mut() = host);
+    STOP_RAISED.with(|s| s.set(false));
+}
+
+/// The error a stopped host's link ends the loop with, at the wait that saw the stop.
+pub fn host_stop(line: usize, col: usize) -> HelixError {
+    STOP_RAISED.with(|s| s.set(true));
+    HelixError::new(HOST_STOPPED, line, col)
+}
+
+/// Whether `e` is this thread's host stop. Its rendering is read only as far as its first line
+/// (`embed`'s `Runtime::finish` takes it for `Exit::Stopped`, as the host asked), so
+/// `run::render_err` does not locate it: that would inflate std's text (ADR 0070) for nothing.
+pub fn is_host_stop(e: &HelixError) -> bool {
+    e.message == HOST_STOPPED && STOP_RAISED.with(Cell::get)
 }
 
 /// `host_link()` — in an app a native shell embeds (`helix::embed`, ADR 0069 D3), its host's
