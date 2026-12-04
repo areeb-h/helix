@@ -1,11 +1,13 @@
 // The app compatibility suite's web runner (ADR 0077 D2): each scenario, typed and tapped into
 // the app in Chromium as a person would, with the page script as the renderer.
 //
-//   node tests/scenarios/web.cjs [--helix target/gate/helix] [--app app.helix] [--out dir]
-//                                [--only text] [scenario.json | dir]...
+//   node tests/scenarios/web.cjs [--helix target/gate/helix] [--app app.helix] [--cwd dir]
+//                                [--out dir] [--only text] [scenario.json | dir]...
 //
 // With no scenario, every `*.scenario.json` beside this file. `--app` runs them against another
-// app than the one each names (rust-mobile runs its scenarios on the starter). The app runs
+// app than the one each names (rust-mobile runs its scenarios on the starter), and `--cwd` is
+// a folder in which each start of the app gets a fresh folder for its files (by default it runs
+// in its own folder). The app runs
 // under `helix run --watch`, whose development routes give the runner the model
 // (`/__dev/model`) and whose reload is a restart with the model kept. Screenshots of every
 // `expect` go to --out. Exits non-zero when a scenario fails, or one marked `xfail` (for every
@@ -18,12 +20,16 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
-const { chromium } = require('playwright');
+// Playwright where Node finds it, or beside rust-mobile's other browser tests.
+const { chromium } = (() => {
+  try { return require('playwright'); } catch (e) { return require(require.resolve('playwright', { paths: [path.join(__dirname, '../tests/ui')] })); }
+})();
 
 const argv = process.argv.slice(2);
 const opt = (name, dflt) => { const i = argv.indexOf('--' + name); if (i < 0) return dflt; const v = argv[i + 1]; argv.splice(i, 2); return v; };
 const HELIX = opt('helix', 'target/gate/helix');
 const APP = opt('app', null);
+const CWD = opt('cwd', null);
 const OUT = opt('out', null);
 const ONLY = opt('only', null);
 let port = 19300 + (process.pid % 200) * 3;
@@ -41,7 +47,9 @@ function scenarioFiles() {
 // --- The app. ---------------------------------------------------------------------------------
 
 function startApp(file) {
-  const p = spawn(HELIX, ['run', '--watch', file, '--port', String(port++)], { cwd: path.dirname(file), stdio: ['ignore', 'pipe', 'pipe'] });
+  // Each start in a folder of its own under --cwd, so files one run saved are not the next one's.
+  const cwd = CWD ? fs.mkdtempSync(path.join(CWD, 'run-')) : path.dirname(file);
+  const p = spawn(HELIX, ['run', '--watch', file, '--port', String(port++)], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
   const said = [];
   const url = new Promise((ok, no) => {
     for (const s of [p.stdout, p.stderr]) readline.createInterface({ input: s }).on('line', (l) => { said.push(l); const m = l.match(/http:\S+/); if (m) ok(m[0]); });
@@ -168,7 +176,7 @@ class Run {
   }
 
   async step(s) {
-    const kind = Object.keys(s).find((k) => !['delay_ms', 'then', 'reset', 'note'].includes(k));
+    const kind = Object.keys(s).find((k) => !['delay_ms', 'then', 'reset', 'note', 'results'].includes(k));
     const arg = s[kind];
     switch (kind) {
       case 'tap': return this.tap(arg);
@@ -272,8 +280,6 @@ class Run {
     if (bad.length) throw new Error(bad.join('\n      '));
   }
 
-  // Every control on this screen, pressed in turn. With `reset`, each from the same state: the
-  // steps before this one again, on a fresh app (a browser cannot hand an app a model).
   // What a person can press: shown, enabled, and on top where it is (not under a swiped row's
   // front, or another layer).
   async pressable(which) {
@@ -297,19 +303,24 @@ class Run {
   // steps before this one again, on a fresh app (a browser cannot hand an app a model).
   async each(which, s) {
     const count = (await this.pressable(which)).length;
-    const failed = [];
+    const failed = [], seen = [];
     const upTo = this.sc.steps.indexOf(s);
     for (let i = 0; i < count; i++) {
       if (s.reset && i > 0) await this.replay(upTo);
       const now = await this.pressable(which);
       if (i >= now.length) { failed.push(`control #${i + 1}: gone (${now.length} now)`); continue; }
       const [l, name] = now[i];
+      seen.push(name);
       try {
         await this.tap(l);
         for (const t of s.then || []) await this.step(t);
+        // What this control in particular must leave: its resulting state.
+        if (s.results && s.results[name]) await this.expect(s.results[name]);
       } catch (e) { failed.push(`\`${name}\`: ${e.message.split('\n')[0]}`); }
     }
     if (s.reset) await this.replay(upTo);
+    const missed = Object.keys(s.results || {}).filter((n) => !seen.includes(n));
+    if (missed.length) failed.push(`\`results\` names what is not on this screen: ${JSON.stringify(missed)}`);
     if (failed.length) throw new Error(failed.join('\n      '));
   }
 
