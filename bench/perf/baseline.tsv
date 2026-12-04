@@ -2,23 +2,23 @@
 # metric, value, noise (run-to-run spread, %), fail (%: 3x the group's noise, at least 0.05),
 # check (hash of the frames or the output), why. A number may go up only with a `why` of kind
 # `fix:` (a correctness or security fix); down with `faster:`; a new one is `new:`.
-aarch64/events/gallery/tab:about	29754800	0.0002	0.050	28329af5e4156b81	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/events/gallery/tab:account	29691801	0.0004	0.050	28329af5e4156b81	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/events/gallery/tab:preferences	29841279	0.0000	0.050	28329af5e4156b81	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
+aarch64/events/gallery/tab:about	29733614	0.0002	0.050	28329af5e4156b81	faster: as_bool and tri build their error out of line (the walker's conditions), measured by perf.yml on 9de2dfc
+aarch64/events/gallery/tab:account	29670558	0.0004	0.050	28329af5e4156b81	faster: as_bool and tri build their error out of line (the walker's conditions), measured by perf.yml on 9de2dfc
+aarch64/events/gallery/tab:preferences	29820093	0.0000	0.050	28329af5e4156b81	faster: as_bool and tri build their error out of line (the walker's conditions), measured by perf.yml on 9de2dfc
 aarch64/events/stopwatch/lap	428560	0.0000	0.050	c987ad9a8cc4515b	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 aarch64/events/stopwatch/reset	372388	0.0000	0.050	c987ad9a8cc4515b	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 aarch64/events/stopwatch/start	398545	0.0000	0.050	c987ad9a8cc4515b	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 aarch64/events/stopwatch/stop	435693	0.0104	0.050	c987ad9a8cc4515b	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/idle/clock/round	305327	0.0029	0.050	rounds:ok	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
+aarch64/idle/clock/round	305075	0.0029	0.050	rounds:ok	faster: as_bool and tri build their error out of line (the walker's conditions), measured by perf.yml on 9de2dfc
 aarch64/idle/stopwatch/wakeups	0	0.0000	0.000	exact	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 aarch64/startup/clock	125900843	0.0163	0.050	4b2ca6d001d9aa61	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 aarch64/startup/gallery	394215154	0.0095	0.050	c017b5d5bc7ca6e6	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 aarch64/startup/stopwatch	130814589	0.0109	0.050	bf126aa8f0a71e54	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 aarch64/stop/gallery	8800102.5	0.0014	0.067	exit:stopped	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 aarch64/stop/stopwatch	2877132	0.0223	0.067	exit:stopped	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-events/gallery/tab:about	30414728	0.0198	0.059	f038532e67273f22	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-events/gallery/tab:account	30353370	0.0086	0.059	f038532e67273f22	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-events/gallery/tab:preferences	30505359	0.0056	0.059	f038532e67273f22	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
+events/gallery/tab:about	30387449	0.0198	0.059	f038532e67273f22	faster: as_bool and tri build their error out of line (the walker's conditions), measured by perf.yml on 9de2dfc
+events/gallery/tab:account	30329674	0.0086	0.059	f038532e67273f22	faster: as_bool and tri build their error out of line (the walker's conditions), measured by perf.yml on 9de2dfc
+events/gallery/tab:preferences	30483335	0.0056	0.059	f038532e67273f22	faster: as_bool and tri build their error out of line (the walker's conditions), measured by perf.yml on 9de2dfc
 events/stopwatch/lap	454095	0.0620	0.186	c987ad9a8cc4515b	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 events/stopwatch/reset	399506	0.0435	0.186	c987ad9a8cc4515b	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 events/stopwatch/start	422750	0.0374	0.186	c987ad9a8cc4515b	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
@@ -30,7 +30,7 @@ kernel/k1_dot/vm	338683773	0.0016	0.265	5412f50c315c8844	faster: ADR 0088's disp
 kernel/k1_dot/walker	713935848.5	0.0004	0.123	5412f50c315c8844	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k2_mandelbrot/jit	7580717	0.0611	0.508	982cad69b50475fd	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k2_mandelbrot/vm	248824977	0.0032	0.265	982cad69b50475fd	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-kernel/k2_mandelbrot/walker	990271371.5	0.0033	0.123	982cad69b50475fd	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+kernel/k2_mandelbrot/walker	988147584	0.0033	0.123	982cad69b50475fd	faster: as_bool and tri build their error out of line (the walker's conditions), measured by perf.yml on 9de2dfc
 kernel/k3_basel/jit	4645262.5	0.1693	0.508	7d9e3c2a60cc311e	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k3_basel/vm	147750507	0.0032	0.265	7d9e3c2a60cc311e	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 kernel/k3_basel/walker	337512807	0.0021	0.123	7d9e3c2a60cc311e	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
@@ -39,7 +39,7 @@ kernel/k4_allpairs/vm	65646857	0.0139	0.265	a3bd8c1ae9bf0a43	faster: ADR 0088's 
 kernel/k4_allpairs/walker	150732614.5	0.0068	0.123	a3bd8c1ae9bf0a43	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k5_montecarlo/jit	13118648	0.0436	0.508	e8e35aab5c6c0f35	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k5_montecarlo/vm	960472446	0.0006	0.265	e8e35aab5c6c0f35	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-kernel/k5_montecarlo/walker	3246419932.5	0.0024	0.123	e8e35aab5c6c0f35	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+kernel/k5_montecarlo/walker	3242402423	0.0024	0.123	e8e35aab5c6c0f35	faster: as_bool and tri build their error out of line (the walker's conditions), measured by perf.yml on 99bbcaa (median of four)
 kernel/k6_sieve/jit	21232487.5	0.0069	0.508	7943af8bac83d281	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k6_sieve/vm	21236049	0.0036	0.265	7943af8bac83d281	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k6_sieve/walker	21211125.5	0.0191	0.123	7943af8bac83d281	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
@@ -110,6 +110,6 @@ vm/records/walker	1214942246.5	0.0034	0.620	538e8da8b022f887	new: the gate's fir
 vm/strings/jit	330853559	0.0033	0.173	e251abfe7e36b23d	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 vm/strings/vm	330853230	0.0027	0.136	e251abfe7e36b23d	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 vm/strings/walker	434046585.5	0.0027	0.620	e251abfe7e36b23d	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/updates_model/jit	783537563	0.0016	0.173	7df1953f3d9e0a03	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-vm/updates_model/vm	783244200	0.0014	0.136	7df1953f3d9e0a03	faster: ADR 0088's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
+vm/updates_model/jit	782009212	0.0016	0.173	7df1953f3d9e0a03	faster: as_bool and tri build their error out of line (the walker's conditions), measured by perf.yml on 9de2dfc
+vm/updates_model/vm	781724404	0.0014	0.136	7df1953f3d9e0a03	faster: as_bool and tri build their error out of line (the walker's conditions), measured by perf.yml on 9de2dfc
 vm/updates_model/walker	1760498785.5	0.0468	0.620	7df1953f3d9e0a03	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
