@@ -331,6 +331,8 @@ pub(crate) fn run_program_prefixed(
     if let Some(k) = std_prefix.filter(|_| split_front_end()) {
         let walker = crate::launch::var_os("HELIX_NOVM").is_some();
         let (front, kept) = front_end_split(program, k, walker).map_err(|e| render_err(e, spans, multi))?;
+        // The front end's state is not needed to run, and the run's heap is the whole path's.
+        drop(kept);
         let ran = match front {
             FrontEnd::Walker => {
                 let mut interp = Interp::new();
@@ -355,7 +357,6 @@ pub(crate) fn run_program_prefixed(
                 vm::run(&prog, jit.as_ref()).map(|_| ()).map_err(|e| render_err(e, spans, multi))
             }
         };
-        drop(kept);
         return ran;
     }
     // The inferred receiver types feed the compiler so it can route

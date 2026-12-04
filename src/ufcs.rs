@@ -39,6 +39,7 @@ use std::collections::HashSet;
 /// Rewrite every method call whose receiver's proven type rules the method reading out
 /// into the free call it is. Runs once, after `types::check`, on the AST every engine
 /// and the JIT will consume — so all of them see the same program.
+#[inline(never)] // a cut point of `bench/embed` (`startup`), wherever it is called from
 pub fn resolve_by_type(program: &mut [Stmt], types: &TypeMap) {
     resolve_by_type_from(program, 0, types)
 }

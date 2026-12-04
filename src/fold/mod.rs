@@ -508,9 +508,6 @@ impl Folder {
         let statements_end = stmts.len();
         let mut before: Option<(u64, HashSet<String>, HashMap<String, usize>, specialize::Mark)> = None;
         let mut i = from;
-        let fuel_dbg = crate::launch::var_os("HELIX_FOLD_FUEL").is_some();
-        let originals = stmts.len();
-        let mut last_prefix = String::new();
         // Clones are appended as they are made and folded when the walk reaches them.
         while i < stmts.len() {
             if i == statements_end {
@@ -542,18 +539,6 @@ impl Folder {
                     sb.note_top(i, stmt);
                 }
             }
-            if fuel_dbg {
-                let pre = match &stmts[i] {
-                    Stmt::Func { name, .. } | Stmt::Assign { name, .. } => name.split('$').next().unwrap_or("").to_string(),
-                    _ => String::new(),
-                };
-                let kind = if i >= originals { "clone" } else { "stmt" };
-                let tag = format!("{kind}:{pre}");
-                if tag != last_prefix {
-                    eprintln!("FUEL at {i} entering {tag}: program_fuel={} futile={} nodes?", sb.program_fuel, sb.futile.len());
-                    last_prefix = tag;
-                }
-            }
             let pending = sp.take_pending();
             if !pending.is_empty() {
                 if self.dumping {
@@ -572,11 +557,7 @@ impl Folder {
         if let Some((fuel, futile, pending, mark)) = before {
             self.take_back(fuel, futile, pending, mark);
         }
-        let (sb, sp) = (&mut self.sb, &mut self.sp);
-        if fuel_dbg {
-            eprintln!("FUEL end of fold_from({from}): program_fuel={} futile={}", sb.program_fuel, sb.futile.len());
-        }
-        let hoisted = sp.take_hoisted();
+        let hoisted = self.sp.take_hoisted();
         if !hoisted.is_empty() {
             self.hoisted.push((from, hoisted));
         }
