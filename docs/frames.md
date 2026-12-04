@@ -332,6 +332,15 @@ the runtime compares the list with the last one, by key, and a frame says what c
 - A frame that a renderer drops while it starts over (after `App::resend`, until a frame with
   `client`) may carry requests: a host keeps the requests it reads from every frame, applied or
   not.
+- **A request is in flight until a renderer that took it answers.** The renderers that took one
+  are the subscribers whose frame carried its `add`. When every one of them has gone (a page
+  reloaded or closed) the runtime answers the app itself, `{status: "error", error: "the page
+  that took this request closed before answering"}`, and never sends it again by itself (a
+  notification must not fire twice): asking again is the app's decision. An embedding host's
+  link is never counted gone: the host keeps its requests across its renderer's recreation and
+  the process (D3).
+- An answer that reaches `update` in a round whose view fails is undone with the round's other
+  events, and given again at the start of the next round: `update` gets it exactly once.
 
 **The answer** is an event the renderer posts (or the host sends, `Event::result`):
 `{"request": <key>, "result": {"status": …}}`, at most **65,536 characters** of JSON; a larger
@@ -378,17 +387,19 @@ Every field of `args` is optional unless said; a renderer ignores one it does no
 | `permission.status` | none | `kind` (required): a family, `"camera"` | `"granted"`, `"denied"`, `"blocked"` or `"undetermined"`, without prompting |
 | `camera.take` | camera | `quality` (0 to 1) | `{path}` |
 | `photos.pick` | photos | `multiple` (Bool) | `{paths}` |
-| `location.current` | location | `accuracy`: `"coarse"` or `"fine"` | `{latitude, longitude, accuracy}` (metres) |
+| `location.current` | location | `high_accuracy` (Bool), `timeout_ms` (default 30,000) | `{latitude, longitude, accuracy}` (degrees, degrees, metres); a timeout is `error` |
 | `biometric.verify` | biometric | `reason` (required): what the person is asked to confirm | none |
 | `sign_in.browser` | sign_in | `url` (required): the authorization URL; `redirect`: the URL to come back on | `{url}`: the URL it came back on (code and state in its query). **Secret.** |
 | `push.token` | notifications | none | `{token}` |
 
-The first nine are ADR 0071's first kinds; the last six are reserved with their families, and
-their arguments and results are settled when a shell implements them. The page script (below)
-does `share`, `clipboard.read`, `clipboard.write`, `haptic` (where `navigator.vibrate` exists),
-`open_url` (not in an app's own window), `notify.local`, `notify.cancel` and `permission.status`
-(`notifications`, `camera`, `location`, `clipboard`; `share` and `haptics` are `granted`), and
-answers every other kind `unsupported`.
+The first nine are ADR 0071's first kinds; `location.current` is settled too, and the other
+five are reserved with their families, their arguments and results settled when a shell
+implements them. The page script (below) does `share`, `clipboard.read`, `clipboard.write`,
+`haptic` (where `navigator.vibrate` exists), `open_url` (not in an app's own window),
+`notify.local`, `notify.cancel`, `location.current` (`navigator.geolocation`: refused is
+`blocked` when the browser now refuses without asking, else `denied`; a timeout or no position
+is `error`) and `permission.status` (`notifications`, `camera`, `location`, `clipboard`; `share`
+and `haptics` are `granted`), and answers every other kind `unsupported`.
 
 ## The page script
 

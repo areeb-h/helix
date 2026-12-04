@@ -1018,7 +1018,7 @@ fn request_diff(state, wanted) = do {
   {
     state: wanted.reduce(dict(), (d, w) => do {
       old = state.get(w.key)
-      d.insert(w.key, if old.is_missing() then {msg: w.msg, kind: w.request, flight: true} else {...old, msg: w.msg})
+      d.insert(w.key, if old.is_missing() then {msg: w.msg, kind: w.request, flight: true, takers: []} else {...old, msg: w.msg})
     }),
     add: wanted.filter((w) => state.get(w.key).is_missing()),
     cancel: state.keys().filter((k) => state.get(k).flight and not keys.contains(k)),
@@ -1090,7 +1090,7 @@ fn requests_begun(spec, model, rq0, in_flight, granted, upd) = do {
   kept = in_flight.filter((k) => type_of(k) == "String")
   gone = kept.filter((k) => not keys.contains(k))
   logged = if gone.count() == 0 then false else elog("requests: the restored model no longer asks for {gone.map((k) => k.to_json()).join(", ")}, which the host had in flight; cancelled")
-  rq = wanted.filter((w) => kept.contains(w.key)).reduce(rq0, (d, w) => d.insert(w.key, {msg: w.msg, kind: w.request, flight: true}))
+  rq = wanted.filter((w) => kept.contains(w.key)).reduce(rq0, (d, w) => d.insert(w.key, {msg: w.msg, kind: w.request, flight: true, takers: []}))
   asked(spec, model, rq, {add: [], cancel: gone}, granted, upd, REQUEST_PASSES)
 }
 
@@ -1099,6 +1099,60 @@ fn granted_here(family) = request_granted(family)
 
 # What waits to go to the host, or `missing` when nothing does.
 fn requests_pending(out) = if out.add.count() == 0 and out.cancel.count() == 0 then missing else out
+
+# The answers of a round whose view failed (ADR 0071): that round's events were undone, the
+# answers with them, and the requests went back in flight; they are taken again at the start of
+# the next round, before its own events, so `update` gets each exactly once. Not taped again:
+# the recording holds them from the round they arrived in.
+fn requests_redone(spec, rt, model) = do {
+  base = {model: model, rt: rt, keep: [], streams: [], changed: false, acks: [], resubscribed: false}
+  redo = rt.get("redo") ?? []
+  if redo.count() == 0 then base else do {
+    s = redo.reduce({model: model, rq: rt.rq, done: []}, (a, r) => do {
+      t = request_taken(a.rq, r.body, r.size)
+      if t.ok then {model: step_untaped(spec, a.model, t.event), rq: t.rq, done: a.done.concat([r])} else a
+    })
+    {...base, model: s.model, rt: {...rt, rq: s.rq, redo: [], redone: s.done}, changed: true}
+  }
+}
+
+# One event through `update` without the tape: an answer given again after an undone round.
+fn step_untaped(spec, model, ev) = do {
+  next = try (spec.update)(model, ev)
+  if next.ok then next.value else do {
+    logged = elog("update failed on {ev.to_json()}: {next.error}")
+    model
+  }
+}
+
+# A request is in flight until a renderer that took it answers. When every renderer that took
+# one has gone (a page reloaded, a tab closed) it never will: the app is told, with an `error`,
+# so it can ask again from an action of the person's. Never sent again by itself — a
+# notification must not fire twice. An embedding host keeps its requests across its own
+# renderer's recreation and the process (D3), so its link's are never lost.
+REQUEST_LOST = "the page that took this request closed before answering"
+fn requests_lost(spec, st) = if (st.rt.get("transport") ?? "") == "host" then st else do {
+  rq = st.rt.rq
+  gone = rq.keys().filter((k) => do {
+    e = rq.get(k)
+    e.flight and e.takers.count() > 0 and not e.takers.any((s) => s.is_open())
+  })
+  if gone.count() == 0 then st else do {
+    evs = gone.map((k) => {msg: rq.get(k).msg, value: {status: "error", error: REQUEST_LOST}, key: k})
+    rq1 = gone.reduce(rq, (d, k) => d.insert(k, {...d.get(k), flight: false, takers: []}))
+    {...st, model: evs.reduce(st.model, (m, ev) => step(spec, m, ev)), rt: {...st.rt, rq: rq1}, changed: true}
+  }
+}
+
+# The requests after a round's frames: who took what was sent (`takers`, the subscribers whose
+# frame carried it), what still waits for a subscriber, and — when the round's view failed —
+# the state the round found and the answers to give again.
+fn requests_after(rt0, rt2, ask, waiting, drawn, took) = do {
+  rq = if ask.is_missing() then rt2.rq else if drawn then ask.rq else rt0.rq
+  sent = not waiting.is_missing() and took.count() > 0
+  rq1 = if not sent then rq else waiting.add.reduce(rq, (d, a) => if d.get(a.key).is_missing() then d else d.insert(a.key, {...d.get(a.key), takers: took}))
+  {...rt2, rq: rq1, rq_out: if sent then missing else if waiting.is_missing() then rt2.rq_out else waiting, took: [], redone: [], redo: if drawn then [] else (rt2.get("redone") ?? []).concat(rt2.get("took") ?? [])}
+}
 
 # The loop's start: what the first model asks for (with the keys the host already sent, D3),
 # for an app that has requests. `out` waits for the first frame a subscriber is sent.
@@ -3364,6 +3418,20 @@ CLIENT = """
         const ms = Number.isFinite(a.ms) ? Math.max(1, Math.min(1000, a.ms)) : ({ light: 10, medium: 20, heavy: 40 })[a.style] || 15;
         return navigator.vibrate(ms) ? { status: 'ok' } : { status: 'denied' };
       }
+      case 'location.current': {
+        if (!navigator.geolocation) return NO;
+        const opts = { enableHighAccuracy: a.high_accuracy === true, maximumAge: 0, timeout: Number.isFinite(a.timeout_ms) && a.timeout_ms > 0 ? a.timeout_ms : 30000 };
+        return new Promise((done) => navigator.geolocation.getCurrentPosition(
+          (p) => done({ status: 'ok', value: { latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: p.coords.accuracy } }),
+          (e) => {
+            if (e.code === 3) return done({ status: 'error', error: 'the position did not come within ' + opts.timeout + ' ms' });
+            if (e.code !== 1) return done({ status: 'error', error: String(e.message || 'the position is unavailable') });
+            // Refused: for good when the browser now says so without asking, else this time.
+            const q = navigator.permissions && navigator.permissions.query ? navigator.permissions.query({ name: 'geolocation' }) : Promise.reject(new Error());
+            q.then((s) => done({ status: s.state === 'denied' ? 'blocked' : 'denied' }), () => done({ status: 'denied' }));
+          },
+          opts));
+      }
       case 'permission.status': {
         const f = String(a.kind ?? '');
         if (f === 'share' || f === 'haptics') return { status: 'ok', value: 'granted' };
@@ -4129,15 +4197,17 @@ fn route(spec, st, c, req) = match "{req.method} {req.path}" {
       # A report of the environment (`ui.environment`): kept, and given to `update` if it listens.
       sent = c.respond({status: 204, text: ""})
       environment_due(spec, {...st, rt: {...st.rt, env: environment_record(ev.environment)}, keep: st.keep.concat([c])})
-    } else if not ev.get("request").is_missing() then do {
-      # The host's answer to a request (ADR 0071): the event its message names, when its key is
-      # in flight; dropped, and said, when it is not.
+    } else if st.rt.asks and not ev.get("request").is_missing() then do {
+      # The host's answer to a request (ADR 0071), read only by an app that has requests: the
+      # event its message names, when its key is in flight; dropped, and said, when it is not.
+      # It is kept for the round (`took`), so a round whose view fails gives it again.
       sent = c.respond({status: 204, text: ""})
-      t = request_taken(st.rt.get("rq") ?? dict(), ev, req.body.count())
+      size = req.body.count()
+      t = request_taken(st.rt.rq, ev, size)
       if not t.ok then do {
         logged = elog(t.why)
         {...st, keep: st.keep.concat([c])}
-      } else environment_due(spec, {...st, model: step(spec, st.model, t.event, t.taped), rt: {...st.rt, rq: t.rq}, keep: st.keep.concat([c]), changed: true})
+      } else environment_due(spec, {...st, model: step(spec, st.model, t.event, t.taped), rt: {...st.rt, rq: t.rq, took: (st.rt.get("took") ?? []).concat([{body: ev, size: size}])}, keep: st.keep.concat([c]), changed: true})
     } else do {
       sent = c.respond({status: 204, text: ""})
       environment_due(spec, {...st, model: step(spec, st.model, ev), keep: st.keep.concat([c]), changed: true, acks: st.acks.concat(ack_of(ev))})
@@ -4566,22 +4636,25 @@ fn first_frame(ops, theme, rt, acks = [], asks = missing) = do {
 # `tree` is the view every current subscriber is showing. A change sends them its diff — and
 # nothing at all when the diff is empty, as a timer whose `update` changed nothing leaves it; a
 # client that has just subscribed gets the whole tree instead (`view_diff(missing, tree)`).
-fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
+fn serve(l, spec, rt, model, tree, conns, streams, timers, asking) = do {
   # The streams are waited on too: one whose reader was slower than a frame keeps the rest of
   # it in a backlog, which `wait` writes as soon as the reader makes room — without it, an idle
   # app's last frame stayed half-delivered until it sent another.
   ready = l.wait(conns.concat(streams), sleep_ms(timers, clock_monotonic(), rt.get("transport") ?? ""))
   fresh = l.accept_poll()
   live = if fresh.is_missing() then conns else conns.concat([fresh])
-  st = live.reduce({model: model, rt: rt, keep: [], streams: [], changed: false, acks: [], resubscribed: false}, (s, c) => handle(spec, s, c))
+  # An app with host requests (ADR 0071) first takes again the answers of a round whose view
+  # failed, and after the round's requests answers those whose every renderer went away.
+  # `asking` is fixed for the run: an app without requests does neither.
+  st0 = if asking then requests_redone(spec, rt, model) else {model: model, rt: rt, keep: [], streams: [], changed: false, acks: [], resubscribed: false}
+  st1 = live.reduce(st0, (s, c) => handle(spec, s, c))
+  st = if asking then requests_lost(spec, st1) else st1
   t = clock_monotonic()
   due = timers.filter((x) => x.due <= t and not x.fired)
   timed = due.reduce(st.model, (m, x) => step(spec, m, {msg: x.msg, value: now()}))
   changed_now = st.changed or due.count() > 0
   # Host requests (ADR 0071): compared only for an app that has them, and only after a round
-  # that changed its model (the list is a function of the model). An app without them pays
-  # `asking`, one flag, and nothing else.
-  asking = st.rt.asks
+  # that changed its model (the list is a function of the model).
   ask = if asking and changed_now then asked(spec, timed, st.rt.rq, st.rt.rq_out ?? NO_REQUESTS, granted_here, (m, ev) => step(spec, m, ev), REQUEST_PASSES) else missing
   ticked = if asking and not ask.is_missing() then ask.model else timed
   # A view that raises must not end the app either. The events of this round are undone — the
@@ -4623,9 +4696,9 @@ fn serve(l, spec, rt, model, tree, conns, streams, timers) = do {
     f = first_frame(view_diff(missing, next), theme, rt2, st.acks, waiting)
     st.streams.filter((s) => s.send(f))
   }
-  rt3 = if not asking then rt2 else if ask.is_missing() and waiting.is_missing() then rt2 else {...rt2, rq: if ask.is_missing() then rt2.rq else if drawn.ok then ask.rq else rt.rq, rq_out: if waiting.is_missing() or kept.count() + first.count() > 0 then missing else waiting}
+  rt3 = if asking then requests_after(rt, rt2, ask, waiting, drawn.ok, kept.concat(first)) else rt2
   later = schedule(timers.map((x) => if x.due <= t then advance(x, t) else x), subs_of(spec, ticked), t)
-  serve(l, spec, rt3, ticked, next, st.keep, kept.concat(first), later)
+  serve(l, spec, rt3, ticked, next, st.keep, kept.concat(first), later, asking)
 }
 
 # --- Hot reload. ---------------------------------------------------------------------------
@@ -4752,7 +4825,7 @@ export fn app(spec) = if stylesheet_of(spec) != "" and TAPE == "replay" then rep
     began = if host.is_missing() and spec.get("requests").is_missing() then spec else {...spec, init: b.model}
     rt = runtime(began, 0, generation)
     noted = unset_said(rt)
-    serve(local, spec, {...rt, transport: if host.is_missing() then "window" else "host", rq: b.rq, rq_out: b.out}, b.model, (spec.view)(b.model), [], [], schedule([], subs_of(spec, b.model), clock_monotonic()))
+    serve(local, spec, {...rt, transport: if host.is_missing() then "window" else "host", rq: b.rq, rq_out: b.out}, b.model, (spec.view)(b.model), [], [], schedule([], subs_of(spec, b.model), clock_monotonic()), rt.asks)
   }
 }
 
@@ -4784,7 +4857,7 @@ fn serve_tcp(spec, windowed, generation) = do {
   # true` opens it there, as `open: true` does. Under `--watch` it opens once, not per reload.
   wants_open = if spec.get("open").is_missing() then false else spec.open
   opened = if reload then false else if windowed or wants_open then open_url(url) else false
-  serve(l, spec, rt, b.model, (spec.view)(b.model), [], [], schedule([], subs_of(spec, b.model), clock_monotonic()))
+  serve(l, spec, rt, b.model, (spec.view)(b.model), [], [], schedule([], subs_of(spec, b.model), clock_monotonic()), rt.asks)
 }
 
 # The first free port from `port`: another dev server on 8080 should not stop an app starting.

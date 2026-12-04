@@ -141,7 +141,12 @@ docs/frames.md, "Requests", has the statuses (`ok`, `cancelled`, `denied` with `
   again**, and the result, when the platform delivers it, goes in with `Event::result` as usual.
   A key the restored model no longer asks for comes back in the first frame's `cancel`.
 - A frame dropped while the renderer starts over (after `App::resend`) may carry requests: read
-  `requests` from every frame, applied or not.
+  `requests` from every frame, applied or not. A host's requests are never failed for a lost
+  renderer (a page's are, when every page that took one has closed): they wait for its answer.
+- **Purposes.** For the camera, photos, location and contacts the platform shows the person why
+  the app asks. The app says it in `helix.toml`, `[capabilities.purpose]` (`camera = "To
+  photograph a receipt"`), and `helix effects --json` gives it with each kind, for the shell's
+  `Info.plist` and its Android rationale.
 
 A secret kind's answer (`sign_in.browser`) is recorded without its value (D6); `helix replay
 app.helix session.jsonl --fixtures answers.json` replays it from a file. In tests, `ui.simulate`

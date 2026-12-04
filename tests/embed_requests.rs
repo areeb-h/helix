@@ -206,3 +206,44 @@ fn a_result_is_a_json_object() {
     assert!(Event::result("k", "7").is_err());
     assert!(Event::result("k", "{nope").is_err());
 }
+
+/// An answer that arrives in a round whose view fails is not lost: the round's events are undone,
+/// the answer with them, and it is given again at the start of the next round — exactly once.
+#[test]
+fn an_answer_in_a_round_whose_view_fails_is_given_again_once() {
+    let _one = one_at_a_time();
+    const FRAGILE: &str = r#"import std.ui
+init = {shooting: false, photo: "", got: 0, ready: false}
+fn update(m, e) = match e.msg {
+  "shoot" => {...m, shooting: true},
+  "photo" => {...m, shooting: false, photo: (e.value.get("value") ?? {}).get("path") ?? "", got: m.got + 1},
+  "ready" => {...m, ready: true},
+  _ => m,
+}
+fn requests(m) = if m.shooting then [ui.request("photo", "camera.take")] else []
+fn view(m) = if m.photo != "" and not m.ready then raise("not ready for a photo") else ui.text("got {m.got}: {m.photo}")
+fn main() = ui.app({title: "Fragile", init: init, update: update, view: view, requests: requests})
+"#;
+    let (on_frame, rx) = frames_into();
+    let (on_output, said) = output_into();
+    let app = App::start(Config { authority: grants(), on_output, ..Config::new(Program::source("fragile.helix", FRAGILE), on_frame) }).expect("the app starts");
+    next_frame(&rx, "the first screen");
+    app.send(click("shoot")).unwrap();
+    assert_eq!(requests_of(&next_frame(&rx, "asked"))["add"][0]["key"], "photo");
+    // The answer: its view raises, the round is undone, no frame.
+    app.send(Event::result("photo", r#"{"status":"ok","value":{"path":"a.jpg"}}"#).unwrap()).unwrap();
+    app.send(click("ready")).unwrap();
+    let shown = next_frame(&rx, "the next round");
+    assert!(shown.contains("got 1: a.jpg"), "the answer reached update once, in the next round: {shown}");
+    assert!(requests_of(&shown).is_null(), "{shown}");
+    // Nothing more: it was given exactly once.
+    app.send(click("ready")).unwrap();
+    app.send(Event::result("photo", r#"{"status":"ok","value":{"path":"b.jpg"}}"#).unwrap()).unwrap();
+    app.send(click("shoot")).unwrap();
+    let again = next_frame(&rx, "asked again");
+    assert_eq!(requests_of(&again)["add"][0]["key"], "photo");
+    assert_eq!(app.stop(), Exit::Stopped);
+    let errs = errors(&said);
+    assert!(errs.contains("not ready for a photo") && errs.contains("were undone"), "{errs}");
+    assert!(errs.contains("a result for the request \"photo\", which is not in flight"), "the second answer is dropped: {errs}");
+}
