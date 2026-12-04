@@ -254,7 +254,7 @@ fn split_front_end() -> bool {
 enum FrontEnd {
     /// The walker runs the program itself.
     Walker,
-    Compiled(bytecode::Program),
+    Compiled(Box<bytecode::Program>),
 }
 
 /// What the split front end built over std and keeps until the program has run: a
@@ -307,9 +307,9 @@ fn front_end_split(program: &mut Vec<ast::Stmt>, k: usize, walker: bool) -> Resu
             c.set_types(types);
             c.compile_from(program, base)
                 .map_err(|_| crate::error::HelixError::new("internal error: the compiler could not lower a type-checked program (please report)", 0, 0))?;
-            FrontEnd::Compiled(compiling.take().unwrap().finish(program).map_err(|_| {
+            FrontEnd::Compiled(Box::new(compiling.take().unwrap().finish(program).map_err(|_| {
                 crate::error::HelixError::new("internal error: the compiler could not lower a type-checked program (please report)", 0, 0)
-            })?)
+            })?))
         }
     };
     Ok((front, (checker, folder)))

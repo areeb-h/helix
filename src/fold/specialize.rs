@@ -282,12 +282,19 @@ pub(crate) struct Mark {
     nodes: usize,
 }
 
+/// A memo key: the function and what its call site knows.
+type MemoKey = (String, Vec<Binding>);
+/// A devirtualized closure, kept alive while its address is a key, and its function.
+type ByClosure = (Rc<FuncVal>, Option<String>);
+/// A record's closure-valued fields.
+type BoundFields = Vec<(String, Rc<FuncVal>)>;
+
 /// What a [`Specializer`] learnt since a [`Mark`] (ADR 0076).
 pub(crate) struct Learnt {
-    memo: Vec<((String, Vec<Binding>), MemoEntry)>,
+    memo: Vec<(MemoKey, MemoEntry)>,
     devirt: Vec<((String, String), Option<String>)>,
-    devirt_by_closure: Vec<(usize, (Rc<FuncVal>, Option<String>))>,
-    bound: Vec<(String, Vec<(String, Rc<FuncVal>)>)>,
+    devirt_by_closure: Vec<(usize, ByClosure)>,
+    bound: Vec<(String, BoundFields)>,
     globals: Vec<String>,
     total: usize,
     nodes: usize,

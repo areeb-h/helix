@@ -106,6 +106,13 @@ pub static ENV: &[EnvDoc] = &[
         notes: "The A/B switch for what specialization saves. Same rule as HELIX_NOFOLD, which it rides on: speed changes, answers do not. Keywords: specialize, shape, clone, devirtualize, disable, oracle, differential, debug, load.",
     },
     EnvDoc {
+        name: "HELIX_STD_WHOLE",
+        values: "any value (presence is what counts)",
+        default: "unset — a program whose first module is compiled-in std has std's front end run first, on its own, and the app's continue from it",
+        doc: "Runs the front end (check, fold, compile) over the whole program at once, as before ADR 0076, instead of std's half first and the app's half after it.",
+        notes: "The A/B switch for ADR 0076's split (a prototype): answers, errors and frames are the same either way. Not read by an embedded process (ADR 0069 D4). Keywords: std, start-up, front end, split, differential, debug, load.",
+    },
+    EnvDoc {
         name: "HELIX_FOLD_DUMP",
         values: "1, all, or a piece of a name",
         default: "unset — nothing is printed",

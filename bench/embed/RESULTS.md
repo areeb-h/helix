@@ -544,3 +544,81 @@ user `fn every` and `fn type_of` beside `ui.every`, a project's own `std/ui.heli
 three engines (`--replay` for the apps) and under `check`, `check --json --lint` and `effects`,
 and with `HELIX_PATH` pointing at a byte-identical std (read from the image) and at an edited one
 (parsed): 1,038 runs over 164 programs, exit status, stdout and stderr byte-identical in all.
+
+### 9.7 std's front end split from the app's (ADR 0076, prototype; not to land alone)
+
+ADR 0070 left the check, the fold and the compile of std.ui in every start (stopwatch 125.8 M of
+156.5 M). ADR 0076 finds that std's half of each is a function of std's text alone once std's
+clones are folded with std (D2), and splits the front end at the end of module 0
+(`run::std_prefix_ready`). The prototype runs both halves live: it proves the split exact and
+measures what the app's half costs, which is what a start costs once std's half is read from an
+image (not built). Base `12132fe`; Ir under callgrind, deterministic (two runs agree to 0.01%).
+
+**The app's half** — `std_prefix_ready` to the first frame (`embed-bench --exit-at-first-frame`):
+the app's check, fold, rewrite and compile, then the run to the first frame. "Live state
+dropped" is freeing the std-sized state the prototype built (4.2–4.8 M); an image read lazily does
+not build most of it.
+
+| app | base, `App::start` → first frame | app's half | of which: live state dropped | app's parse | base − (app's half + parse) |
+|---|---:|---:|---:|---:|---:|
+| stopwatch | 156.5 M | 27.0 M | 4.2 M | 1.2 M | **−128.3 M (−82%)** |
+| clock | 151.0 M | 22.5 M | 4.1 M | 0.3 M | **−128.2 M (−85%)** |
+| gallery | 456.3 M | 313.7 M | 4.8 M | 12.1 M | **−130.5 M (−29%)** |
+
+The last column is before the image read, which is not measured: ADR 0070's read of std's whole
+parse is 16.9 M, and D3 reads per function, on first use.
+
+**It does not grow with std.** Unused std code added: copies of std.ui's chart section (139
+lines, 22 functions and constants, renamed and unexported; 4 copies is 556 lines, the size of host
+requests). std.ui is read from `HELIX_PATH`, so it is parsed, and the parse is counted in neither
+column. Front end only (check, fold, rewrite, compile), `helix run`:
+
+| program | copies | base: whole front end | split: app's half |
+|---|---:|---:|---:|
+| `import std.ui` + `print(1)` | 0 / 4 / 8 | 116.0 / 150.9 / 186.4 M | 0.68 / 0.95 / 1.23 M |
+| stopwatch | 0 / 4 / 8 | 125.8 / 161.0 / 196.2 M | 10.15 / 10.56 / 10.82 M |
+| gallery | 0 / 4 / 8 | 242.3 / 276.9 / 312.9 M | 125.2 / 126.1 / 126.9 M |
+
+Today every 556 lines of std cost every app ~35 M (host requests' were 29.7 M). The app's half
+grows 0.3–0.9 M per 556 lines, 1–2.5% of that: passes in the continuation that still walk a
+std-sized list — the bytecode compiler resolves a name by a linear search of its globals and
+functions (`Compiler::resolve`, `ufcs_fn_slot`), and hoisting re-keys every statement's root
+type (`Folder::place_hoisted`). D3 keeps them per module (name tables as maps).
+
+**Run live, the split costs more** (`startup`, interleaved base, after, base, after):
+
+| | base (2 runs) | prototype (2 runs) | change |
+|---|---:|---:|---:|
+| stopwatch, `App::start` → first frame | 156,565,007 / 156,550,034 | 169,482,707 / 169,507,130 | +8.3% |
+| gallery | 456,316,205 / 456,323,686 | 469,203,037 / 469,181,949 | +2.8% |
+
+The extra 13 M is the split's bookkeeping with nothing saved: the checker's copy of std's bodies
+(`own_bodies`, 3.9 M), freeing std's state (4.2 M), the analyses' second pass and per-module
+re-keying.
+
+**Per event**, `events`, send → `on_frame`, median of cycles 2–4:
+
+| event | base (2 runs) | prototype (2 runs) | change |
+|---|---:|---:|---:|
+| stopwatch start | 454,448 / 453,836 | 453,086 / 453,003 | −0.2% |
+| stopwatch lap | 487,494 / 486,918 | 487,251 / 487,251 | 0.0% |
+| stopwatch stop | 495,405 / 495,487 | 493,479 / 492,949 | −0.4% |
+| stopwatch reset | 425,100 / 424,828 | 424,139 / 424,095 | −0.2% |
+| gallery tab: preferences | 33,025,329 / 33,023,918 | 33,041,207 / 33,043,683 | +0.05% |
+| gallery tab: about | 32,934,743 / 32,934,113 | 33,003,491 / 33,007,562 | +0.2% |
+| gallery tab: account | 32,872,086 / 32,870,571 | 33,022,356 / 33,023,004 | +0.5% |
+
+Outside ±0.1%. The stopwatch runs the same program (its fold is identical but for clone numbers,
+`name$N`, which move because std's clones are now numbered first): its events are 0–0.4% cheaper.
+The gallery's std clones are folded now (D2) where the gallery's statements used to leave them no
+fuel — `contrast(fg, WHITE)` now has `WHITE`'s bytes as a constant — and a tab switch is up to
+0.5% dearer, and its `on_frame` → wait 3% cheaper (1.555 → 1.510 M). Not traced function by
+function; the final check is with the image, which changes the heap again.
+
+Frames: stopwatch and gallery replays are byte-identical to base on the VM and the walker. Over
+all 30 std-importing programs in `tests/` and `examples/`, split against whole
+(`HELIX_STD_WHOLE=1`): output identical in every one; the app's fold (statements and clones)
+identical modulo clone numbers in every one; std's clones differ in the 5 where the app starved
+them (gallery, design-lab, ui_design, ui_gestures, v0.15.0-claims).
+
+GATE-RESULTS

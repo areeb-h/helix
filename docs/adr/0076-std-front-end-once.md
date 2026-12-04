@@ -32,8 +32,8 @@ is most of a small app's start (`bench/embed startup`, main at `12132fe`):
 | running: `runtime`, `serve`, the first view and frame | 12.6 M | 8.1% |
 | **total** | **156.5 M** | |
 
-A program that is only `import std.ui` and `print(1)` spends 132 M of the same; the stopwatch's own
-code adds 11 M. So start-up is priced by std's size, and every line added to std is paid by every
+A program that is only `import std.ui` and `print(1)` spends 116.0 M in the check, fold, rewrite
+and compile, against the stopwatch's 125.8 M: the stopwatch's own code is 10 M of it. So start-up is priced by std's size, and every line added to std is paid by every
 app at every start: host requests' fold +13.9 M, compile +10.5 M, read and check +5.3 M (stopwatch
 +19.9%, gallery +5.3%), though no app in the bench uses them.
 
@@ -182,13 +182,30 @@ walker. The gate passes with the split on (below).
 **What the app's half costs** — from the cut point to the first frame, which is what an app pays
 once std's half is read from an image (plus the image read, below):
 
-RESULTS-CONTINUATION
+| app | base, start → first frame | app's half (its front end, then its run to the first frame) | app's parse | base minus both |
+|---|---:|---:|---:|---:|
+| stopwatch | 156.5 M | 27.0 M | 1.2 M | −128.3 M (−82%) |
+| clock | 151.0 M | 22.5 M | 0.3 M | −128.2 M (−85%) |
+| gallery | 456.3 M | 313.7 M | 12.1 M | −130.5 M (−29%) |
+
+The app's half includes 4.1–4.8 M of freeing the std-sized state the prototype builds live; most
+of it is never built from a lazily read image.
 
 **It does not grow with std.** The same, with unused std code added (copies of std.ui's chart
 section, renamed and unexported, 139 lines each; std.ui read from the text, so the parse is
 counted in neither):
 
-RESULTS-SCALING
+| program | std copies added | today: whole front end | split: app's half |
+|---|---:|---:|---:|
+| `import std.ui` + `print(1)` | 0 / 4 / 8 | 116.0 / 150.9 / 186.4 M | 0.68 / 0.95 / 1.23 M |
+| stopwatch | 0 / 4 / 8 | 125.8 / 161.0 / 196.2 M | 10.15 / 10.56 / 10.82 M |
+| gallery | 0 / 4 / 8 | 242.3 / 276.9 / 312.9 M | 125.2 / 126.1 / 126.9 M |
+
+Today 556 lines of std (four copies; host requests' size) cost every app ~35 M. The app's half
+grows by 0.3–0.9 M for them, 1–2.5% of that, from two passes that still walk a std-sized list:
+the bytecode compiler resolves a name by a linear search of its globals and functions
+(`Compiler::resolve`), and hoisting re-keys every statement's root type
+(`Folder::place_hoisted`). The image keeps both per module (D3: the name tables as maps).
 
 **The image read is not measured**, because the image is not built. It is bounded: reading all of
 std's parse back costs 16.9 M (ADR 0070); a lazy read costs in proportion to the functions the app
@@ -196,7 +213,18 @@ touches.
 
 **Run live, the split costs** (`startup`, two interleaved runs each; the per-event rows):
 
-RESULTS-LIVE
+| | base | prototype | change |
+|---|---:|---:|---:|
+| stopwatch start-up | 156.57 / 156.55 M | 169.48 / 169.51 M | +8.3% |
+| gallery start-up | 456.32 / 456.32 M | 469.20 / 469.18 M | +2.8% |
+| stopwatch events, send → `on_frame` | 424.8–495.5 K | 424.1–493.5 K | −0.4% to 0.0% |
+| gallery tab switch | 32.87–33.03 M | 33.00–33.04 M | +0.05% to +0.5% |
+
+Per event is outside the ±0.1% the goal asks. The stopwatch runs the same program (clone numbers
+aside) and its events are slightly cheaper; the gallery's std clones are now folded (D2: its own
+statements used to leave them no fuel), and a tab switch is up to 0.5% dearer while the work after
+the frame is 3% cheaper. This has to be measured again with the image, which changes the heap
+again, and traced if it stays.
 
 ## Consequences
 
@@ -209,7 +237,7 @@ RESULTS-LIVE
 - Every change to `src/` that alters std's half needs the image remade (the gate says so), as a
   parser change needs 0070's.
 - The prototype alone is not worth landing: run live, the split costs more than the whole path
-  (RESULTS-LIVE-SHORT), because it adds the bookkeeping of D1 and D2 and saves nothing.
+  (stopwatch +8.3%, gallery +2.8%), because it adds the bookkeeping of D1 and D2 and saves nothing.
 
 ## Not done
 
@@ -219,12 +247,17 @@ RESULTS-LIVE
   the walker and JIT (bodies). That is the bulk of the work, and it is where the start-up is won.
 - **`helix check`** (the CLI's whole-program path) still checks whole; it can take the split
   when the image exists.
+- **The compiler's name lookups** (`Compiler::resolve`, `ufcs_fn_slot`) search the globals and
+  functions linearly; with std's tables read from an image they should be maps, which would also
+  speed up today's whole path.
+- **Per-event cost** is outside ±0.1% for the gallery (above), not yet traced.
 
 ## Rejected
 
 - **Reachability alone** — checking, folding and compiling only the std functions the app can
-  reach. Host requests sit on the path every app runs (`serve`, `first_frame`, `step` call into
-  them), so an app reaches them whether it makes requests or not; the gallery reaches most of std.
+  reach. Host requests sit on the path every app runs (`app` calls `begin_asking` for every
+  app, and `serve_asking` is a branch of `app`), so an app reaches them whether it makes requests
+  or not; the gallery reaches most of std.
   It would also move the fold's budget: dropping std statements changes what the app's statements
   find left, unless std's spend is replayed as a constant — which is D2's bookkeeping, without D2's
   guarantee.

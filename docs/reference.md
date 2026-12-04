@@ -1769,6 +1769,15 @@ Turns load-time specialization off (ADR 0051): no clone of a function is made fo
 
 **Note:** The A/B switch for what specialization saves. Same rule as HELIX_NOFOLD, which it rides on: speed changes, answers do not. Keywords: specialize, shape, clone, devirtualize, disable, oracle, differential, debug, load.
 
+### `HELIX_STD_WHOLE`
+
+Runs the front end (check, fold, compile) over the whole program at once, as before ADR 0076, instead of std's half first and the app's half after it.
+
+- **Values:** any value (presence is what counts)
+- **Unset:** unset — a program whose first module is compiled-in std has std's front end run first, on its own, and the app's continue from it
+
+**Note:** The A/B switch for ADR 0076's split (a prototype): answers, errors and frames are the same either way. Not read by an embedded process (ADR 0069 D4). Keywords: std, start-up, front end, split, differential, debug, load.
+
 ### `HELIX_FOLD_DUMP`
 
 Prints, on stderr, every statement the load-time passes made (ADR 0050, 0051) — a clone of a function for what a call site knows, a closure seen through a held record, a hoisted capture; their names carry a `$` — whose name contains the value (`1` for all of them; `all` for every function and binding of the program, the rewritten call sites included), as the tree the compiler will see.

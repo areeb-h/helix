@@ -443,6 +443,14 @@ pub(crate) struct Folder {
     deferred: Option<Deferred>,
 }
 
+/// The fold's state where a module's clones begin, to be restored after them (ADR 0076).
+struct Before {
+    fuel: u64,
+    futile: HashSet<String>,
+    pending: HashMap<String, usize>,
+    mark: specialize::Mark,
+}
+
 /// How [`Folder::fold_from`] orders a module's clones against the module after it.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Clones {
@@ -506,7 +514,7 @@ impl Folder {
     /// [`Folder::fold_from`], with the module's clones ordered by `clones`.
     pub(crate) fn fold_module(&mut self, stmts: &mut Vec<Stmt>, from: usize, clones: Clones) -> Result<(), HelixError> {
         let statements_end = stmts.len();
-        let mut before: Option<(u64, HashSet<String>, HashMap<String, usize>, specialize::Mark)> = None;
+        let mut before: Option<Before> = None;
         let mut i = from;
         // Clones are appended as they are made and folded when the walk reaches them.
         while i < stmts.len() {
@@ -514,7 +522,7 @@ impl Folder {
                 match clones {
                     Clones::Inline => {}
                     Clones::Deferred => {
-                        before = Some((self.sb.program_fuel, self.sb.futile.clone(), self.sb.pending.clone(), self.sp.mark()));
+                        before = Some(Before { fuel: self.sb.program_fuel, futile: self.sb.futile.clone(), pending: self.sb.pending.clone(), mark: self.sp.mark() });
                     }
                     Clones::AfterDeferred => self.apply_deferred(),
                 }
@@ -554,7 +562,7 @@ impl Folder {
         if clones == Clones::AfterDeferred && statements_end == stmts.len() {
             self.apply_deferred();
         }
-        if let Some((fuel, futile, pending, mark)) = before {
+        if let Some(Before { fuel, futile, pending, mark }) = before {
             self.take_back(fuel, futile, pending, mark);
         }
         let hoisted = self.sp.take_hoisted();

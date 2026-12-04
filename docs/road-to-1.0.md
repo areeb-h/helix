@@ -48,6 +48,10 @@ Apps start in a fraction of today's time; allocation drops.
 
 - **Cheaper fold** (41% of start-up): fewer `Expr` clones (share subtrees), a cheaper sandbox
   evaluator, memoised specialisations.
+- **std's front end done once** (ADR 0076, proposed): std's half of the check, fold and compile
+  is app-independent, so it can be compiled in as an image read per function; prototyped and
+  exact, it leaves the stopwatch 28 M of 156.5 M plus the read, and std code an app does not use
+  stops costing start-up (host requests, ADR 0071, wait on it).
 - **Checker without `core::fmt`** on the hot path (28-38% of check).
 - **Shipped bytecode:** `helix build` and app packages carry the compiled bytecode, versioned and
   verified on load (a bytecode verifier is the price of loading it), so a launch skips the front
