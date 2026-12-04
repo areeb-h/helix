@@ -22227,8 +22227,10 @@ fn the_message_lint_finds_a_typo_and_a_dead_arm_and_nothing_else() {
 fn the_message_lint_counts_what_requests_send() {
     let (out, err, code) = run(&["check", "--lint", "tests/lint/messages_requests.helix"], &[], "");
     assert_eq!(code, Some(0), "a lint never fails the check\n{out}{err}");
-    let found: Vec<&str> =
-        out.lines().filter(|l| l.contains("the view sends `") || l.contains("but nothing sends it")).collect();
+    let found: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("lint ") && (l.contains("the view sends `") || l.contains("but nothing sends it")))
+        .collect();
     assert_eq!(found.len(), 2, "{out}");
     assert!(
         found[0].starts_with("lint tests/lint/messages_requests.helix:11: `update` handles `shared`, but nothing sends it"),
