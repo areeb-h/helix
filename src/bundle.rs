@@ -358,7 +358,7 @@ fn build_with(
                  project root.",
             ));
         }
-        archive.push((sp.key.clone(), sp.source.clone()));
+        archive.push((sp.key.clone(), sp.source.to_string()));
     }
     // Modules come back in post-order with the entry LAST (see `module::load_diag`); a
     // single-file program has exactly one span, so this is index 0 there.

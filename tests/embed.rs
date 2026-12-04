@@ -293,6 +293,25 @@ fn an_app_granted_nothing_is_refused_read_text_http_get_and_run_by_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A host's stop is not located in std's text (ADR 0070: it would be inflated for a line
+/// nothing reads), and only a stop is: a program's own error with the same words is rendered
+/// in full, as the command line renders it.
+#[test]
+fn only_a_hosts_stop_goes_unlocated() {
+    let _one = one_at_a_time();
+    let dir = scratch("stop_words");
+    let text = "x = 1\nraise(\"the host stopped this app\")\n";
+    std::fs::write(dir.join("stop_words.helix"), text).unwrap();
+    let (_, cli_err, code) = helix(&["run", "stop_words.helix"], &[], &dir);
+    assert_eq!(code, Some(1));
+    let (exit, _) = run_script("stop_words.helix", text);
+    let Exit::Failed(embedded) = exit else { panic!("{exit:?}") };
+    let shown = |t: &str| t.lines().filter(|l| !l.trim_start().starts_with("-->")).map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(shown(&embedded), shown(&cli_err), "embedded:\n{embedded}\ncli:\n{cli_err}");
+    assert!(embedded.contains("2 | raise(\"the host stopped this app\")\n"), "{embedded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// D4: the authority is installed once for the process, before any program runs, and one app
 /// runs at a time (D3). A second start while one runs is refused, and so is a later one that
 /// asks for another grant; each is an error, not a panic, and holds nothing.

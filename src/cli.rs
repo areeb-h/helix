@@ -2639,7 +2639,7 @@ fn lint_units(
         } else {
             crate::pathshow::shown_under_cwd(&sp.filename)
         };
-        out.push((name, sp.source.clone()));
+        out.push((name, sp.source.to_string()));
     }
     out
 }

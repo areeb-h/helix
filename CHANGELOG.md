@@ -88,6 +88,15 @@ the frames are the same bytes.
   app. A small app starts in 28% fewer instructions (stopwatch 217 M -> 156 M, clock 212 M ->
   151 M; the gallery 12% fewer) and a fresh process reaches its first frame ~30% sooner (stopwatch
   43.5 -> 30.3 ms here). Programs, errors and frames are byte-identical.
+- **std's text is compiled in deflated and inflated only when something reads it** (ADR 0070,
+  amended). A start never reads it: the parse comes from the image, found by the text's length
+  and hash computed when Helix is compiled, and the loader's line count is compiled in too. Only
+  an error located in std, `helix doc` on std.ui, a recording's program hash or a built
+  program's archive inflate it, once per process, and they read the same bytes as before. A
+  stripped `helix` and the phone's minimal host are each ~260 KB smaller (std.ui's 303 KB of
+  text is 92 KB deflated), and a start takes 1.7 M fewer instructions (stopwatch 156.6 M ->
+  154.9 M, clock 151.0 M -> 149.3 M, gallery 456.4 M -> 454.4 M). A host's `App::stop` is not
+  rendered against std's text: nothing reads past its first line.
 - **One copy of std's text in the binary, not two.** `EMBEDDED` was a `const`, copied at each use;
   as a `static` it saves 300 KB, which pays for the image: a stripped `helix` and a phone host are
   each ~45 KB smaller than before both changes.

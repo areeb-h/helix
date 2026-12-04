@@ -199,11 +199,12 @@ sessions.
   reported. A correctness check (frame bytes, output) sits beside every benchmark. A change that
   moves a number past its threshold updates the baseline in the same commit with its
   justification.
-- **Cheaper checking and folding:** the bytecode compiler's linear name search; std's source text
-  stored compressed and read only when an error or `helix doc` needs it; fewer `Expr` clones; the
-  checker without `core::fmt` on its hot path. The measurements of where start-up goes are in
-  ADR 0076 (branch `claude/std-compiled`). Its first part, std's half done when the binary is
-  built, moves to milestone 3 as step P (ADR 0087).
+- **Cheaper checking and folding:** the bytecode compiler's linear name search; fewer `Expr`
+  clones; the checker without `core::fmt` on its hot path. Done: std's source text stored
+  compressed and read only when an error or `helix doc` needs it (ADR 0070's amendment: ~260 KB
+  off every binary, 1.7 M instructions off every start). The measurements of where start-up goes
+  are in ADR 0076 (branch `claude/std-compiled`). Its first part, std's half done when the binary
+  is built, moves to milestone 3 as step P (ADR 0087).
 - **Verified compiled-bytecode bundles:** `helix build` and app packages carry the compiled program,
   std included, versioned and verified on load, so a launch skips the source front end entirely.
   Source stays in the bundle for errors and replay. (Host requests, [ADR 0071](adr/0071-host-requests.md),

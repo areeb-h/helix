@@ -14,6 +14,73 @@
 use super::*;
 use crate::module::EMBEDDED;
 
+/// The texts the compiled-in modules are made from, as the source tree has them, in
+/// [`EMBEDDED`]'s order. The binary holds them deflated; a test build reads them plain.
+const TEXTS: &[(&str, &str)] =
+    &[("std/ui.helix", include_str!("../../std/ui.helix")), ("std/model.helix", include_str!("../../std/model.helix"))];
+
+/// The deflated copy of `text`, as `src/stdimage/*.helix.z` holds it.
+fn deflated(text: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = crate::module::Z_MAGIC.to_vec();
+    out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    out.extend_from_slice(&text_hash_bytes(text.as_bytes()).to_le_bytes());
+    let mut z = flate2::write::DeflateEncoder::new(out, flate2::Compression::best());
+    z.write_all(text.as_bytes()).expect("deflate in memory");
+    z.finish().expect("deflate in memory")
+}
+
+fn z_file_of(path: &str) -> std::path::PathBuf {
+    let name = path.strip_prefix("std/").expect("a std module");
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/stdimage").join(format!("{name}.z"))
+}
+
+/// Every reader of std's text — the loader's spans, so every error that points into std,
+/// `helix doc`, a recording's program hash, a built program's archive — reads it through
+/// [`crate::module::embedded_text`]: so this is what holds them all to the text.
+#[test]
+fn the_compiled_in_texts_are_the_sources() {
+    let update = std::env::var_os("UPDATE_STD_IMAGE").is_some();
+    assert_eq!(EMBEDDED.len(), TEXTS.len());
+    for (i, &(path, text)) in TEXTS.iter().enumerate() {
+        if update {
+            std::fs::write(z_file_of(path), deflated(text)).expect("write the deflated text");
+            continue;
+        }
+        let e = &EMBEDDED[i];
+        assert_eq!(e.key, path);
+        assert_eq!((e.len, e.hash), (text.len(), text_hash_bytes(text.as_bytes())), "{path}");
+        assert_eq!(crate::module::Source::Std(i).line_count(), text.lines().count(), "{path}");
+        assert!(
+            e.is_deflated(),
+            "{path}: src/stdimage/{path}.z was made from another text, so the text is compiled in plain. \
+             Make it again with\n\n    UPDATE_STD_IMAGE=1 cargo test --lib stdimage\n"
+        );
+        assert_eq!(crate::module::embedded_text(i).expect("inflates"), text, "{path}");
+        assert_eq!(crate::module::Source::Std(i).as_str(), text, "{path}");
+    }
+}
+
+/// A damaged deflated text is refused with an error, never a panic and never a wrong text.
+#[test]
+fn a_damaged_deflated_text_is_refused() {
+    let (_, text) = TEXTS[1];
+    let good = deflated(text);
+    let (len, hash) = (text.len(), text_hash_bytes(text.as_bytes()));
+    assert_eq!(crate::module::inflate_text(&good, len, hash).as_deref(), Ok(text));
+    assert!(crate::module::inflate_text(&good[..good.len() / 2], len, hash).is_err());
+    assert!(crate::module::inflate_text(&good[..10], len, hash).is_err());
+    assert!(crate::module::inflate_text(b"", len, hash).is_err());
+    assert!(crate::module::inflate_text(&good, len, hash ^ 1).is_err());
+    assert!(crate::module::inflate_text(&good, len + 1, hash).is_err());
+    for at in [20, 40, good.len() / 2, good.len() - 1] {
+        let mut bad = good.clone();
+        bad[at] ^= 0x55;
+        assert!(crate::module::inflate_text(&bad, len, hash) != Ok(text.to_string()) || bad == good);
+        assert_ne!(crate::module::inflate_text(&bad, len, hash).as_deref().ok(), Some("not the text"));
+    }
+}
+
 /// Run `f` on a stack the size evaluation gets (`main`'s): std.ui's parse and the pipeline
 /// recurse deeper than a test thread's default 2 MiB allows in an unoptimised build.
 fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -48,13 +115,13 @@ fn the_images_are_what_the_sources_parse_to() {
     on_big_stack(|| {
         let update = std::env::var_os("UPDATE_STD_IMAGE").is_some();
         let mut stale = Vec::new();
-        for (path, text) in EMBEDDED {
+        for &(path, text) in TEXTS {
             let (stmts, gone) = parse(text);
             let want = encode(text, &stmts, &gone);
             if update {
                 std::fs::write(file_of(path), &want).expect("write the image");
             } else if image_of(path) != want.as_slice() {
-                stale.push(*path);
+                stale.push(path);
             }
         }
         assert!(
@@ -70,17 +137,19 @@ fn the_images_are_what_the_sources_parse_to() {
 #[test]
 fn the_text_hash_is_the_const_one() {
     for text in ["", "a", "1234567", "12345678", "123456789", "a longer text, with more than a word in it\n"] {
-        assert_eq!(text_hash(text), mix(SEED, text.as_bytes()), "{text:?}");
+        assert_eq!(text_hash_bytes(text.as_bytes()), mix(SEED, text.as_bytes()), "{text:?}");
     }
-    let (_, ui) = EMBEDDED[0];
-    assert_eq!(text_hash(ui), mix(SEED, ui.as_bytes()));
+    let (_, ui) = TEXTS[0];
+    assert_eq!(text_hash_bytes(ui.as_bytes()), mix(SEED, ui.as_bytes()));
+    assert_eq!(EMBEDDED[0].hash, const_text_hash(ui.as_bytes()));
 }
 
 #[test]
 fn the_images_are_current_and_used() {
     on_big_stack(|| {
-        for (i, (path, text)) in EMBEDDED.iter().enumerate() {
-            assert!(current(i, path, text), "{path}: the image is not current (see the_images_are_what_the_sources_parse_to)");
+        for (i, &(path, text)) in TEXTS.iter().enumerate() {
+            assert!(parse_embedded(i).is_some(), "{path}: the image is not current (see the_images_are_what_the_sources_parse_to)");
+            crate::parser::forget_loop_locals();
             assert!(parse_of(text).is_some(), "{path}: the loader would parse the text, not read the image");
             crate::parser::forget_loop_locals();
         }
@@ -90,7 +159,7 @@ fn the_images_are_current_and_used() {
 #[test]
 fn an_image_reads_back_as_the_parse() {
     on_big_stack(|| {
-        for (path, text) in EMBEDDED {
+        for &(path, text) in TEXTS {
             let (parsed, gone) = parse(text);
             let image = image_of(path);
             let (read, read_gone) = decode(image).expect("the image decodes");
@@ -206,7 +275,7 @@ fn a_shared_lambda_body_stays_shared() {
 #[test]
 fn only_the_exact_text_is_read_from_an_image() {
     on_big_stack(|| {
-        let (_, ui) = EMBEDDED.iter().find(|(p, _)| *p == "std/ui.helix").copied().expect("std.ui is compiled in");
+        let (_, ui) = TEXTS[0];
         assert!(parse_of(ui).is_some());
         crate::parser::forget_loop_locals();
         let mut longer = ui.to_string();
@@ -335,6 +404,7 @@ fn errors_into_std_are_the_same_either_way() {
     // The one that raises inside std names std's own file and line.
     let (parsed, _) = both_ways("app.helix", cases[0].to_string());
     assert!(parsed.contains("<helix>/std/ui.helix"), "{}", tail(&parsed));
+    quotes_std(&parsed);
 }
 
 /// The same at run time, on the engine the pipeline picks: an error raised inside std renders
@@ -354,10 +424,58 @@ fn a_run_time_error_inside_std_is_the_same_either_way() {
     assert_eq!(parsed, imaged);
     assert!(parsed.contains("<helix>/std/ui.helix"), "{parsed}");
     assert!(parsed.contains("a timer's period is a positive number of milliseconds"), "{parsed}");
+    quotes_std(&parsed);
+}
+
+/// An error that points into std quotes std's line, as the source tree has it, under the
+/// position it names: the text is read from the deflated copy (see `EMBEDDED`).
+fn quotes_std(rendered: &str) {
+    let at = rendered.find("<helix>/std/ui.helix:").expect("names a place in std.ui") + "<helix>/std/ui.helix:".len();
+    let line: usize = rendered[at..].split(':').next().and_then(|n| n.parse().ok()).expect("a line number");
+    let want = TEXTS[0].1.lines().nth(line - 1).expect("a line of std.ui");
+    assert!(
+        rendered.lines().any(|l| l.split_once(" | ").is_some_and(|(n, text)| n.trim() == line.to_string() && text == want)),
+        "line {line} of std.ui is not quoted as the source has it:\n{rendered}"
+    );
+}
+
+/// `helix doc`'s list of std.ui's functions reads the compiled-in text: every `export fn`
+/// of the source, in order.
+#[test]
+fn helix_doc_reads_std_ui_as_the_source_has_it() {
+    let names: Vec<String> = crate::uidocs::functions().into_iter().map(|f| f.name).collect();
+    let want: Vec<&str> = TEXTS[0]
+        .1
+        .lines()
+        .filter_map(|l| l.strip_prefix("export fn "))
+        .filter_map(|r| r.find('(').map(|o| r[..o].trim()))
+        .collect();
+    assert!(!want.is_empty());
+    assert_eq!(names, want);
 }
 
 fn tail(s: &str) -> &str {
     let at = s.rfind("error").map(|i| i.saturating_sub(100)).unwrap_or(0);
     let at = (0..=at).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
     &s[at..]
+}
+
+/// What every reader of a loaded program's sources reads — a built program's archive
+/// (`bundle.rs`), a recording's program hash (`tape.rs`), the lints' sources (`cli.rs`), the
+/// error renderer (`module::locate`) — is the span's source: for std, its text as the source
+/// tree has it, and its line count is the text's.
+#[test]
+fn every_span_of_std_reads_as_its_source() {
+    on_big_stack(|| {
+        let loaded = crate::module::load_alone("import std.ui\nprint(1)\n", "app.helix").map_err(|d| d.rendered).expect("loads");
+        crate::parser::forget_loop_locals();
+        let std = loaded.spans.iter().find(|s| s.filename.starts_with(crate::module::EMBED_ROOT)).expect("std.ui is a span");
+        assert_eq!(std.source.as_str(), TEXTS[0].1);
+        assert_eq!(std.source.to_string(), TEXTS[0].1);
+        let app = loaded.spans.last().expect("the app is a span");
+        assert_eq!(app.start_line, std.start_line + TEXTS[0].1.lines().count());
+        let (text, file, line) = crate::module::locate(&loaded.spans, std.start_line + 9);
+        assert_eq!((text, line), (TEXTS[0].1, 10));
+        assert!(file.ends_with("std/ui.helix"));
+    });
 }

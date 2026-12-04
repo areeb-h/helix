@@ -510,8 +510,8 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/syntaxdocs.rs:43` | `SYNTAX` | immutable | shared | literal table |
 | `src/envdocs.rs:44,234` | `ENV`, `INTERNAL` | immutable | shared | literal tables (the documentation of the variables, not reads of them) |
 | `src/apisearch.rs:90` | `SYNONYMS` | immutable | shared | literal table |
-| `src/stdimage.rs:51,143` | `IMAGES`, `CURRENT` | immutable | shared | the compiled-in images of std's parse (`include_bytes!`), and `OnceLock`s of a fact about constants of the binary: whether an image was made from its compiled-in text by this build's codec (ADR 0070); whoever computes first computes the same answer |
-| `src/module.rs:617` | `EMBEDDED` | immutable | shared | the compiled-in std texts (`include_str!`); a `static` so the binary holds one copy |
+| `src/stdimage.rs:51` | `IMAGES` | immutable | shared | the compiled-in images of std's parse (`include_bytes!`; ADR 0070) |
+| `src/module.rs:627,713` | `EMBEDDED`, `TEXT` | immutable | shared | the compiled-in std texts, deflated (`include_bytes!`), and `OnceLock`s of each text inflated on first read: a fact about a constant of the binary, so whoever inflates first makes the same text |
 | `src/interp/methods/dna.rs:593` | `LUT` | immutable | shared | a lookup table computed once from constants |
 | `src/interp.rs:1947` | `TRY_KEYS` | immutable | shared | interned field names, the same in every run |
 | `src/serve.rs:661,692,719,768` | `KEYS`, `COMMON_STRS` | immutable | shared (`COMMON_STRS` per thread, being `Rc`) | interned names and fixed strings |
@@ -551,7 +551,7 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/tape.rs:375,393` | `SESSION_READ`, `PROGRAM` | per-run | reset by `start` (`tape::new_run`) | a second run must not report the first's program, nor count the first's session as read |
 | `src/tape.rs:380–632` | `HELIX_REPLAY`, `HELIX_RECORD`, `HELIX_REPLAY_VIEW`, `HELIX_REPLAY_ACCEPT` | environment | through `launch`: unset embedded | *Step 4 (D6), done:* the mode and the session path come from one place, `record_path()`: `HELIX_RECORD` on the command line, `Config::record` (`RECORD`) on an embedded runtime's thread; replaying stays the CLI's |
 | `src/tape.rs:82` | `RECORD` | per-run | per thread: set by `helix::embed` on its runtime's own thread before the program runs, cleared after | D6: `Config::record` |
-| `src/localnet.rs:169` | `HOST` | per-run | per thread: the host's link, offered on the runtime's own thread before the program runs, taken once by `host_link()`, withdrawn after | D3: how `ui.app` gets the host's link, so it opens no port |
+| `src/localnet.rs:176,180` | `HOST`, `STOP_RAISED` | per-run | per thread: the host's link, offered on the runtime's own thread before the program runs, taken once by `host_link()`, withdrawn after; and whether the loop has ended at the host's stop, cleared with each offer | D3: how `ui.app` gets the host's link, so it opens no port; the stop's error is not located in std's text (ADR 0070) when nothing reads it |
 | `src/interp/builtins/output.rs:51` | `SINK` | per-run | per thread: where an embedded runtime's `print`/`emit`/`write`/`elog` go (`Config::on_output`), set before the program runs, cleared after | D3: output goes to the host, never to the host process's own streams |
 | `src/serve.rs:178` | `RERUN` | per-run | set once by the command line; read only by `listen(port, shards)` | never set embedded. *Step 4, done:* `listen` is refused in an embedded runtime whatever it was granted (`capability::gate`), so no listener and no shard thread, which would outlive `stop`, is ever made there |
 | `src/serve.rs:188,193,198,202` | `IS_SHARD`, `SSE_PENDING`, `INBUF_PENDING`, `READ_SCRATCH` | per-run | per thread | each shard and each runtime thread has its own |
