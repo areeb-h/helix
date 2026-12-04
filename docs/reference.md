@@ -1632,28 +1632,6 @@ Show this app's own page in a native window; true if one opened, false where non
 >>> open_window("http://127.0.0.1:8080/", "My app", 1100, 760)
 ```
 
-### `request_granted(family)`
-
-Whether this app may request a device family (camera, share, …) of its host: the authority in force.
-
-**Note:** ADR 0071 D4. Apps do not call this; `ui.app` does, before a host request leaves: a request whose family is not granted is answered `{status: "refused"}` and never reaches the host or the page. The families are camera, photos, location, notifications, clipboard, contacts, biometric, sign_in, share and haptics. With no capability gate (no `HELIX_CAP`, no `[capabilities]`) every family is granted; under one, a family is granted by `camera = "on"` in `[capabilities]`, `HELIX_ALLOW_CAMERA=on`, or `helix::embed::Grants::none().camera()` in a host. A name that is not a family is an error. Keywords: request, host, device, capability, permission, grant, camera, share, clipboard, notifications.
-
-```
->>> request_granted("share")
-true
-```
-
-### `request_kind(name)`
-
-A kind of host request's `{family, secret}` — the device family it needs and whether its result is secret — or missing for a name that is no kind.
-
-**Note:** ADR 0071. Apps do not call this; `ui.request` does, to refuse a kind Helix does not know, and the loop, to know a kind's family (answered `refused` unless granted, see `request_granted`) and whether its result is redacted from a recorded session (D6). `family` is missing for a kind that needs none (`settings.open_app`, `permission.status`). The kinds and what each takes and answers are in docs/frames.md, "Requests". Keywords: request, host, device, kind, capability, camera, share, clipboard, secret.
-
-```
->>> request_kind("camera.take")
-{family: "camera", secret: false}
-```
-
 ### `session_tape(op, value?)`
 
 The black box's controls, used by `std.ui` to record and replay an app session.
@@ -1754,96 +1732,6 @@ Grants database WRITE authority (`postgres_execute`, `postgres_open(url, "write"
 - **Unset:** deny — when a mode is set, nothing is granted
 
 **Note:** A write is its own grant (ADR 0047): `postgres_query` spends `net`, and a session that can write spends `db-write` AS WELL, so `HELIX_ALLOW_NET=on` alone keeps a program read-only against every database it can reach — the server holds a query session read-only from its first byte, and only this grant lets a session be opened without that default. `execute` on a connection is gated by the same name. There is no `read` value: reads are the `net` grant. A value that does not parse is REFUSED at startup. Keywords: sandbox, database, postgres, write, insert, update, delete, permission, grant.
-
-### `HELIX_ALLOW_CAMERA`
-
-Lets an app request the `camera` device family of its host (`camera.take`) under `HELIX_CAP=audit|enforce` (ADR 0071 D4).
-
-- **Values:** on | all
-- **Unset:** deny — when a mode is set, nothing is granted
-
-**Note:** A host request (`ui.request`) of a family that is not granted is answered `{status: "refused"}` by the runtime and never reaches the page or the host. With no mode set every family is granted; a `[capabilities]` ceiling (`camera = "on"`) is the declaration, which this variable can only narrow. An embedded host grants it with `helix::embed::Grants::none().camera()`. A value that does not parse is REFUSED at startup. Keywords: sandbox, request, device, permission, grant, camera.
-
-### `HELIX_ALLOW_PHOTOS`
-
-Lets an app request the `photos` device family of its host (`photos.pick`) under `HELIX_CAP=audit|enforce` (ADR 0071 D4).
-
-- **Values:** on | all
-- **Unset:** deny — when a mode is set, nothing is granted
-
-**Note:** A host request (`ui.request`) of a family that is not granted is answered `{status: "refused"}` by the runtime and never reaches the page or the host. With no mode set every family is granted; a `[capabilities]` ceiling (`photos = "on"`) is the declaration, which this variable can only narrow. An embedded host grants it with `helix::embed::Grants::none().photos()`. A value that does not parse is REFUSED at startup. Keywords: sandbox, request, device, permission, grant, photos.
-
-### `HELIX_ALLOW_LOCATION`
-
-Lets an app request the `location` device family of its host (`location.current`) under `HELIX_CAP=audit|enforce` (ADR 0071 D4).
-
-- **Values:** on | all
-- **Unset:** deny — when a mode is set, nothing is granted
-
-**Note:** A host request (`ui.request`) of a family that is not granted is answered `{status: "refused"}` by the runtime and never reaches the page or the host. With no mode set every family is granted; a `[capabilities]` ceiling (`location = "on"`) is the declaration, which this variable can only narrow. An embedded host grants it with `helix::embed::Grants::none().location()`. A value that does not parse is REFUSED at startup. Keywords: sandbox, request, device, permission, grant, location.
-
-### `HELIX_ALLOW_NOTIFICATIONS`
-
-Lets an app request the `notifications` device family of its host (`notify.local`, `notify.cancel`, `push.token`) under `HELIX_CAP=audit|enforce` (ADR 0071 D4).
-
-- **Values:** on | all
-- **Unset:** deny — when a mode is set, nothing is granted
-
-**Note:** A host request (`ui.request`) of a family that is not granted is answered `{status: "refused"}` by the runtime and never reaches the page or the host. With no mode set every family is granted; a `[capabilities]` ceiling (`notifications = "on"`) is the declaration, which this variable can only narrow. An embedded host grants it with `helix::embed::Grants::none().notifications()`. A value that does not parse is REFUSED at startup. Keywords: sandbox, request, device, permission, grant, notifications.
-
-### `HELIX_ALLOW_CLIPBOARD`
-
-Lets an app request the `clipboard` device family of its host (`clipboard.read`, `clipboard.write`) under `HELIX_CAP=audit|enforce` (ADR 0071 D4).
-
-- **Values:** on | all
-- **Unset:** deny — when a mode is set, nothing is granted
-
-**Note:** A host request (`ui.request`) of a family that is not granted is answered `{status: "refused"}` by the runtime and never reaches the page or the host. With no mode set every family is granted; a `[capabilities]` ceiling (`clipboard = "on"`) is the declaration, which this variable can only narrow. An embedded host grants it with `helix::embed::Grants::none().clipboard()`. A value that does not parse is REFUSED at startup. Keywords: sandbox, request, device, permission, grant, clipboard.
-
-### `HELIX_ALLOW_CONTACTS`
-
-Lets an app request the `contacts` device family of its host (none yet) under `HELIX_CAP=audit|enforce` (ADR 0071 D4).
-
-- **Values:** on | all
-- **Unset:** deny — when a mode is set, nothing is granted
-
-**Note:** A host request (`ui.request`) of a family that is not granted is answered `{status: "refused"}` by the runtime and never reaches the page or the host. With no mode set every family is granted; a `[capabilities]` ceiling (`contacts = "on"`) is the declaration, which this variable can only narrow. An embedded host grants it with `helix::embed::Grants::none().contacts()`. A value that does not parse is REFUSED at startup. Keywords: sandbox, request, device, permission, grant, contacts.
-
-### `HELIX_ALLOW_BIOMETRIC`
-
-Lets an app request the `biometric` device family of its host (`biometric.verify`) under `HELIX_CAP=audit|enforce` (ADR 0071 D4).
-
-- **Values:** on | all
-- **Unset:** deny — when a mode is set, nothing is granted
-
-**Note:** A host request (`ui.request`) of a family that is not granted is answered `{status: "refused"}` by the runtime and never reaches the page or the host. With no mode set every family is granted; a `[capabilities]` ceiling (`biometric = "on"`) is the declaration, which this variable can only narrow. An embedded host grants it with `helix::embed::Grants::none().biometric()`. A value that does not parse is REFUSED at startup. Keywords: sandbox, request, device, permission, grant, biometric.
-
-### `HELIX_ALLOW_SIGN_IN`
-
-Lets an app request the `sign_in` device family of its host (`sign_in.browser`) under `HELIX_CAP=audit|enforce` (ADR 0071 D4).
-
-- **Values:** on | all
-- **Unset:** deny — when a mode is set, nothing is granted
-
-**Note:** A host request (`ui.request`) of a family that is not granted is answered `{status: "refused"}` by the runtime and never reaches the page or the host. With no mode set every family is granted; a `[capabilities]` ceiling (`sign_in = "on"`) is the declaration, which this variable can only narrow. An embedded host grants it with `helix::embed::Grants::none().sign_in()`. A value that does not parse is REFUSED at startup. Keywords: sandbox, request, device, permission, grant, sign_in.
-
-### `HELIX_ALLOW_SHARE`
-
-Lets an app request the `share` device family of its host (`share`, `open_url`) under `HELIX_CAP=audit|enforce` (ADR 0071 D4).
-
-- **Values:** on | all
-- **Unset:** deny — when a mode is set, nothing is granted
-
-**Note:** A host request (`ui.request`) of a family that is not granted is answered `{status: "refused"}` by the runtime and never reaches the page or the host. With no mode set every family is granted; a `[capabilities]` ceiling (`share = "on"`) is the declaration, which this variable can only narrow. An embedded host grants it with `helix::embed::Grants::none().share()`. A value that does not parse is REFUSED at startup. Keywords: sandbox, request, device, permission, grant, share.
-
-### `HELIX_ALLOW_HAPTICS`
-
-Lets an app request the `haptics` device family of its host (`haptic`) under `HELIX_CAP=audit|enforce` (ADR 0071 D4).
-
-- **Values:** on | all
-- **Unset:** deny — when a mode is set, nothing is granted
-
-**Note:** A host request (`ui.request`) of a family that is not granted is answered `{status: "refused"}` by the runtime and never reaches the page or the host. With no mode set every family is granted; a `[capabilities]` ceiling (`haptics = "on"`) is the declaration, which this variable can only narrow. An embedded host grants it with `helix::embed::Grants::none().haptics()`. A value that does not parse is REFUSED at startup. Keywords: sandbox, request, device, permission, grant, haptics.
 
 ### `HELIX_NOJIT`
 
@@ -1961,15 +1849,6 @@ While replaying, record this program's screens in the session.
 - **Unset:** unset
 
 **Note:** Set by `helix replay app.helix session.jsonl --accept`; nothing else needs to. Only the screens and the program fingerprint are rewritten; events and what the world answered are kept byte for byte, and a session whose app now reads something else is refused. Keywords: replay, accept, snapshot, intended change.
-
-### `HELIX_REPLAY_FIXTURES`
-
-While replaying, the answers to give the secret host requests the recording does not hold.
-
-- **Values:** set by `helix replay --fixtures <file>`
-- **Unset:** unset
-
-**Note:** Set by `helix replay app.helix session.jsonl --fixtures answers.json`; nothing else needs to. A host request whose kind is secret (`sign_in.browser`, ADR 0071 D6) is recorded with its status and without its value; the file is a JSON object from the request's key (or its message) to the result to replay in its place, `{"login": {"status": "ok", "value": {"url": "…"}}}`. Keywords: replay, secret, redacted, fixture, sign in, token, request.
 
 ### `HELIX_THREADS`
 
@@ -2390,7 +2269,7 @@ Build an app: model, update and view in Helix, rendered in a browser — compone
 
 `import std.ui`
 
-**Note:** THE APP LIBRARY (ADR 0055), compiled into `helix`, so it imports from any directory. An app is `ui.app({title, init, update: (model, event) => model, view: (model) => tree})`; an event is `{msg, value}`. Components: `column`/`row`/`cluster`/`grid`, `card`, `button`, `text_input`, `textarea`, `select`, `checkbox`, `toggle`, `slider`, `form` with `required`/`min_length`/`pattern`, `tabs`, `menu`, `dialog`, `sheet`, `toasts` (with an action), `tooltip`, `progress`, `ring`, `skeleton`, `badge`, `segmented`, `chips`, `radio_group`, `stepper`, `search_field`, `list`/`list_item`, `avatar`, `stat_tile`, `breadcrumbs`, `icon`, `fab`, `shell`/`rail`/`toolbar`, `context_menu`, `command_palette`, `split_view`, `sortable`, `tree`, `disclosure`/`accordion`, `popover`, `spinner`, `stack` (screens pushed, popped and swiped back), `large_title`, `swipe_row`, `board`, `carousel`, `symbol`, `data_table` (a DataFrame, virtualised), `line_chart`/`scatter_chart`/`bar_chart`; timers with `every(ms, msg)` and the window's environment with `environment(msg)` (see `environment`) in `subscriptions`; the device (share sheet, clipboard, notifications, camera) with `request(msg, kind, args, key)` in `requests` (see `requests`). Accessible by construction, light and dark, motion run by the GPU. A DESIGN is `ui.design({seed: "#4f46e5", material: "hybrid" | "glass" | "tonal", shape, density})` given as `design:` (ADR 0056): colours computed in OKLCH with contrast proven (`ui.contrast_report`), concentric corners (`ui.geometry`), spring motion and shared elements (`share:`). GESTURES (ADR 0057) are props too: `drag` (with `drag_axis`, `drag_commit`), `reorder`, `resize` and `handle`, `reorder_group` and `drop` — the page drags, the app gets one event when it is let go. STYLING is Tailwind's class names, generated by Helix as the view renders (ADR 0060): `class: "p-4 rounded-card bg-accent hover:bg-accent/90 md:grid-cols-3"`, with the design's tokens as names (`bg-accent`, `text-muted`, `rounded-card`, `shadow-2`) — no build step; `stylesheet: "tokens"` or `"none"` drops std.ui's look for a design system's own, and `data:` carries its variants (see `styling`). Views can be written as MARKUP (ADR 0061; see `markup`): `<ui.Button caption="Save" msg="save" />`, `<li class="row">{x}</li>`. `ui.replay(spec, events)` returns every screen as HTML — testable without a browser, the same on all three engines. `helix run app.helix` prints a link (add `--open`, or `window: true` in a `--features desktop` build for a native window); `helix run --watch app.helix` reloads on save with the model kept, and keeps the running app when a save does not check; see `examples/apps/gallery.helix`. A `std/ui.helix` on `HELIX_PATH` overrides the built-in copy. Keywords: std.ui, gui, ui, interface, window, desktop, web, dashboard, component, widget, button, form, chart, plot, interactive, elm, model view update, drag, gesture, swipe, reorder, sortable, resize, split, tree, tailwind, css, utility, class, style.
+**Note:** THE APP LIBRARY (ADR 0055), compiled into `helix`, so it imports from any directory. An app is `ui.app({title, init, update: (model, event) => model, view: (model) => tree})`; an event is `{msg, value}`. Components: `column`/`row`/`cluster`/`grid`, `card`, `button`, `text_input`, `textarea`, `select`, `checkbox`, `toggle`, `slider`, `form` with `required`/`min_length`/`pattern`, `tabs`, `menu`, `dialog`, `sheet`, `toasts` (with an action), `tooltip`, `progress`, `ring`, `skeleton`, `badge`, `segmented`, `chips`, `radio_group`, `stepper`, `search_field`, `list`/`list_item`, `avatar`, `stat_tile`, `breadcrumbs`, `icon`, `fab`, `shell`/`rail`/`toolbar`, `context_menu`, `command_palette`, `split_view`, `sortable`, `tree`, `disclosure`/`accordion`, `popover`, `spinner`, `stack` (screens pushed, popped and swiped back), `large_title`, `swipe_row`, `board`, `carousel`, `symbol`, `data_table` (a DataFrame, virtualised), `line_chart`/`scatter_chart`/`bar_chart`; timers with `every(ms, msg)` and the window's environment with `environment(msg)` (see `environment`) in `subscriptions`. Accessible by construction, light and dark, motion run by the GPU. A DESIGN is `ui.design({seed: "#4f46e5", material: "hybrid" | "glass" | "tonal", shape, density})` given as `design:` (ADR 0056): colours computed in OKLCH with contrast proven (`ui.contrast_report`), concentric corners (`ui.geometry`), spring motion and shared elements (`share:`). GESTURES (ADR 0057) are props too: `drag` (with `drag_axis`, `drag_commit`), `reorder`, `resize` and `handle`, `reorder_group` and `drop` — the page drags, the app gets one event when it is let go. STYLING is Tailwind's class names, generated by Helix as the view renders (ADR 0060): `class: "p-4 rounded-card bg-accent hover:bg-accent/90 md:grid-cols-3"`, with the design's tokens as names (`bg-accent`, `text-muted`, `rounded-card`, `shadow-2`) — no build step; `stylesheet: "tokens"` or `"none"` drops std.ui's look for a design system's own, and `data:` carries its variants (see `styling`). Views can be written as MARKUP (ADR 0061; see `markup`): `<ui.Button caption="Save" msg="save" />`, `<li class="row">{x}</li>`. `ui.replay(spec, events)` returns every screen as HTML — testable without a browser, the same on all three engines. `helix run app.helix` prints a link (add `--open`, or `window: true` in a `--features desktop` build for a native window); `helix run --watch app.helix` reloads on save with the model kept, and keeps the running app when a save does not check; see `examples/apps/gallery.helix`. A `std/ui.helix` on `HELIX_PATH` overrides the built-in copy. Keywords: std.ui, gui, ui, interface, window, desktop, web, dashboard, component, widget, button, form, chart, plot, interactive, elm, model view update, drag, gesture, swipe, reorder, sortable, resize, split, tree, tailwind, css, utility, class, style.
 
 ```
 >>> print(view_html({tag: "b", props: {class: "note"}, children: [{tag: "#text", text: "hi"}]}))
@@ -2463,20 +2342,6 @@ Where the app is shown, as an input: safe area, corners, light or dark, reduced 
 >>> import std.ui
 >>> print(ui.environment("env"))
 {environment: "env"}
-```
-
-### `requests`
-
-Host requests: an app asks the device (share sheet, clipboard, notification, camera) by listing `ui.request(msg, kind, args, key)` as a function of its model; the answer is an event.
-
-`requests: (m) => if m.sharing then [ui.request("shared", "share", {text: m.note})] else []`
-
-**Note:** ADR 0071. `requests:` in `ui.app`'s spec, beside `subscriptions:`. After every round that changed the model the runtime compares the list with the last one BY KEY (`key`, or `msg` when none is given): a new key is sent to the host ONCE, a key that goes while in flight is cancelled, and one that stays is left alone — re-rendering never sends it again, nor one that was answered while it is still listed. A one-shot (a haptic, a copy) takes a fresh key each time: `ui.request("buzzed", "haptic", {style: "light"}, "buzz-{m.n}")`. THE ANSWER is the event `{msg, value: {status, …}, key}`; `status` is `ok` (the result in `value`), `cancelled` (the person backed out), `denied` (refused this time; `rationale: true` when the platform advises explaining first), `blocked` (refused until the person changes it in the settings: offer `ui.request("settings", "settings.open_app")`), `refused` (the app is not granted the kind's family; the host was never asked), `unsupported` (this host cannot) or `error` (`error` says why). Helix never asks again by itself: asking is the app's decision, from a person's action. KINDS: `share` {title, text, url}, `clipboard.read` → {text}, `clipboard.write` {text}, `haptic` {style}, `open_url` {url}, `notify.local` {title, body, tag}, `notify.cancel` {tag}, `settings.open_app`, `permission.status` {kind: a family} → "granted" | "denied" | "blocked" | "undetermined" without prompting, `location.current` {high_accuracy, timeout_ms} → {latitude, longitude, accuracy}; reserved for the shells: `camera.take` → {path}, `photos.pick` → {paths}, `biometric.verify`, `sign_in.browser` (secret: recorded without its value), `push.token` (docs/frames.md, "Requests"). GRANTS: every kind but `settings.open_app` and `permission.status` needs its device family — camera, photos, location, notifications, clipboard, contacts, biometric, sign_in, share, haptics — granted when a capability gate is on: `camera = "on"` in `[capabilities]`, `HELIX_ALLOW_CAMERA=on`, or `Grants::none().camera()` in a host; `helix effects` lists the kinds each function requests and `helix build --app` grants them; under a ceiling `helix check` warns of a request it would refuse. PURPOSE: why the app asks, per family, in `[capabilities.purpose]` (`camera = "To photograph a receipt"`): the platform shows it, and `helix build --app` refuses the camera, photos, location or contacts without it. NEVER LEFT WAITING: a request whose every page closed before answering is answered `error` (never sent again by itself). Arguments are at most 16,384 characters of JSON and answers 65,536; a file comes back as a path. In a BROWSER the page does share, the clipboard, haptic (where the device vibrates), open_url, local notifications and permission.status, while the click that caused the request still counts as the person's; the rest are `unsupported`. TESTS: `ui.simulate(spec, events, {requests: {shared: {status: "ok"}}, grants: ["share"], in_flight: ["photo"]})` runs the loop with a fake host on every engine and answers `{model, screens, sent, cancelled, dropped, events, in_flight}`; an event `{request: key, result: {…}}` is the host answering. Keywords: request, requests, host, device, native, camera, photo, share, share sheet, clipboard, copy, paste, notification, haptic, vibrate, permission, open link, sign in, oauth, capability, simulate, fake, mock.
-
-```
->>> import std.ui
->>> print(ui.request("shared", "share", {text: "hi"}))
-{args: {text: "hi"}, key: "shared", msg: "shared", request: "share"}
 ```
 
 ### `test`
@@ -4761,7 +4626,7 @@ Sends the reply: a record with {status, json, html, text}, a string, or JSON.
 
 Writes one SSE event without blocking; false means the client left or fell behind.
 
-**Note:**  It sends the next piece of WHATEVER YOU STARTED: an SSE event after `sse()`, a body chunk after `stream()`. One verb, because the difference is framing and framing is the connection's business — and `write` was unavailable anyway, being already a builtin. An empty piece is skipped rather than sent, because in chunked encoding a zero-length chunk is the terminator. On a window's or a host's link, a frame carrying host requests the app is not granted (ADR 0071) is refused with an error and never delivered.
+**Note:**  It sends the next piece of WHATEVER YOU STARTED: an SSE event after `sse()`, a body chunk after `stream()`. One verb, because the difference is framing and framing is the connection's business — and `write` was unavailable anyway, being already a builtin. An empty piece is skipped rather than sent, because in chunked encoding a zero-length chunk is the terminator.
 
 ```
 >>> conn.send(update.to_json())

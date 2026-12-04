@@ -7,13 +7,12 @@
 //! alive. This pass reports both, and only when it can prove them:
 //!
 //! - **sent, not handled**: a string literal that reaches a message prop (`click`, `input`,
-//!   `change`, `submit`, … the renderer's hooks, `docs/frames.md`), a subscription
-//!   (`ui.every`, `ui.after`, `ui.environment`) or a host request (`ui.request`, ADR 0071)
-//!   from the code the app's `view`, `subscriptions` and `requests` reach, when `update` is
-//!   one `match e.msg` whose arms are literals and whose catch-all returns the model
-//!   unchanged (or that has no catch-all at all, so the event fails with "no arm matched").
-//!   Any arm this pass cannot read — a guard, a pattern other than a string — makes it
-//!   silent for every message.
+//!   `change`, `submit`, … the renderer's hooks, `docs/frames.md`) or a subscription
+//!   (`ui.every`, `ui.after`, `ui.environment`) from the code the app's `view` and
+//!   `subscriptions` reach, when `update` is one `match e.msg` whose arms are literals and
+//!   whose catch-all returns the model unchanged (or that has no catch-all at all, so the
+//!   event fails with "no arm matched"). Any arm this pass cannot read — a guard, a pattern
+//!   other than a string — makes it silent for every message.
 //! - **handled, not sent**: a literal arm whose string no live code can send: no message
 //!   position anywhere in the program may be computed (a field read, a call it cannot follow,
 //!   an interpolation that starts with a hole), no interpolation starts with a prefix of it,
@@ -476,9 +475,7 @@ impl<'a> An<'a> {
                 // its runtime copies the timers it was given (`{every, msg: x.msg, …}`), and
                 // those copies send nothing new.
                 let constructor = !self.in_std[here.region]
-                    || here.func.is_some_and(|f| {
-                        matches!(crate::module::bare_name(self.funcs[f].name), "every" | "environment" | "request")
-                    });
+                    || here.func.is_some_and(|f| matches!(crate::module::bare_name(self.funcs[f].name), "every" | "environment"));
                 if constructor
                     && has("every")
                     && let Some((_, m)) = fields.iter().rev().find(|(n, _)| n == "msg")
@@ -487,14 +484,6 @@ impl<'a> An<'a> {
                 }
                 if constructor && fields.len() == 1 && fields[0].0 == "environment" {
                     self.sinks.push(Sink { kind: SinkKind::Msg, expr: &fields[0].1, here: here.clone() });
-                }
-                // A host request (ADR 0071): `ui.request(msg, kind, …)` makes `{request: kind,
-                // msg, …}`, and its result comes back to `update` as an event named `msg`.
-                if constructor
-                    && has("request")
-                    && let Some((_, m)) = fields.iter().rev().find(|(n, _)| n == "msg")
-                {
-                    self.sinks.push(Sink { kind: SinkKind::Msg, expr: m, here: here.clone() });
                 }
                 if has("update")
                     && has("view")
@@ -539,7 +528,7 @@ impl<'a> An<'a> {
             _ => return None,
         };
         let mut roots = Vec::new();
-        for key in ["view", "subscriptions", "requests"] {
+        for key in ["view", "subscriptions"] {
             match get(key) {
                 None => {}
                 Some(Expr::Ident { name, .. }) => roots.push(Root::Func(self.user_fn(name, here)?)),
@@ -1001,7 +990,7 @@ impl<'a> An<'a> {
             .collect();
         let ends = kinds.last();
 
-        // (a) sent by this app's view, subscriptions or requests, and not handled.
+        // (a) sent by this app's view or subscriptions, and not handled.
         if readable && !matches!(ends, Some(Arm::Handles)) {
             let reach = self.reach(app, region);
             let swallow = matches!(ends, Some(Arm::Swallow));
@@ -1081,7 +1070,7 @@ impl<'a> An<'a> {
         }
     }
 
-    /// The regions an app's `view`, `subscriptions` and `requests` can reach.
+    /// The regions an app's `view` and `subscriptions` can reach.
     fn reach(&self, app: &App<'a>, _region: Region) -> HashSet<Region> {
         let mut seen = HashSet::new();
         let mut stack: Vec<Region> = Vec::new();

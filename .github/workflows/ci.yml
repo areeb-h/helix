@@ -611,10 +611,8 @@ jobs:
       # The embedding API in the phone build (ADR 0069 D7): what rust-mobile links. The same
       # tests as the default build's test job, here with no JIT: the stopwatch's frames are the
       # published SSE fixture with no socket and no child process, the refusals, the replay.
-      # Host requests through it (ADR 0071): a test binary of its own, since it grants device
-      # families and a process installs one authority.
-      - name: helix::embed in the phone build (tests/embed.rs, tests/embed_requests.rs)
-        run: CARGO_TARGET_DIR=target/mobile cargo test --profile gate --no-default-features --features mobile --test embed --test embed_requests
+      - name: helix::embed in the phone build (tests/embed.rs)
+        run: CARGO_TARGET_DIR=target/mobile cargo test --profile gate --no-default-features --features mobile --test embed
       # The same environment rust-mobile's spike/build-helix-android.sh sets: the NDK's clang for
       # the C in the tree (mimalloc, zstd, ring), its llvm-ar, and clang as the linker.
       - name: Build for Android (${{ env.ANDROID_TARGET }}, API ${{ env.ANDROID_API }}, release)

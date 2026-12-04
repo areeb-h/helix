@@ -408,20 +408,6 @@ pub(super) fn builtin_type(name: &str, args: &[Type], line: usize, col: usize) -
             Ok(Type::Unknown)
         }
         // An embedded app's link to its host (ADR 0069 D3): `{link, model}`, or `missing`.
-        // Whether a device family may be requested of the host (ADR 0071 D4).
-        "request_granted" => {
-            if args.len() != 1 {
-                return Err(arity_err(name, 1, 1, args.len(), line, col));
-            }
-            Ok(Type::Bool)
-        }
-        // A kind of host request's `{family, secret}`, or `missing` (ADR 0071).
-        "request_kind" => {
-            if args.len() != 1 {
-                return Err(arity_err(name, 1, 1, args.len(), line, col));
-            }
-            Ok(Type::Unknown)
-        }
         "host_link" => {
             if !args.is_empty() {
                 return Err(arity_err(name, 0, 0, args.len(), line, col));

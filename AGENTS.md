@@ -91,12 +91,6 @@ fn main(replay: Bool = false, port: Int = 8080) = if replay then ui.replay(spec,
   every keystroke (React's `onChange`); `submit` sends the form's named fields; `dismiss` is a
   press outside or Escape; keys are `keydown="key" shortcuts="Enter Escape Ctrl+K"`. Timers:
   `subscriptions: (m) => [ui.every(1000, "tick")]`, and `ui.after(800, "flip-back")` once.
-- **The device** (share sheet, clipboard, notifications, camera): `requests: (m) => if m.sharing
-  then [ui.request("shared", "share", {text: m.note})] else []` (ADR 0071). Each key is sent
-  once; the answer is the event `{msg: "shared", value: {status, …}, key}` — `ok`, `cancelled`,
-  `denied`, `blocked`, `refused`, `unsupported`, `error`. A one-shot takes a fresh key
-  (`"copy-{m.n}"`). Test it with `ui.simulate(spec, events, {requests: {shared: {status:
-  "ok"}}})` on every engine; `helix describe requests` has the kinds.
 - **Styling** is Tailwind's class names (v4), generated as the view renders, plus the design's
   tokens: `bg-accent`, `text-muted`, `bg-card`, `ring-line`, `rounded-card`, `p-card`,
   `shadow-1`. Dark mode is `theme: (m) => if m.dark then "dark" else "light"` and the tokens
