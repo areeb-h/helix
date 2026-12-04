@@ -156,7 +156,7 @@ document: written once.
 
 ### Per-request deadlines
 
-- Built on the v0.17 runtime budgets (an interruptible evaluation with a deadline and an
+- Built on the runtime budgets of road-to-1.0.md milestone 1 (an interruptible evaluation with a deadline and an
   instruction budget).
 - Every request runs under the app's `timeout` (default 30 s), overridable per route; past it the
   handler is stopped, the client gets `503` with the request id, and the log says which route and
@@ -181,11 +181,11 @@ proxy. The dependency's size counts against the binary budget.
 | W2 | `std.web` core: router, signature-driven handlers, bodies, responses, CORS, security headers, request ids, `web.test`, graceful shutdown | a builtin exposing a function's parameters |
 | W3 | Sessions, cookies, CSRF, auth helpers, rate limits, static files, compression, forms and multipart | W2 |
 | W4 | Client conveniences: `expect`, `json()`, retries, opt-in proxy, pinning, mTLS, streaming uploads | W1 |
-| W5 | Per-request deadlines and budgets | v0.17 budgets |
+| W5 | Per-request deadlines and budgets | milestone 1 budgets |
 | W6 | WebSockets | W2 |
 | W7 | Typed routes and OpenAPI | S2, S3 |
 | W8 | Built-in TLS | W2 |
-| W9 | `http_all` (ADR on threads) | v0.23 concurrency ADR |
+| W9 | `http_all` (ADR on threads) | background tasks (milestone 1, next) |
 | W10 | HTTP/2 | W8, measurements |
 
 Each phase lands with its ADR, tests on all three engines, `web.test` coverage, and a benchmark
