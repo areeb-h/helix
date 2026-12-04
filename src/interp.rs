@@ -1711,30 +1711,37 @@ pub(crate) fn eval_unary(
 }
 // ---------- free helpers ----------
 
+// `as_bool` and `tri` run on every condition: a small function each, with the error built out
+// of line, so a condition costs one call and one compare. They stay out of line themselves:
+// inlined into the VM loop they move its register allocation, which made a counting loop 0.75%
+// slower (callgrind, `sum` without the JIT).
+#[inline(never)]
 pub(crate) fn as_bool(v: &Value, line: usize, col: usize) -> Result<bool, HelixError> {
     match v {
         Value::Bool(b) => Ok(*b),
-        other => Err(HelixError::new(
-            format!("expected a boolean, found a value of type {}", other.type_name()),
-            line,
-            col,
-        )
-        .hint("Helix has no \"truthiness\" — use an explicit comparison like `x > 0`.")),
+        other => Err(not_a_bool(other, line, col)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn not_a_bool(other: &Value, line: usize, col: usize) -> HelixError {
+    HelixError::new(
+        format!("expected a boolean, found a value of type {}", other.type_name()),
+        line,
+        col,
+    )
+    .hint("Helix has no \"truthiness\" — use an explicit comparison like `x > 0`.")
 }
 
 /// Three-valued view of a value for boolean logic: `Some(bool)` for a real
 /// boolean, `None` for `missing`, error otherwise.
+#[inline(never)]
 pub(crate) fn tri(v: &Value, line: usize, col: usize) -> Result<Option<bool>, HelixError> {
     match v {
         Value::Bool(b) => Ok(Some(*b)),
         Value::Missing => Ok(None),
-        other => Err(HelixError::new(
-            format!("expected a boolean, found a value of type {}", other.type_name()),
-            line,
-            col,
-        )
-        .hint("Helix has no \"truthiness\" — use an explicit comparison like `x > 0`.")),
+        other => Err(not_a_bool(other, line, col)),
     }
 }
 
