@@ -621,4 +621,8 @@ all 30 std-importing programs in `tests/` and `examples/`, split against whole
 identical modulo clone numbers in every one; std's clones differ in the 5 where the app starved
 them (gallery, design-lab, ui_design, ui_gestures, v0.15.0-claims).
 
-GATE-RESULTS
+Gate (`scripts/gate.sh` on this code, the split on by default): `GATE_RC=0` (library 709 tests,
+CLI 466, embed 18, frames 3; both clippies, dual-engine, dfdiff, vmparity, jitlive, checkall,
+doclinks, process-state); on the gate binary `engineparity` (183 programs × 3 engines),
+`deepvalues` (281 × 3) and `opfuzz` (880 × 3; 0 aborts, 0 divergences); `cargo audit` exits 0.
+Few of the parity programs import std, so the split is held by the differential above.

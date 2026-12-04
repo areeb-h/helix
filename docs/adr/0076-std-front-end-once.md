@@ -177,7 +177,7 @@ The prototype (`claude/std-compiled`, D1 and D2, the std half run live, no image
 replay), split against whole-program: output identical in all; the app's fold — its statements and
 its clones — identical modulo clone numbers in all; std's clones differ in the five starved
 programs only (above). Stopwatch and gallery replays are byte-identical to base on the VM and the
-walker. The gate passes with the split on (below).
+walker. The gate passes with the split on (`GATE_RC=0`, RESULTS.md §9.7).
 
 **What the app's half costs** — from the cut point to the first frame, which is what an app pays
 once std's half is read from an image (plus the image read, below):
