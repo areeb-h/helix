@@ -4761,7 +4761,7 @@ Sends the reply: a record with {status, json, html, text}, a string, or JSON.
 
 Writes one SSE event without blocking; false means the client left or fell behind.
 
-**Note:**  It sends the next piece of WHATEVER YOU STARTED: an SSE event after `sse()`, a body chunk after `stream()`. One verb, because the difference is framing and framing is the connection's business — and `write` was unavailable anyway, being already a builtin. An empty piece is skipped rather than sent, because in chunked encoding a zero-length chunk is the terminator.
+**Note:**  It sends the next piece of WHATEVER YOU STARTED: an SSE event after `sse()`, a body chunk after `stream()`. One verb, because the difference is framing and framing is the connection's business — and `write` was unavailable anyway, being already a builtin. An empty piece is skipped rather than sent, because in chunked encoding a zero-length chunk is the terminator. On a window's or a host's link, a frame carrying host requests the app is not granted (ADR 0071) is refused with an error and never delivered.
 
 ```
 >>> conn.send(update.to_json())
