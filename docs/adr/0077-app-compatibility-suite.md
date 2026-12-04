@@ -121,7 +121,10 @@ A scenario is a JSON file, `*.scenario.json`: what a person does, and what must 
   `reset`), runs `then` after each, and fails naming the control. Disabled controls, and those
   under another layer, are not pressable and are not pressed. "Every button does something" is
   `then: [{"expect": {"diagnostics": [], "changed": true}}]`; a screen where pressing the selected
-  option rightly changes nothing asks only for no diagnostics.
+  option rightly changes nothing asks only for no diagnostics. `"results": {"Retry": {"shows":
+  "Budget.csv uploaded"}}` is what one control in particular must leave, checked after it is
+  pressed: a generic check cannot know that Retry should retry, and an action that sends another
+  control's message, or loses its value, changes the model all the same.
 
 A runner that cannot check an assertion says so and skips it (`skip: visible (headless)`); it
 never passes it silently. The format is versioned by `"scenario": 1`; a runner refuses a version,
