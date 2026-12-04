@@ -1248,9 +1248,11 @@ pub fn poll_request(handle: &Rc<NetHandle>, line: usize, col: usize) -> Result<V
 pub fn is_open(handle: &Rc<NetHandle>, line: usize, col: usize) -> Result<Value, HelixError> {
     match &**handle {
         NetHandle::Conn { open, stream, stream_mode, .. } => {
+            // `try_borrow`: a socket another call holds is simply not probed this time.
             if open.get()
                 && stream_mode.get() != Streaming::No
-                && let Some(s) = stream.borrow().as_ref()
+                && let Ok(held) = stream.try_borrow()
+                && let Some(s) = held.as_ref()
             {
                 let mut b = [0u8; 1];
                 match s.peek(&mut b) {
