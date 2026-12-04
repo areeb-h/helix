@@ -363,7 +363,12 @@ on the app's error stream.
 **What the runtime answers itself, and never sends.** A request whose kind's device family the
 app is not granted (ADR 0071 D4: `[capabilities]`, `HELIX_ALLOW_<FAMILY>`, `Grants` in a host) is
 answered `refused`; one whose `args` are over **16,384 characters** of JSON is answered `error`.
-Those answers are events like the renderer's, in the same round.
+Those answers are events like the renderer's, in the same round. The runtime holds every frame
+to the same rules where it leaves for a host or a window, whatever wrote it: a frame whose
+`requests` name a kind the app is not granted, an unknown kind, a key of more than 128
+characters, arguments over the cap, or a field a request does not have is never delivered. A
+renderer may therefore trust that every request it is sent is one the app is granted; it still
+asks the platform's own permission.
 
 **Secret results.** The result of a secret kind (`sign_in.browser`) is recorded in a session as
 `{status, redacted: <key>}`, without its value; `helix replay … --fixtures answers.json` replays

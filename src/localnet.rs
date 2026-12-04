@@ -127,9 +127,116 @@ impl Link {
         }
     }
 
-    pub fn push(&self, frame: &str) -> bool {
-        self.open.get() && (self.push)(frame)
+    /// Deliver one frame: `Ok(true)` delivered, `Ok(false)` the window or host is gone. A frame
+    /// carrying host requests that the app may not make is refused here (`Err`), and never
+    /// reaches the window or the host: see [`screen_requests`].
+    pub fn push(&self, frame: &str) -> Result<bool, String> {
+        if !self.open.get() {
+            return Ok(false);
+        }
+        Ok(match screen_requests(frame)? {
+            None => (self.push)(frame),
+            Some(canonical) => (self.push)(&canonical),
+        })
     }
+}
+
+/// THE GRANT CHECK WHERE FRAMES LEAVE (ADR 0071 D4, D6). std.ui answers a request of a family
+/// the app is not granted `refused` before it is put in a frame, but std.ui is Helix code in the
+/// app's own process: a program that takes the link itself (`host_link()` before `ui.app` does,
+/// or a window's link) could write a frame of its own. So every frame bound for a window or a
+/// host passes here, and the authority in force, not std.ui, has the last word.
+///
+/// - `Ok(None)`: the frame carries no requests; deliver it as it is. Decided without parsing
+///   when the text holds neither `requests` nor a `\u` escape, since a key that decodes to
+///   `requests` must spell it out or escape some of it: the cost for every other frame is two
+///   substring searches.
+/// - `Ok(Some(text))`: it carries requests, all of them allowed; deliver `text`, the frame as
+///   parsed here and written again, so what the host reads is exactly what was checked (a
+///   repeated key or an escape that another parser reads differently cannot hide a request).
+/// - `Err(why)`: refused, whole. `requests` must be `{add?: [...], cancel?: [...]}`; each added
+///   request `{key, kind, args?}` with a key of 1 to [`REQUEST_KEY_MAX`] characters, a kind
+///   Helix knows, whose family is granted, and arguments of at most [`REQUEST_ARGS_MAX`]
+///   characters of JSON (measured as std.ui measures them); each cancelled key a string.
+///
+/// [`REQUEST_KEY_MAX`]: crate::capability::REQUEST_KEY_MAX
+/// [`REQUEST_ARGS_MAX`]: crate::capability::REQUEST_ARGS_MAX
+pub fn screen_requests(frame: &str) -> Result<Option<String>, String> {
+    use crate::capability::{REQUEST_ARGS_MAX, REQUEST_KEY_MAX};
+    use serde_json::Value as J;
+    if !frame.contains("requests") && !frame.contains("\\u") {
+        return Ok(None);
+    }
+    let refused = |why: String| Err(format!("a frame was refused: {why} (ADR 0071; std.ui's `ui.request` makes requests the host accepts)"));
+    // Every frame std.ui writes is a JSON object. One that is not, and may spell a request, is
+    // refused: another parser might read one in it.
+    let Ok(J::Object(top)) = serde_json::from_str::<J>(frame) else {
+        return refused("it may name requests and is not a JSON object".into());
+    };
+    let Some(requests) = top.get("requests") else {
+        return Ok(None);
+    };
+    let J::Object(requests) = requests else {
+        return refused("`requests` is not a record of `add` and `cancel`".into());
+    };
+    let authority = crate::capability::current();
+    for (field, list) in requests {
+        let J::Array(list) = list else {
+            return refused(format!("`requests.{field}` is not a list"));
+        };
+        match field.as_str() {
+            "cancel" => {
+                if !list.iter().all(J::is_string) {
+                    return refused("`requests.cancel` holds something other than keys".into());
+                }
+            }
+            "add" => {
+                for add in list {
+                    let J::Object(add) = add else {
+                        return refused("a request in `requests.add` is not a record".into());
+                    };
+                    if let Some(other) = add.keys().find(|k| !matches!(k.as_str(), "key" | "kind" | "args")) {
+                        return refused(format!("a request has a field `{other}`; a request is `{{key, kind, args}}`"));
+                    }
+                    match add.get("key") {
+                        Some(J::String(k)) if (1..=REQUEST_KEY_MAX).contains(&k.chars().count()) => {}
+                        _ => return refused(format!("a request's key is a string of 1 to {REQUEST_KEY_MAX} characters")),
+                    }
+                    let Some(J::String(name)) = add.get("kind") else {
+                        return refused("a request has no kind".into());
+                    };
+                    let Some(kind) = crate::capability::request_kind_of(name) else {
+                        return refused(format!("{name:?} is not a kind of host request"));
+                    };
+                    if let Some(family) = kind.family
+                        && !authority.allows_family(family)
+                    {
+                        return refused(format!("this app is not granted the `{family}` family, which `{name}` needs"));
+                    }
+                    match add.get("args") {
+                        None => {}
+                        Some(args @ J::Object(_)) => {
+                            // As std.ui measures them: `args.to_json().count()`.
+                            let size = crate::json::parse(&args.to_string())
+                                .ok()
+                                .and_then(|v| crate::json::stringify(&v).ok())
+                                .map(|t| t.chars().count());
+                            match size {
+                                Some(n) if n <= REQUEST_ARGS_MAX => {}
+                                Some(n) => return refused(format!("a request's arguments are {n} characters of JSON, over the {REQUEST_ARGS_MAX} a request may carry")),
+                                None => return refused("a request's arguments cannot be read".into()),
+                            }
+                        }
+                        Some(_) => return refused("a request's arguments are not a record".into()),
+                    }
+                }
+            }
+            other => return refused(format!("`requests.{other}` is not `add` or `cancel`")),
+        }
+    }
+    // Written again from what was checked: parsing kept one value per key, so no repeated key
+    // reaches the host.
+    Ok(Some(J::Object(top).to_string()))
 }
 
 /// One connection from a [`Link`]: a request, and — for the subscription — the stream of
@@ -258,12 +365,53 @@ mod tests {
             .map(|Incoming::Request { path, .. }| path)
             .collect();
         assert_eq!(paths, ["/events", "/event"]);
-        assert!(link.push("frame"));
+        assert_eq!(link.push("frame"), Ok(true));
         assert_eq!(sent.borrow().as_slice(), ["frame"]);
         drop(tx);
         link.wait(10);
-        assert!(!link.push("after"), "a closed window takes no frames");
+        assert_eq!(link.push("after"), Ok(false), "a closed window takes no frames");
         assert!(!link.stopped_by_host(), "a window's closing ends its process, not its loop");
+    }
+
+    /// The shape `screen_requests` holds every frame to (ADR 0071 D4, D6). Which families are
+    /// granted is tested where an authority is installed (tests/embed_requests.rs).
+    #[test]
+    fn frames_carrying_requests_are_checked_and_written_again() {
+        // No requests: delivered as it is, unparsed or parsed.
+        assert_eq!(screen_requests(r#"{"ops":[],"v":1}"#), Ok(None));
+        assert_eq!(screen_requests(r#"{"ops":[{"op":"text","text":"3 requests"}],"v":1}"#), Ok(None));
+        assert_eq!(screen_requests("plain text"), Ok(None));
+        // Requests: written again from what was read, one value per key.
+        let ok = screen_requests(r#"{"v":1,"requests":{"add":[{"key":"k","kind":"haptic","args":{"style":"light"}}],"cancel":["j"]}}"#);
+        assert_eq!(ok, Ok(Some(r#"{"requests":{"add":[{"args":{"style":"light"},"key":"k","kind":"haptic"}],"cancel":["j"]},"v":1}"#.to_string())));
+        assert_eq!(
+            screen_requests(r#"{"requests":{"add":[{"key":"k","kind":"share"}]},"requests":{"cancel":[]}}"#),
+            Ok(Some(r#"{"requests":{"cancel":[]}}"#.to_string())),
+            "the value checked is the value sent"
+        );
+        // Escaped, the key is still `requests`.
+        assert!(screen_requests(r#"{"\u0072equests":{"add":[{"key":"k","kind":"teleport"}]}}"#).is_err());
+        let long = "k".repeat(crate::capability::REQUEST_KEY_MAX + 1);
+        let big = format!(r#"{{"requests":{{"add":[{{"key":"k","kind":"share","args":{{"text":"{}"}}}}]}}}}"#, "x".repeat(crate::capability::REQUEST_ARGS_MAX));
+        for bad in [
+            r#"{"requests":{"add":[{"key":"k","kind":"teleport"}]}}"#.to_string(),
+            r#"{"requests":{"add":[{"key":"k","kind":"share","msg":"x"}]}}"#.to_string(),
+            r#"{"requests":{"add":[{"key":"","kind":"share"}]}}"#.to_string(),
+            format!(r#"{{"requests":{{"add":[{{"key":"{long}","kind":"share"}}]}}}}"#),
+            r#"{"requests":{"add":[{"kind":"share"}]}}"#.to_string(),
+            r#"{"requests":{"add":[{"key":"k","kind":"share","args":[1]}]}}"#.to_string(),
+            r#"{"requests":{"add":["share"]}}"#.to_string(),
+            r#"{"requests":{"add":{}}}"#.to_string(),
+            r#"{"requests":{"cancel":[1]}}"#.to_string(),
+            r#"{"requests":{"ask":[]}}"#.to_string(),
+            r#"{"requests":[]}"#.to_string(),
+            r#"["requests"]"#.to_string(),
+            r#"{"requests":{"add":[]},"#.to_string(),
+            r#"{"x":"\ud800"}"#.to_string(),
+            big,
+        ] {
+            assert!(screen_requests(&bad).is_err(), "{bad}");
+        }
     }
 
     fn field(v: &Value, name: &str) -> Option<Value> {

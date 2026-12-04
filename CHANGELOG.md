@@ -60,7 +60,9 @@
     `location`, `notifications`, `clipboard`, `contacts`, `biometric`, `sign_in`, `share`,
     `haptics` — granted by `camera = "on"` in `[capabilities]`, `HELIX_ALLOW_CAMERA=on` (one
     variable per family) under `HELIX_CAP`, or `Grants::none().camera()` in a host. A request
-    outside them is answered `refused` by the runtime and never reaches the host. `helix
+    outside them is answered `refused` by the runtime and never reaches the host — held where
+    frames leave the runtime, not only in std.ui, so an app that takes the host's link itself
+    and writes its own frames cannot reach a family it was not granted either. `helix
     effects` lists the kinds each function requests (by a `ui.request` with a literal kind), and
     `helix build --app` grants their families and writes the declarations that exist: the macOS
     entitlement and usage string for the camera, photos, location and contacts, and the Flatpak

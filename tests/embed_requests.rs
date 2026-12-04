@@ -247,3 +247,49 @@ fn main() = ui.app({title: "Fragile", init: init, update: update, view: view, re
     assert!(errs.contains("not ready for a photo") && errs.contains("were undone"), "{errs}");
     assert!(errs.contains("a result for the request \"photo\", which is not in flight"), "the second answer is dropped: {errs}");
 }
+
+/// D4 does not rest on std.ui. An app that takes the host's link itself (`host_link()` before
+/// `ui.app` would) and writes frames of its own still cannot reach a family it is not granted:
+/// every frame passes the authority where it leaves (`localnet::screen_requests`). A granted
+/// request is delivered as checked; a repeated `requests` key reaches the host as the one value
+/// that was checked; an escaped key hiding `clipboard.read` (not granted) is refused, the frame
+/// never reaches the host, and the program's `send` raises.
+#[test]
+fn a_frame_written_around_std_ui_cannot_reach_an_ungranted_family() {
+    const FORGER: &str = r#"
+fn conn(l, n) = do {
+  ready = l.wait([], 100)
+  c = l.accept_poll()
+  if not c.is_missing() then c else if n > 0 then conn(l, n - 1) else raise("no subscription")
+}
+
+fn main() = do {
+  h = host_link()
+  c = conn(h.link, 1200)
+  opened = c.sse()
+  a = c.send("{{\"v\":1,\"ops\":[],\"requests\":{{\"add\":[{{\"key\":\"s\",\"kind\":\"share\",\"args\":{{\"text\":\"hi\"}}}}],\"cancel\":[]}}}}")
+  b = c.send("{{\"v\":1,\"requests\":{{\"add\":[]}},\"ops\":[],\"requests\":{{\"add\":[],\"cancel\":[\"s\"]}}}}")
+  print("delivered {a} {b}")
+  c.send("{{\"v\":1,\"ops\":[],\"\\u0072equests\":{{\"add\":[{{\"key\":\"c\",\"kind\":\"clipboard.read\",\"args\":{{}}}}]}}}}")
+}
+"#;
+    let _one = one_at_a_time();
+    let (on_frame, rx) = frames_into();
+    let (on_output, said) = output_into();
+    let app = App::start(Config { authority: grants(), on_output, ..Config::new(Program::source("forger.helix", FORGER), on_frame) })
+        .expect("the app starts");
+    let first = next_frame(&rx, "the granted request");
+    assert_eq!(requests_of(&first), serde_json::json!({"add": [{"key": "s", "kind": "share", "args": {"text": "hi"}}], "cancel": []}));
+    let second = next_frame(&rx, "the repeated key");
+    assert_eq!(second, r#"{"ops":[],"requests":{"add":[],"cancel":["s"]},"v":1}"#, "one value per key, the one checked");
+    let exit = app.stop();
+    let Exit::Failed(why) = &exit else { panic!("the forged frame must fail the program: {exit:?}") };
+    assert!(why.contains("not granted the `clipboard` family, which `clipboard.read` needs"), "{why}");
+    let mut rest = Vec::new();
+    while let Ok(f) = rx.try_recv() {
+        rest.push(f);
+    }
+    assert!(rest.iter().all(|f| !f.contains("clipboard")), "{rest:?}");
+    let out: String = said.lock().unwrap().iter().filter(|(to, _)| *to == Stream::Out).map(|(_, t)| t.as_str()).collect();
+    assert!(out.contains("delivered true true"), "{out}");
+}

@@ -203,7 +203,19 @@ What was built, decision by decision, and where it departs from the text above.
   `mobile package`, which writes `AndroidManifest.xml` and the iOS strings. **`helix check`**
   warns (a warning: the program runs) of a `ui.request` whose literal kind needs a family the
   declared ceiling does not grant, at its file and line, with the grant to add; it is silent
-  with no ceiling and for a computed kind.
+  with no ceiling and for a computed kind. **The authority, not std.ui, has the last word.**
+  std.ui's check is Helix code in the app's own process, and an app can take the host's link
+  itself (`host_link()` before `ui.app` would) and write frames of its own. So every frame bound
+  for a host or a window passes `localnet::screen_requests` where it leaves (`Link::push`): a
+  frame that carries `requests` is parsed, each added request must be `{key, kind, args}` with
+  a key of 1 to 128 characters, a known kind whose family the authority in force grants, and
+  arguments within the cap of D6, and the frame is then written again from what was parsed, so
+  a repeated key or an escaped `\u0072equests` cannot show the host something other than what
+  was checked. A frame that fails is never delivered, and the program's `send` raises. Frames
+  with neither `requests` nor a `\u` escape in their text cannot carry a request and are
+  delivered unparsed (two substring searches). `helix run`'s browser page is not a host: an
+  app granted `net` can serve any page it likes, whose browser APIs the browser's own
+  permissions govern, as for any web page.
 - **D5.** Frames carry `requests: {add: [{key, kind, args}], cancel: [key]}` only when one list
   is not empty, on every frame of the round that made them (a subscriber's patch and a first
   frame alike); requests made while no renderer is subscribed wait for the first frame one is

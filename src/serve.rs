@@ -1697,7 +1697,7 @@ pub fn send(handle: &Rc<NetHandle>, value: &Value, line: usize, col: usize) -> R
                 v => v.to_string(),
             },
         };
-        let alive = c.link.push(&text);
+        let alive = c.link.push(&text).map_err(|why| HelixError::new(why, line, col))?;
         if !alive {
             c.open.set(false);
         }

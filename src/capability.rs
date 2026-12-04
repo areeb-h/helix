@@ -385,6 +385,13 @@ pub const KINDS: &[RequestKind] = &[
     kind("push.token", Some("notifications"), false),
 ];
 
+/// The most a request's arguments may carry, in characters of JSON (ADR 0071 D6): std.ui's
+/// `REQUEST_ARGS_MAX`, held again where frames leave (`localnet::screen_requests`).
+pub const REQUEST_ARGS_MAX: usize = 16384;
+
+/// The longest key of a request, in characters: std.ui's `REQUEST_KEY_MAX`.
+pub const REQUEST_KEY_MAX: usize = 128;
+
 /// The kind of host request called `name`, if Helix knows one.
 pub fn request_kind_of(name: &str) -> Option<&'static RequestKind> {
     KINDS.iter().find(|k| k.name == name)
@@ -815,6 +822,14 @@ mod tests {
         }
         assert!(request_kind_of("teleport").is_none());
         assert!(KINDS.iter().filter(|k| k.secret).all(|k| k.name == "sign_in.browser"), "the secret kinds are named in docs/frames.md");
+    }
+
+    #[test]
+    fn the_request_limits_are_std_uis() {
+        let ui = include_str!("../std/ui.helix");
+        for (name, value) in [("REQUEST_ARGS_MAX", REQUEST_ARGS_MAX), ("REQUEST_KEY_MAX", REQUEST_KEY_MAX)] {
+            assert!(ui.lines().any(|l| l == format!("{name} = {value}")), "std/ui.helix's `{name}` is not {value}");
+        }
     }
 
     #[test]
