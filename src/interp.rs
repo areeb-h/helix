@@ -348,14 +348,15 @@ impl Interp {
         i
     }
 
-    /// The top-level `mut` names a sandbox refuses to write.
-    pub(crate) fn set_fold_mut_names(&mut self, names: std::collections::HashSet<String>) {
-        self.fold_mut_names = names;
-    }
-
-    /// Every top-level name the program binds (ADR 0050; see `fold_unknown_name`).
-    pub(crate) fn set_fold_top_names(&mut self, names: std::collections::HashSet<String>) {
-        self.fold_top_names = names;
+    /// A module's `mut` names, which a sandbox refuses to write, and every top-level name it
+    /// binds (ADR 0050; see `fold_unknown_name`). Added to a module at a time (ADR 0076).
+    pub(crate) fn add_fold_names(
+        &mut self,
+        muts: std::collections::HashSet<String>,
+        tops: std::collections::HashSet<String>,
+    ) {
+        self.fold_mut_names.extend(muts);
+        self.fold_top_names.extend(tops);
     }
 
     /// A name a frame verb resolved and did not find (ADR 0050). In the sandbox, a

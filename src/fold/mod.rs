@@ -183,7 +183,21 @@ pub(super) enum Outcome {
 
 impl Sandbox {
     fn new(program: &[Stmt], sp: &mut Specializer) -> Self {
-        let mut interp = Interp::sandbox();
+        let mut sb = Sandbox {
+            interp: Interp::sandbox(),
+            program_fuel: FUEL_PER_PROGRAM,
+            pending: HashMap::new(),
+            futile: HashSet::new(),
+            typed_copies: Vec::new(),
+        };
+        sb.add_module(program, sp);
+        sb
+    }
+
+    /// Learn one more module: its `mut` and top-level names, and its functions, hoisted
+    /// (ADR 0076). Names are the module's own, so nothing an earlier module's fold asked
+    /// can change.
+    fn add_module(&mut self, program: &[Stmt], sp: &mut Specializer) {
         let muts: HashSet<String> = program
             .iter()
             .flat_map(|s| match s {
@@ -191,7 +205,6 @@ impl Sandbox {
                 _ => Vec::new(),
             })
             .collect();
-        interp.set_fold_mut_names(muts);
         // Every top-level name the program binds — what a frame verb's resolver must tell
         // from a column's name when the sandbox does not hold it.
         let tops: HashSet<String> = program
@@ -201,7 +214,7 @@ impl Sandbox {
                 _ => Vec::new(),
             })
             .collect();
-        interp.set_fold_top_names(tops);
+        self.interp.add_fold_names(muts, tops);
         // Every top-level `fn` the runtime hoists — one shadowed by a top-level assignment
         // is not hoisted there and is not a function here (a definition evaluates nothing).
         let assigned: HashSet<&str> = program
@@ -211,19 +224,11 @@ impl Sandbox {
                 _ => Vec::new(),
             })
             .collect();
-        let mut sb = Sandbox {
-            interp,
-            program_fuel: FUEL_PER_PROGRAM,
-            pending: HashMap::new(),
-            futile: HashSet::new(),
-            typed_copies: Vec::new(),
-        };
         for s in program {
             if matches!(s, Stmt::Func { name, .. } if !assigned.contains(name.as_str())) {
-                sb.hoist_fn(s, sp);
+                self.hoist_fn(s, sp);
             }
         }
-        sb
     }
 
     /// Define a top-level function in the sandbox, from a copy that owns its lambda bodies.
@@ -408,70 +413,275 @@ pub(crate) fn fold_program_budgeted(
     if !stmts.iter().any(|s| matches!(s, Stmt::Func { .. })) {
         return Ok(());
     }
-    let mut sp = Specializer::new(stmts, types, specialize);
-    if let Some(nodes) = budget {
-        sp.set_budget(nodes);
+    let mut folder = Folder::new(stmts, std::mem::take(types), specialize, budget);
+    match folder.fold_from(stmts, 0) {
+        Ok(()) => {
+            *types = folder.finish(stmts);
+            Ok(())
+        }
+        Err(e) => {
+            *types = folder.sp.into_types();
+            Err(e)
+        }
     }
-    let mut sb = Sandbox::new(stmts, &mut sp);
-    let dumping = crate::launch::var_os("HELIX_FOLD_DUMP").is_some();
-    let mut made: Vec<String> = Vec::new();
-    let mut i = 0;
-    // Clones are appended as they are made and folded when the walk reaches them.
-    while i < stmts.len() {
-        {
-            // The statements before this one are where a name the sandbox is asked for is
-            // bound.
-            let (done, rest) = stmts.split_at_mut(i);
-            let stmt = &mut rest[0];
-            let mut bound: Vec<String> = Vec::new();
-            match stmt {
-                Stmt::Func { params, body, .. } => {
-                    bound.extend(params.iter().map(|(n, _)| n.clone()));
-                    fold_expr(body, &mut sb, &mut sp, done, &mut bound, false)?;
+}
+
+/// The fold of a program in progress, a module at a time (ADR 0076): the sandbox, the
+/// specializer and what each module's walk hoisted. [`fold_program`] folds a whole program
+/// with one; a program whose first module is compiled-in std folds that module with one,
+/// keeps it, and goes on with the app's statements.
+pub(crate) struct Folder {
+    sb: Sandbox,
+    sp: Specializer,
+    /// Each module's hoisted captures, by where that module starts; spliced in by
+    /// [`Folder::finish`], so no index the sandbox holds into the program moves before.
+    hoisted: Vec<(usize, Vec<Stmt>)>,
+    made: Vec<String>,
+    dumping: bool,
+    /// What folding the first module's clones did, held back from the next module's own
+    /// statements and applied after them (ADR 0076; see [`Clones`]).
+    deferred: Option<Deferred>,
+}
+
+/// How [`Folder::fold_from`] orders a module's clones against the module after it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Clones {
+    /// As made, after the statements: a whole program's fold.
+    Inline,
+    /// The first module's, folded now, but what folding them did to the fold's state —
+    /// the budget spent, the callees found futile, the bindings evaluated, what the
+    /// specializer learnt — is taken back and held for after the next module's statements,
+    /// where a whole program's fold meets them (ADR 0076).
+    Deferred,
+    /// The next module's: its statements see the state the first module's statements
+    /// left, and the held-back effects of its clones are applied before its own clones.
+    AfterDeferred,
+}
+
+/// The effects of folding the first module's clones (see [`Clones::Deferred`]).
+struct Deferred {
+    fuel: u64,
+    futile: Vec<String>,
+    held: Vec<(String, Value)>,
+    tried: Vec<String>,
+    learnt: specialize::Learnt,
+}
+
+impl Folder {
+    pub(crate) fn new(stmts: &[Stmt], types: TypeMap, specialize: bool, budget: Option<usize>) -> Self {
+        let mut sp = Specializer::new(stmts, types, specialize);
+        if let Some(nodes) = budget {
+            sp.set_budget(nodes);
+        }
+        let sb = Sandbox::new(stmts, &mut sp);
+        Folder {
+            sb,
+            sp,
+            hoisted: Vec::new(),
+            made: Vec::new(),
+            dumping: crate::launch::var_os("HELIX_FOLD_DUMP").is_some(),
+            deferred: None,
+        }
+    }
+
+    /// Learn the module at `stmts[from..]` — its functions, names and the checker's `types`
+    /// for its nodes — before folding it with [`Folder::fold_from`].
+    pub(crate) fn add_module(&mut self, stmts: &[Stmt], from: usize, types: TypeMap) {
+        self.sp.add_module(&stmts[from..], types);
+        self.sb.add_module(&stmts[from..], &mut self.sp);
+    }
+
+    /// The checker's types as the fold has kept them so far.
+    pub(crate) fn types(&mut self) -> &mut TypeMap {
+        self.sp.types()
+    }
+
+    /// Fold every foldable call in `stmts[from..]`, in program order, with the clones it
+    /// makes appended and folded when the walk reaches them. `Err` is a raise the program
+    /// would meet unconditionally at the top level.
+    pub(crate) fn fold_from(&mut self, stmts: &mut Vec<Stmt>, from: usize) -> Result<(), HelixError> {
+        self.fold_module(stmts, from, Clones::Inline)
+    }
+
+    /// [`Folder::fold_from`], with the module's clones ordered by `clones`.
+    pub(crate) fn fold_module(&mut self, stmts: &mut Vec<Stmt>, from: usize, clones: Clones) -> Result<(), HelixError> {
+        let statements_end = stmts.len();
+        let mut before: Option<(u64, HashSet<String>, HashMap<String, usize>, specialize::Mark)> = None;
+        let mut i = from;
+        let fuel_dbg = crate::launch::var_os("HELIX_FOLD_FUEL").is_some();
+        let originals = stmts.len();
+        let mut last_prefix = String::new();
+        // Clones are appended as they are made and folded when the walk reaches them.
+        while i < stmts.len() {
+            if i == statements_end {
+                match clones {
+                    Clones::Inline => {}
+                    Clones::Deferred => {
+                        before = Some((self.sb.program_fuel, self.sb.futile.clone(), self.sb.pending.clone(), self.sp.mark()));
+                    }
+                    Clones::AfterDeferred => self.apply_deferred(),
                 }
-                Stmt::Assign { value, .. } => {
-                    fold_expr(value, &mut sb, &mut sp, done, &mut bound, true)?
+            }
+            let (sb, sp) = (&mut self.sb, &mut self.sp);
+            {
+                // The statements before this one are where a name the sandbox is asked for is
+                // bound.
+                let (done, rest) = stmts.split_at_mut(i);
+                let stmt = &mut rest[0];
+                let mut bound: Vec<String> = Vec::new();
+                match stmt {
+                    Stmt::Func { params, body, .. } => {
+                        bound.extend(params.iter().map(|(n, _)| n.clone()));
+                        fold_expr(body, sb, sp, done, &mut bound, false)?;
+                    }
+                    Stmt::Assign { value, .. } => fold_expr(value, sb, sp, done, &mut bound, true)?,
+                    Stmt::Expr(e) => fold_expr(e, sb, sp, done, &mut bound, true)?,
+                    Stmt::Import { .. } => {}
                 }
-                Stmt::Expr(e) => fold_expr(e, &mut sb, &mut sp, done, &mut bound, true)?,
-                Stmt::Import { .. } => {}
+                if matches!(stmt, Stmt::Assign { mutable: false, .. }) {
+                    sb.note_top(i, stmt);
+                }
             }
-            if matches!(stmt, Stmt::Assign { mutable: false, .. }) {
-                sb.note_top(i, stmt);
+            if fuel_dbg {
+                let pre = match &stmts[i] {
+                    Stmt::Func { name, .. } | Stmt::Assign { name, .. } => name.split('$').next().unwrap_or("").to_string(),
+                    _ => String::new(),
+                };
+                let kind = if i >= originals { "clone" } else { "stmt" };
+                let tag = format!("{kind}:{pre}");
+                if tag != last_prefix {
+                    eprintln!("FUEL at {i} entering {tag}: program_fuel={} futile={} nodes?", sb.program_fuel, sb.futile.len());
+                    last_prefix = tag;
+                }
             }
+            let pending = sp.take_pending();
+            if !pending.is_empty() {
+                if self.dumping {
+                    self.made.extend(pending.iter().filter_map(stmt_name));
+                }
+                move_stmts(stmts, sp.types(), |v| {
+                    v.extend(pending);
+                    0
+                });
+            }
+            i += 1;
         }
-        let pending = sp.take_pending();
-        if !pending.is_empty() {
-            if dumping {
-                made.extend(pending.iter().filter_map(stmt_name));
-            }
-            move_stmts(stmts, sp.types(), |v| {
-                v.extend(pending);
-                0
-            });
+        if clones == Clones::AfterDeferred && statements_end == stmts.len() {
+            self.apply_deferred();
         }
-        i += 1;
+        if let Some((fuel, futile, pending, mark)) = before {
+            self.take_back(fuel, futile, pending, mark);
+        }
+        let (sb, sp) = (&mut self.sb, &mut self.sp);
+        if fuel_dbg {
+            eprintln!("FUEL end of fold_from({from}): program_fuel={} futile={}", sb.program_fuel, sb.futile.len());
+        }
+        let hoisted = sp.take_hoisted();
+        if !hoisted.is_empty() {
+            self.hoisted.push((from, hoisted));
+        }
+        Ok(())
     }
-    // The sandbox's copies go with it; so do their types.
-    for ptrs in std::mem::take(&mut sb.typed_copies) {
-        sp.forget_ptrs(&ptrs);
-    }
-    // Captured values hoisted for a devirtualized closure come first: every statement that
-    // may call it runs after them.
-    let hoisted = sp.take_hoisted();
-    if !hoisted.is_empty() {
-        if dumping {
-            made.extend(hoisted.iter().filter_map(stmt_name));
+
+    /// Take back what folding the clones did since the state `fuel`, `futile`, `pending`,
+    /// `mark` (see [`Clones::Deferred`]).
+    fn take_back(&mut self, fuel: u64, futile: HashSet<String>, pending: HashMap<String, usize>, mark: specialize::Mark) {
+        let spent = fuel - self.sb.program_fuel;
+        self.sb.program_fuel = fuel;
+        let added: Vec<String> = self.sb.futile.iter().filter(|l| !futile.contains(*l)).cloned().collect();
+        self.sb.futile = futile;
+        let mut held = Vec::new();
+        let mut tried = Vec::new();
+        for (name, idx) in &pending {
+            if !self.sb.pending.contains_key(name) {
+                if let Some(v) = self.sb.interp.global_value(name).cloned() {
+                    self.sb.interp.forget_global(name);
+                    held.push((name.clone(), v));
+                } else {
+                    tried.push(name.clone());
+                }
+                self.sb.pending.insert(name.clone(), *idx);
+            }
         }
-        move_stmts(stmts, sp.types(), |v| {
+        // In a fixed order, so the application below is too.
+        held.sort_by(|a, b| a.0.cmp(&b.0));
+        tried.sort();
+        let learnt = self.sp.take_since(&mark);
+        self.deferred = Some(Deferred { fuel: spent, futile: added, held, tried, learnt });
+    }
+
+    /// Apply what [`Folder::take_back`] held back, once (see [`Clones::AfterDeferred`]).
+    fn apply_deferred(&mut self) {
+        let Some(d) = self.deferred.take() else { return };
+        self.sb.program_fuel = self.sb.program_fuel.saturating_sub(d.fuel);
+        self.sb.futile.extend(d.futile);
+        for (name, v) in d.held {
+            if self.sb.pending.remove(&name).is_some() {
+                self.sb.hold(name, v);
+            }
+        }
+        for name in d.tried {
+            self.sb.pending.remove(&name);
+        }
+        self.sp.give_back(d.learnt);
+    }
+
+    /// Put each module's hoisted captures first in that module: every statement that may
+    /// call a devirtualized closure runs after them. The later module's first, so an earlier
+    /// module's start does not move under it; the bindings the sandbox has noted move with
+    /// their statements.
+    pub(crate) fn place_hoisted(&mut self, stmts: &mut Vec<Stmt>) {
+        for (at, hoisted) in std::mem::take(&mut self.hoisted).into_iter().rev() {
+            if self.dumping {
+                self.made.extend(hoisted.iter().filter_map(stmt_name));
+            }
             let k = hoisted.len();
-            v.splice(0..0, hoisted);
-            k
+            let saved: Vec<Option<crate::types::Type>> =
+                stmts.iter().map(|s| root_of(s).and_then(|p| self.sp.types().remove(&p))).collect();
+            stmts.splice(at..at, hoisted);
+            for (j, t) in saved.into_iter().enumerate() {
+                let idx = if j < at { j } else { j + k };
+                if let (Some(p), Some(t)) = (root_of(&stmts[idx]), t) {
+                    self.sp.types().insert(p, t);
+                }
+            }
+            for idx in self.sb.pending.values_mut() {
+                if *idx >= at {
+                    *idx += k;
+                }
+            }
+        }
+    }
+
+    /// Append the next module's statements to the program, keeping the checker's types of
+    /// the statements already there where they now are.
+    pub(crate) fn append(&mut self, stmts: &mut Vec<Stmt>, more: Vec<Stmt>) {
+        move_stmts(stmts, self.sp.types(), |v| {
+            v.extend(more);
+            0
         });
     }
-    if dumping {
-        dump(stmts, &made);
+
+    /// Place what each module hoisted and forget the sandbox: the checker's types, as the
+    /// pass leaves them.
+    pub(crate) fn finish(mut self, stmts: &mut Vec<Stmt>) -> TypeMap {
+        self.finish_keeping(stmts)
     }
-    Ok(())
+
+    /// [`Folder::finish`], keeping the sandbox and the specializer for the caller to drop
+    /// (ADR 0076's prototype drops std's half of them after the first frame, as a ready-made
+    /// std would never have built them).
+    pub(crate) fn finish_keeping(&mut self, stmts: &mut Vec<Stmt>) -> TypeMap {
+        // The sandbox's copies go with it; so do their types.
+        for ptrs in std::mem::take(&mut self.sb.typed_copies) {
+            self.sp.forget_ptrs(&ptrs);
+        }
+        self.place_hoisted(stmts);
+        if self.dumping {
+            dump(stmts, &self.made);
+        }
+        std::mem::take(self.sp.types())
+    }
 }
 
 fn stmt_name(s: &Stmt) -> Option<String> {
@@ -970,7 +1180,7 @@ fn known_closed_in(e: &Expr, sb: &Sandbox, bound: &[String], inner: &mut Vec<Str
 
 /// Give every lambda under `e` a body of its own — a copy of a function must not share the
 /// program's nodes (see [`Sandbox::hoist_fn`]).
-pub(super) fn unshare_lambdas(e: &mut Expr) {
+pub(crate) fn unshare_lambdas(e: &mut Expr) {
     match e {
         Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Missing
         | Expr::Ident { .. } | Expr::Column { .. } => {}

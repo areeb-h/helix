@@ -52,6 +52,104 @@ impl<T: FnNames> FnNames for std::rc::Rc<T> {
 /// or reduce body may *call* them. Computed identically at bytecode-compile time (to
 /// decide whether to emit a guard) and at JIT-build time (to compile the kernel), so the
 /// two always agree. Platform-independent (only codegen is x86-64-gated).
+/// Two name sets read as one: an earlier module's and a later one's (ADR 0076).
+pub(crate) struct Union<'a, A: FnNames, B: FnNames>(pub(crate) &'a A, pub(crate) &'a B);
+
+impl<A: FnNames, B: FnNames> FnNames for Union<'_, A, B> {
+    fn contains(&self, name: &str) -> bool {
+        self.0.contains(name) || self.1.contains(name)
+    }
+}
+
+/// What the JIT analyses found of a program's first module, for a later module's to start
+/// from (ADR 0076). A module calls only what is declared before it, so an earlier module's
+/// answers do not depend on a later one: the whole program's answer is the first module's,
+/// and the rest's taken with it fixed.
+pub(crate) struct JitFacts {
+    pub(crate) names: std::collections::HashSet<String>,
+    pub(crate) int_eligible: std::collections::HashSet<String>,
+    pub(crate) mixed: MixedSigTable,
+}
+
+impl JitFacts {
+    pub(crate) fn of(program: &[Stmt]) -> JitFacts {
+        JitFacts {
+            names: program
+                .iter()
+                .filter_map(|s| match s {
+                    Stmt::Func { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect(),
+            int_eligible: int_eligible_fns(program),
+            mixed: mixed_fn_sigs(program),
+        }
+    }
+
+    /// [`int_eligible_fns`] and [`mixed_fn_sigs`] of `self`'s module followed by `more`, or
+    /// `None` when `more` declares a builtin's name (which changes the first module's
+    /// answer: the whole program must then be analysed).
+    pub(crate) fn with(&self, more: &[Stmt]) -> Option<(std::collections::HashSet<String>, MixedSigTable)> {
+        let funcs: Vec<FnDef> = more
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Func { name, params, body, .. } => Some(FnDef { name, params, body }),
+                _ => None,
+            })
+            .collect();
+        if funcs.iter().any(|f| JIT_SCALAR_BUILTINS.iter().any(|(b, _)| *b == f.name)) {
+            return None;
+        }
+        // Int eligibility: the first module's is fixed; the rest's fixpoint reads it.
+        let recursive = recursive_funcs(&funcs);
+        let tail_loop = tail_loopable_set(&funcs);
+        let mut eligible: HashSet<&str> = funcs
+            .iter()
+            .filter(|f| f.params.len() <= MAX_ARITY && (!recursive.contains(f.name) || tail_loop.contains(f.name)))
+            .map(|f| f.name)
+            .collect();
+        loop {
+            let snapshot = eligible.clone();
+            let mut changed = false;
+            for f in &funcs {
+                if snapshot.contains(f.name) {
+                    let locals: HashSet<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
+                    if !value_eligible(f.body, &Union(&snapshot, &self.int_eligible), &locals, NumKind::Int) {
+                        eligible.remove(f.name);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut int_eligible: HashSet<&str> = self.int_eligible.iter().map(String::as_str).collect();
+        int_eligible.extend(eligible.iter().copied());
+        // Mixed readings: in program order, the first module's already made.
+        let own: HashSet<&str> = funcs.iter().map(|f| f.name).collect();
+        let user_fns = Union(&self.names, &own);
+        let mut sigs: HashMap<&str, Vec<MixedSig>> = self
+            .mixed
+            .iter()
+            .map(|(n, rs)| (n.as_str(), rs.iter().map(|(p, r)| MixedSig { params: p.clone(), ret: *r }).collect()))
+            .collect();
+        let mut mixed = self.mixed.clone();
+        for f in &funcs {
+            let readings = mixed_fn_readings(f, &tail_loop, &recursive, &int_eligible, &sigs, &user_fns);
+            if readings.is_empty() {
+                continue;
+            }
+            let readings: Vec<(Vec<NumKind>, NumKind)> =
+                readings.into_iter().map(|(_, params, ret)| (params, ret.unwrap_or(NumKind::Int))).collect();
+            sigs.insert(f.name, readings.iter().map(|(p, r)| MixedSig { params: p.clone(), ret: *r }).collect());
+            mixed.insert(f.name.to_string(), readings);
+        }
+        let ints = int_eligible.into_iter().map(str::to_string).collect();
+        Some((ints, mixed))
+    }
+}
+
 pub fn int_eligible_fns(program: &[Stmt]) -> std::collections::HashSet<String> {
     let funcs: Vec<FnDef> = program
         .iter()

@@ -271,8 +271,30 @@ struct MemoEntry {
     cut: bool,
 }
 
-pub(crate) struct Specializer<'t> {
-    types: &'t mut TypeMap,
+/// Where a [`Specializer`] was (ADR 0076).
+pub(crate) struct Mark {
+    memo: HashSet<(String, Vec<Binding>)>,
+    devirt: HashSet<(String, String)>,
+    devirt_by_closure: HashSet<usize>,
+    bound: HashSet<String>,
+    globals: HashSet<String>,
+    total: usize,
+    nodes: usize,
+}
+
+/// What a [`Specializer`] learnt since a [`Mark`] (ADR 0076).
+pub(crate) struct Learnt {
+    memo: Vec<((String, Vec<Binding>), MemoEntry)>,
+    devirt: Vec<((String, String), Option<String>)>,
+    devirt_by_closure: Vec<(usize, (Rc<FuncVal>, Option<String>))>,
+    bound: Vec<(String, Vec<(String, Rc<FuncVal>)>)>,
+    globals: Vec<String>,
+    total: usize,
+    nodes: usize,
+}
+
+pub(crate) struct Specializer {
+    types: TypeMap,
     funcs: HashMap<String, FnDef>,
     /// What each (function, knowledge) became, the depth it was made AT, and whether the
     /// ceiling CUT IT SHORT — whether any call beneath it was refused for depth. A clone cut
@@ -321,52 +343,11 @@ pub(crate) struct Specializer<'t> {
     enabled: bool,
 }
 
-impl<'t> Specializer<'t> {
-    pub(crate) fn new(program: &[Stmt], types: &'t mut TypeMap, enabled: bool) -> Self {
-        let assigned: HashSet<&str> = program
-            .iter()
-            .flat_map(|s| match s {
-                Stmt::Assign { name, .. } => vec![name.as_str()],
-                _ => Vec::new(),
-            })
-            .collect();
-        // A top-level immutable name is a global inside a clone: `grp = NOGROUP` then
-        // `grp.by` folds through the held record. (One the sandbox turns out not to hold
-        // folds nothing and costs nothing but a memo key of its own.)
-        let globals: HashSet<String> = program
-            .iter()
-            .flat_map(|s| match s {
-                Stmt::Assign { name, mutable: false, .. } => vec![name.clone()],
-                _ => Vec::new(),
-            })
-            .collect();
-        let mut funcs = HashMap::new();
-        for s in program {
-            if let Stmt::Func { name, params, defaults, ret, body, line, col, .. } = s
-                && !assigned.contains(name.as_str())
-            {
-                // The snapshot owns its lambda bodies: a body shared with the program would
-                // keep the fold from rewriting the program's own in place. Its types are
-                // taken now, by value, while every node of the original is still alive.
-                let mut own = body.clone();
-                crate::fold::unshare_lambdas(&mut own);
-                funcs.insert(
-                    name.clone(),
-                    FnDef {
-                        params: params.clone(),
-                        defaults: defaults.clone(),
-                        ret: ret.clone(),
-                        types: snapshot_types(types, body),
-                        body: own,
-                        line: *line,
-                        col: *col,
-                    },
-                );
-            }
-        }
-        Specializer {
+impl Specializer {
+    pub(crate) fn new(program: &[Stmt], types: TypeMap, enabled: bool) -> Self {
+        let mut sp = Specializer {
             types,
-            funcs,
+            funcs: HashMap::new(),
             memo: HashMap::new(),
             total: 0,
             nodes: 0,
@@ -382,8 +363,111 @@ impl<'t> Specializer<'t> {
             handed: 0,
             hoisted: Vec::new(),
             held: Vec::new(),
-            globals,
+            globals: HashSet::new(),
             enabled,
+        };
+        sp.add_module(program, TypeMap::default());
+        sp
+    }
+
+    /// Learn one more module's functions and immutable names (ADR 0076): what `new` learns
+    /// of a whole program, a module at a time. A module's names are its own (the loader
+    /// namespaces them), so learning a later module changes nothing an earlier one's fold
+    /// could have asked. `types` are the checker's for the module's nodes.
+    pub(crate) fn add_module(&mut self, program: &[Stmt], types: TypeMap) {
+        self.types.extend(types);
+        let types = &self.types;
+        let assigned: HashSet<&str> = program
+            .iter()
+            .flat_map(|s| match s {
+                Stmt::Assign { name, .. } => vec![name.as_str()],
+                _ => Vec::new(),
+            })
+            .collect();
+        // A top-level immutable name is a global inside a clone: `grp = NOGROUP` then
+        // `grp.by` folds through the held record. (One the sandbox turns out not to hold
+        // folds nothing and costs nothing but a memo key of its own.)
+        self.globals.extend(program.iter().flat_map(|s| match s {
+            Stmt::Assign { name, mutable: false, .. } => vec![name.clone()],
+            _ => Vec::new(),
+        }));
+        for s in program {
+            if let Stmt::Func { name, params, defaults, ret, body, line, col, .. } = s
+                && !assigned.contains(name.as_str())
+            {
+                // The snapshot owns its lambda bodies: a body shared with the program would
+                // keep the fold from rewriting the program's own in place. Its types are
+                // taken now, by value, while every node of the original is still alive.
+                let mut own = body.clone();
+                crate::fold::unshare_lambdas(&mut own);
+                self.funcs.insert(
+                    name.clone(),
+                    FnDef {
+                        params: params.clone(),
+                        defaults: defaults.clone(),
+                        ret: ret.clone(),
+                        types: snapshot_types(types, body),
+                        body: own,
+                        line: *line,
+                        col: *col,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Take back what has been learnt since `before` was taken, leaving the specializer as
+    /// it was then — but for the clone numbering, which goes on, so no name is made twice
+    /// (ADR 0076: the app's walk does not see what std's clones taught the specializer, as
+    /// it did not when they were folded after it).
+    pub(crate) fn take_since(&mut self, before: &Mark) -> Learnt {
+        let memo: Vec<_> = self.memo.keys().filter(|k| !before.memo.contains(*k)).cloned().collect();
+        let memo = memo.into_iter().map(|k| { let v = self.memo.remove(&k).unwrap(); (k, v) }).collect();
+        let devirt: Vec<_> = self.devirt.keys().filter(|k| !before.devirt.contains(*k)).cloned().collect();
+        let devirt = devirt.into_iter().map(|k| { let v = self.devirt.remove(&k).unwrap(); (k, v) }).collect();
+        let by: Vec<usize> = self.devirt_by_closure.keys().filter(|k| !before.devirt_by_closure.contains(*k)).copied().collect();
+        let devirt_by_closure = by.into_iter().map(|k| { let v = self.devirt_by_closure.remove(&k).unwrap(); (k, v) }).collect();
+        let bound: Vec<String> = self.bound.keys().filter(|k| !before.bound.contains(*k)).cloned().collect();
+        let bound = bound.into_iter().map(|k| { let v = self.bound.remove(&k).unwrap(); (k, v) }).collect();
+        let globals: Vec<String> = self.globals.iter().filter(|g| !before.globals.contains(*g)).cloned().collect();
+        for g in &globals {
+            self.globals.remove(g);
+        }
+        let learnt = Learnt { memo, devirt, devirt_by_closure, bound, globals, total: self.total - before.total, nodes: self.nodes - before.nodes };
+        self.total = before.total;
+        self.nodes = before.nodes;
+        learnt
+    }
+
+    /// What [`Specializer::take_since`] took, given back: an entry learnt meanwhile is kept.
+    pub(crate) fn give_back(&mut self, l: Learnt) {
+        for (k, v) in l.memo {
+            self.memo.entry(k).or_insert(v);
+        }
+        for (k, v) in l.devirt {
+            self.devirt.entry(k).or_insert(v);
+        }
+        for (k, v) in l.devirt_by_closure {
+            self.devirt_by_closure.entry(k).or_insert(v);
+        }
+        for (k, v) in l.bound {
+            self.bound.entry(k).or_insert(v);
+        }
+        self.globals.extend(l.globals);
+        self.total += l.total;
+        self.nodes += l.nodes;
+    }
+
+    /// Where the specializer is, for [`Specializer::take_since`].
+    pub(crate) fn mark(&self) -> Mark {
+        Mark {
+            memo: self.memo.keys().cloned().collect(),
+            devirt: self.devirt.keys().cloned().collect(),
+            devirt_by_closure: self.devirt_by_closure.keys().copied().collect(),
+            bound: self.bound.keys().cloned().collect(),
+            globals: self.globals.clone(),
+            total: self.total,
+            nodes: self.nodes,
         }
     }
 
@@ -398,6 +482,11 @@ impl<'t> Specializer<'t> {
 
     /// The checker's types, for the fold's own rewrites.
     pub(crate) fn types(&mut self) -> &mut TypeMap {
+        &mut self.types
+    }
+
+    /// The checker's types, as the pass leaves them.
+    pub(crate) fn into_types(self) -> TypeMap {
         self.types
     }
 
@@ -430,7 +519,7 @@ impl<'t> Specializer<'t> {
     /// Put `new` where `e` is, forgetting the types of what was there — the nodes the old
     /// expression still held, and the slot itself, which named the old node.
     pub(crate) fn set(&mut self, e: &mut Expr, new: Expr) {
-        simplify::replace(e, new, self.types);
+        simplify::replace(e, new, &mut self.types);
         self.changed = true;
     }
 
@@ -444,7 +533,7 @@ impl<'t> Specializer<'t> {
     /// Give `copy`, a tree of `original`'s structure, `original`'s types; the copy's node
     /// addresses, to forget them by later.
     pub(crate) fn type_copy(&mut self, original: &Expr, copy: &Expr) -> Vec<*const Expr> {
-        copy_types(self.types, original, copy);
+        copy_types(&mut self.types, original, copy);
         node_ptrs(copy)
     }
 
@@ -606,7 +695,7 @@ impl<'t> Specializer<'t> {
             def.col,
         );
         crate::fold::unshare_lambdas(&mut body);
-        restore_types(self.types, &snapshot, &body);
+        restore_types(&mut self.types, &snapshot, &body);
         let mut env = Env::new();
         for ((p, _), b) in params.iter().zip(known.iter()) {
             env.bind(p, b.clone());
@@ -633,7 +722,7 @@ impl<'t> Specializer<'t> {
             _ => None,
         };
         if let Some(made) = trivial {
-            forget_types(self.types, &body);
+            forget_types(&mut self.types, &body);
             self.memo.insert(key, MemoEntry { made: Some(made.clone()), depth, cut });
             self.total -= 1;
             self.nodes -= size;
@@ -643,7 +732,7 @@ impl<'t> Specializer<'t> {
             // Nothing in the body answered to what was known — it reads only what the
             // runtime values decide. The clone would be the function under another name:
             // not kept, and the budget it took is returned.
-            forget_types(self.types, &body);
+            forget_types(&mut self.types, &body);
             self.memo.insert(key, MemoEntry { made: None, depth, cut });
             self.total -= 1;
             self.nodes -= size;
@@ -730,10 +819,10 @@ impl<'t> Specializer<'t> {
             let mut budget = crate::fold::MAX_LITERAL_NODES;
             defaults.push(Some(crate::fold::to_expr(d, &mut budget)?));
         }
-        let mut body = typed_clone(self.types, &fv.body);
+        let mut body = typed_clone(&mut self.types, &fv.body);
         let size = node_ptrs(&body).len();
         if size > MAX_NODES || self.nodes + size > self.budget {
-            forget_types(self.types, &body);
+            forget_types(&mut self.types, &body);
             return None;
         }
         replace_idents(&mut body, &|n| renames.get(n).map(|to| Expr::Ident { name: to.clone(), line: 0, col: 0 }), &mut Vec::new());
@@ -746,7 +835,7 @@ impl<'t> Specializer<'t> {
                 params: params.clone(),
                 defaults: defaults.clone(),
                 ret: None,
-                types: snapshot_types(self.types, &body),
+                types: snapshot_types(&self.types, &body),
                 body: body.clone(),
                 line: 0,
                 col: 0,
@@ -1026,8 +1115,8 @@ impl<'t> Specializer<'t> {
                         ("is_missing", 0) => Some(Expr::Bool(false)),
                         ("first", 0) if n > 0 => Some(items[0].clone()),
                         ("last", 0) if n > 0 => Some(items[n - 1].clone()),
-                        ("map", 1) if is_array && n <= MAX_UNROLL => unrolled_map(self.types, &args[0], &items).map(Expr::Array),
-                        ("reduce", 2) if is_array && n <= MAX_UNROLL => unrolled_reduce(self.types, &args[0], &args[1], &items),
+                        ("map", 1) if is_array && n <= MAX_UNROLL => unrolled_map(&mut self.types, &args[0], &items).map(Expr::Array),
+                        ("reduce", 2) if is_array && n <= MAX_UNROLL => unrolled_reduce(&mut self.types, &args[0], &args[1], &items),
                         // Two known arrays concatenate to one — a clause builder's `l.ps.concat(r.ps)`.
                         ("concat", 1) if is_array && matches!(recv_kind(&args[0], env, &self.globals), Some(Seq::Array)) => {
                             sequence_literal(&args[0], env, &self.globals)
@@ -1070,7 +1159,7 @@ impl<'t> Specializer<'t> {
                     && args.iter().enumerate().all(|(i, a)| !params[..i].iter().any(|p| mentions(a, p)))
                 {
                     let bindings: Vec<(String, Expr)> = params.iter().cloned().zip(std::mem::take(args)).collect();
-                    let body = typed_clone(self.types, body);
+                    let body = typed_clone(&mut self.types, body);
                     self.set(e, Expr::Let { bindings, body: Box::new(body), from_do: false });
                     self.substitute(e, env, depth, sb, done);
                     return;
@@ -1136,7 +1225,7 @@ impl<'t> Specializer<'t> {
                         }
                         replace_idents(body, &to, &mut Vec::new());
                         let (_, dropped) = bindings.remove(i);
-                        forget_types(self.types, &dropped);
+                        forget_types(&mut self.types, &dropped);
                         self.changed = true;
                         continue;
                     }
@@ -1164,7 +1253,7 @@ impl<'t> Specializer<'t> {
                         || bindings[i + 1..].iter().any(|(_, later)| mentions(later, &bindings[i].0));
                     if !read && is_safe(&bindings[i].1, env, &self.globals) {
                         let (_, dropped) = bindings.remove(i);
-                        forget_types(self.types, &dropped);
+                        forget_types(&mut self.types, &dropped);
                         self.changed = true;
                     }
                 }
@@ -1196,7 +1285,7 @@ impl<'t> Specializer<'t> {
             }
         }
         // A literal condition selects its branch.
-        while simplify::constant(e, self.types) {
+        while simplify::constant(e, &mut self.types) {
             self.changed = true;
         }
         // A sub-expression closed under the sandbox — a method on a literal or a held

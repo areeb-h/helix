@@ -1536,6 +1536,56 @@ pub fn check(program: &[Stmt]) -> Result<TypeMap, HelixError> {
 /// the test of the specialization's bound reads.
 fn check_program(program: &[Stmt]) -> Result<Checker, HelixError> {
     let mut checker = Checker::new();
+    check_module(&mut checker, program)?;
+    Ok(checker)
+}
+
+/// Check the first module of a program on its own and keep the checker, to go on with the
+/// rest by [`Checker::check_rest`] (ADR 0076). The same check as [`check`]'s: a module's
+/// names are its own (the loader namespaces them), so nothing a later module declares can
+/// reach what is checked here.
+pub(crate) fn check_first(program: &[Stmt]) -> Result<Checker, HelixError> {
+    let mut checker = Checker::new();
+    check_module(&mut checker, program)?;
+    Ok(checker)
+}
+
+impl Checker {
+    /// The receiver types recorded so far, handed over.
+    pub(crate) fn take_types(&mut self) -> TypeMap {
+        std::mem::take(&mut self.types)
+    }
+
+    /// Give every body kept for specialization lambda bodies of its own. A checker kept past
+    /// the check (ADR 0076) would otherwise share them with the program, and the fold
+    /// rewrites a lambda's body in place only where the program is its one owner — so a
+    /// kept checker would leave the program folded less.
+    pub(crate) fn own_bodies(&mut self) {
+        for fb in self.fn_bodies.values_mut() {
+            let mut body = fb.body.clone();
+            crate::fold::unshare_lambdas(&mut body);
+            *fb = std::rc::Rc::new(FnBody { params: fb.params.clone(), body });
+        }
+    }
+
+    /// Check the program's remaining statements after [`check_first`]'s: [`check`], from
+    /// where the first module left the checker. The types recorded for these statements.
+    pub(crate) fn check_rest(&mut self, program: &[Stmt]) -> Result<TypeMap, HelixError> {
+        let checked = check_module(self, program).map(|()| self.take_types());
+        crate::parser::forget_loop_locals();
+        // The check is over: these bodies are not needed again, and the fold must be their
+        // program's only owner (see `own_bodies`).
+        for s in program {
+            if let Stmt::Func { name, .. } = s {
+                self.fn_bodies.remove(name);
+            }
+        }
+        checked
+    }
+}
+
+/// Declare a module's top-level names, then check its statements in order.
+fn check_module(checker: &mut Checker, program: &[Stmt]) -> Result<(), HelixError> {
     // Declare every top-level `fn` before checking any body, so a body may reference a peer
     // defined below it (`fn even` calling `fn odd`) without the checker rejecting the file
     // ahead of the engines. Only the SIGNATURE is declared here; bodies are checked in order
@@ -1604,7 +1654,7 @@ fn check_program(program: &[Stmt]) -> Result<Checker, HelixError> {
     for s in program {
         checker.exec_stmt(s)?;
     }
-    Ok(checker)
+    Ok(())
 }
 
 

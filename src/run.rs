@@ -175,7 +175,7 @@ pub(crate) fn run_entry(
     tape::begin_program(&loaded.spans, argv);
     // Errors render against the spans the loader produced, so a cross-module error
     // points at the dependency's own source and line (not the entry file).
-    let ran = run_program_then(&mut stmts, &loaded.spans, loaded.multi_module, ready);
+    let ran = run_program_prefixed(&mut stmts, &loaded.spans, loaded.multi_module, loaded.std_prefix, ready);
     if ran.is_ok() && tape::replay_never_started() {
         // Nothing was compared, so nothing may be reported as matching (a corpus would count
         // the session as passing).
@@ -233,11 +233,131 @@ pub(crate) fn run_program_then(
     multi: bool,
     ready: &mut dyn FnMut(),
 ) -> Result<(), String> {
+    run_program_prefixed(program, spans, multi, None, ready)
+}
+
+/// Where the front end over a compiled-in std module, run on its own, is done and the
+/// app's begins (ADR 0076's prototype): a cut point for the benchmark, which measures what
+/// is left once std's half would come ready-made.
+#[inline(never)]
+pub fn std_prefix_ready(n: usize) -> usize {
+    std::hint::black_box(n)
+}
+
+/// Whether a program with a compiled-in std module first has its front end run a module at
+/// a time (ADR 0076's prototype). `HELIX_STD_WHOLE=1` runs it whole, for an A/B.
+fn split_front_end() -> bool {
+    crate::launch::var_os("HELIX_STD_WHOLE").is_none()
+}
+
+/// What the front end hands the engines.
+enum FrontEnd {
+    /// The walker runs the program itself.
+    Walker,
+    Compiled(bytecode::Program),
+}
+
+/// What the split front end built over std and keeps until the program has run: a
+/// ready-made std would not have built it, so the prototype does not count its drop.
+type Kept = (types::Checker, fold::Folder);
+
+/// The front end with the first `k` statements — a compiled-in std module — taken first and
+/// on their own: checked, folded (with the clones they make), receiver-rewritten and compiled,
+/// then the rest from where they left each pass (ADR 0076).
+fn front_end_split(program: &mut Vec<ast::Stmt>, k: usize, walker: bool) -> Result<(FrontEnd, Kept), crate::error::HelixError> {
+    let app = program.split_off(k);
+    let mut checker = match types::check_first(program) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::parser::forget_loop_locals();
+            return Err(e);
+        }
+    };
+    checker.own_bodies();
+    let nofold = crate::launch::var_os("HELIX_NOFOLD").is_some();
+    let specialize = crate::launch::var_os("HELIX_NOSPECIALIZE").is_none();
+    let mut folder = fold::Folder::new(program, checker.take_types(), specialize, None);
+    if !nofold {
+        folder.fold_module(program, 0, fold::Clones::Deferred)?;
+    }
+    folder.place_hoisted(program);
+    ufcs::resolve_by_type_from(program, 0, folder.types());
+    let mut compiling = if walker {
+        None
+    } else {
+        let mut c = bytecode::Compiling::begin_first(program, Some(folder.types().clone()))
+            .map_err(|_| crate::error::HelixError::new("internal error: the compiler could not lower std", 0, 0))?;
+        c.compile_from(program, 0)
+            .map_err(|_| crate::error::HelixError::new("internal error: the compiler could not lower std", 0, 0))?;
+        Some(c)
+    };
+    // Everything above is a function of std's text alone: what an image would hold.
+    let base = std_prefix_ready(program.len());
+    folder.append(program, app);
+    let app_types = checker.check_rest(&program[base..])?;
+    folder.add_module(program, base, app_types);
+    if !nofold {
+        folder.fold_module(program, base, fold::Clones::AfterDeferred)?;
+    }
+    let types = folder.finish_keeping(program);
+    ufcs::resolve_by_type_from(program, base, &types);
+    let front = match compiling {
+        None => FrontEnd::Walker,
+        Some(ref mut c) => {
+            c.set_types(types);
+            c.compile_from(program, base)
+                .map_err(|_| crate::error::HelixError::new("internal error: the compiler could not lower a type-checked program (please report)", 0, 0))?;
+            FrontEnd::Compiled(compiling.take().unwrap().finish(program).map_err(|_| {
+                crate::error::HelixError::new("internal error: the compiler could not lower a type-checked program (please report)", 0, 0)
+            })?)
+        }
+    };
+    Ok((front, (checker, folder)))
+}
+
+/// [`run_program_then`], told how many leading statements are a compiled-in std module.
+pub(crate) fn run_program_prefixed(
+    program: &mut Vec<ast::Stmt>,
+    spans: &[module::Span],
+    multi: bool,
+    std_prefix: Option<usize>,
+    ready: &mut dyn FnMut(),
+) -> Result<(), String> {
     // Publish "which file is this line in?" for `source_path`, which a builtin cannot work
     // out for itself: it is dispatched by name and receives only its call position.
     module::set_file_lines(
         spans.iter().map(|s| (s.start_line, s.filename.clone())).collect(),
     );
+    if let Some(k) = std_prefix.filter(|_| split_front_end()) {
+        let walker = crate::launch::var_os("HELIX_NOVM").is_some();
+        let (front, kept) = front_end_split(program, k, walker).map_err(|e| render_err(e, spans, multi))?;
+        let ran = match front {
+            FrontEnd::Walker => {
+                let mut interp = Interp::new();
+                ready();
+                interp.run(program).map_err(|e| render_err(e, spans, multi))
+            }
+            FrontEnd::Compiled(prog) => {
+                let jit = if crate::launch::var_os("HELIX_NOJIT").is_some() {
+                    None
+                } else {
+                    jit::build(
+                        program,
+                        &prog.reduce_loops,
+                        &prog.map_kernels,
+                        &prog.filter_kernels,
+                        &prog.search_kernels,
+                        &prog.fused_kernels,
+                        &prog.scan_loops,
+                    )
+                };
+                ready();
+                vm::run(&prog, jit.as_ref()).map(|_| ()).map_err(|e| render_err(e, spans, multi))
+            }
+        };
+        drop(kept);
+        return ran;
+    }
     // The inferred receiver types feed the compiler so it can route
     // receiver-polymorphic methods (DataFrame/Tensor column-verbs) correctly.
     let mut types = types::check(program).map_err(|e| render_err(e, spans, multi))?;

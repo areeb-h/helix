@@ -58,6 +58,10 @@ pub struct Loaded {
     /// none declared). The command line installs it while loading (`project_context`); an
     /// embedded runtime installs exactly this, refusing another (ADR 0069 D4).
     pub ceiling: Option<crate::pkg::Capabilities>,
+    /// How many of `stmts` are the first module's, when that module is a compiled-in
+    /// standard-library module and others follow (ADR 0076): the prefix whose front end
+    /// depends on nothing after it.
+    pub std_prefix: Option<usize>,
 }
 
 /// Resolve a (global) error line to the file it belongs to and the line within that
@@ -503,6 +507,7 @@ fn assemble(loader: Loader) -> Result<Loaded, Diag> {
             multi_module: false,
             entry_prefix: None,
             ceiling: None,
+            std_prefix: None,
         });
     }
     // Modules are in post-order (each dependency before the module that imports it,
@@ -512,6 +517,7 @@ fn assemble(loader: Loader) -> Result<Loaded, Diag> {
     let mut out = Vec::new();
     let mut spans = Vec::with_capacity(loader.modules.len());
     let mut offset = 0usize;
+    let mut std_prefix = None;
     for idx in 0..loader.modules.len() {
         spans.push(Span {
             start_line: offset + 1,
@@ -526,12 +532,15 @@ fn assemble(loader: Loader) -> Result<Loaded, Diag> {
             e.into_diag(&loader.modules[idx].source, &loader.modules[idx].filename)
         })?;
         out.extend(stmts);
+        if idx == 0 && EMBEDDED.iter().any(|(_, text)| *text == loader.modules[0].source) {
+            std_prefix = Some(out.len());
+        }
         offset += loader.modules[idx].source.lines().count();
     }
     // Post-order: dependencies first, ENTRY LAST — the same ordering the loop above
     // relies on for define-before-use.
     let entry_prefix = Some(format!("m{}", loader.modules.len() - 1));
-    Ok(Loaded { stmts: out, spans, multi_module: true, entry_prefix, ceiling: None })
+    Ok(Loaded { stmts: out, spans, multi_module: true, entry_prefix, ceiling: None, std_prefix })
 }
 
 struct Module {
