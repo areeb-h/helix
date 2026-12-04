@@ -22219,6 +22219,33 @@ fn the_message_lint_finds_a_typo_and_a_dead_arm_and_nothing_else() {
     assert_eq!(notes[0]["severity"], "note");
 }
 
+/// A host request's message is sent, for the message lint (ADR 0071, 0072): `requests` is
+/// followed as `view` and `subscriptions` are, so a misspelt request is "sent, not handled",
+/// its result's arm is not "handled, not sent", and a request whose message is computed keeps
+/// the second finding silent — the program never writes `located`, but its request may send it.
+#[test]
+fn the_message_lint_counts_what_requests_send() {
+    let (out, err, code) = run(&["check", "--lint", "tests/lint/messages_requests.helix"], &[], "");
+    assert_eq!(code, Some(0), "a lint never fails the check\n{out}{err}");
+    let found: Vec<&str> =
+        out.lines().filter(|l| l.contains("the view sends `") || l.contains("but nothing sends it")).collect();
+    assert_eq!(found.len(), 2, "{out}");
+    assert!(
+        found[0].starts_with("lint tests/lint/messages_requests.helix:11: `update` handles `shared`, but nothing sends it"),
+        "{out}"
+    );
+    assert!(
+        found[1].starts_with("lint tests/lint/messages_requests.helix:23: the view sends `shraed`, but `update` has no arm"),
+        "{out}"
+    );
+    assert!(out.contains("help: did you mean `shared`?"), "{out}");
+    assert!(!out.contains("`photo`"), "a request's message is sent: {out}");
+
+    let (out, _, code) = run(&["check", "--lint", "tests/lint/messages_requests_computed.helix"], &[], "");
+    assert_eq!(code, Some(0));
+    assert!(!out.contains("but nothing sends it") && !out.contains("the view sends `"), "{out}");
+}
+
 /// ADR 0073's spellings, at the command line: `t.5` is refused exactly as `t[5]` is (same
 /// words, same place), each misuse names its fix, and `helix fmt` leaves the new spellings as
 /// they are written.

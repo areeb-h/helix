@@ -244,3 +244,8 @@ What was built, decision by decision, and where it departs from the text above.
   than the base — the binary's layout, deterministic per build and the size RESULTS.md 9.6 found
   between identical programs — and its frames are the same bytes. An app with requests pays one
   keyed comparison per round that changed its model.
+- **The message lint** (ADR 0072, `helix check --lint`) follows `requests` as it follows
+  `view` and `subscriptions`: a `ui.request(msg, …)` sends `msg`, so a misspelt request is
+  "sent, not handled" (with the arm it is close to), its result's arm is never "handled, not
+  sent", and a request whose message is computed silences the second finding as a computed
+  button's does (`tests/lint/messages_requests*.helix`).

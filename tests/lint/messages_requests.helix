@@ -1,0 +1,25 @@
+# Host requests for `helix check --lint` (ADR 0071, 0072): a request's message is sent as a
+# button's is. `photo` comes back from `requests`, so its arm is not dead; the planted
+# `shraed` is a request no arm handles, and the `shared` arm it misspells is dead.
+
+import std.ui
+
+init = {sharing: false, taking: false, notice: ""}
+
+fn update(m, e) = match e.msg {
+  "share" => {...m, sharing: true},
+  "shared" => {...m, sharing: false, notice: "Shared."},
+  "take" => {...m, taking: true},
+  "photo" => {...m, taking: false, notice: "Taken."},
+  _ => m,
+}
+
+fn view(m) = ui.column([
+  ui.button("Share", "share", "primary"),
+  ui.button("Take a photo", "take"),
+  ui.text(m.notice),
+])
+
+fn requests(m) = (if m.sharing then [ui.request("shraed", "share", {text: "hi"})] else []).concat(if m.taking then [ui.request("photo", "camera.take")] else [])
+
+spec = {title: "Requests", init: init, update: update, view: view, requests: requests}

@@ -68,7 +68,9 @@
     `[capabilities.purpose]` in `helix.toml` (`camera = "To photograph a receipt"`), which
     `helix effects --json` also gives a mobile packager; `helix build --app` refuses an app that
     requests one of those families without its purpose. Under a declared ceiling, `helix check`
-    warns, at its line, of a `ui.request` whose kind's family the ceiling does not grant.
+    warns, at its line, of a `ui.request` whose kind's family the ceiling does not grant, and
+    `helix check --lint`'s message lint (ADR 0072) counts a request's message as sent: a
+    misspelt one is "sent, not handled", and its result's arm is never "handled, not sent".
   - **No request is left waiting.** One whose every page closed before answering is answered
     `{status: "error"}` (never sent again by itself); with several tabs it waits while one that
     took it is open. An answer in a round whose view fails is given again, once, in the next.
