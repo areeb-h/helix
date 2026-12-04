@@ -21907,3 +21907,132 @@ print(if kept == fresh then "" else "kept:  {kept}\nfresh: {fresh}")
         );
     }
 }
+
+/// The message lint (ADR 0072): the planted typo and the planted dead arm in `tests/lint/` are
+/// found, each where it was written and with its help line; the fixtures whose messages are
+/// only known at run time, every example app and every corpus app give nothing; and a finding
+/// is a note, never a failure.
+#[test]
+fn the_message_lint_finds_a_typo_and_a_dead_arm_and_nothing_else() {
+    fn findings(path: &str) -> Vec<String> {
+        let (out, err, code) = run(&["check", "--lint", path], &[], "");
+        assert_eq!(code, Some(0), "a lint never fails the check: {path}\n{out}{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        let mut found = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            if l.starts_with("lint ") && (l.contains("the view sends `") || l.contains("but nothing sends it")) {
+                let help = lines.get(i + 1).copied().unwrap_or("");
+                assert!(help.starts_with("  help: "), "a finding has a help line: {l}\n{help}");
+                found.push(format!("{l}\n{help}"));
+            }
+        }
+        found
+    }
+
+    let typo = findings("tests/lint/messages_typo.helix");
+    assert_eq!(typo.len(), 2, "{typo:#?}");
+    assert!(
+        typo[0].starts_with("lint tests/lint/messages_typo.helix:10: `update` handles `increment`, but nothing sends it")
+            && typo[0].contains("the view sends `incremnt`, which no arm handles"),
+        "{typo:#?}"
+    );
+    assert!(
+        typo[1].starts_with("lint tests/lint/messages_typo.helix:21: the view sends `incremnt`, but `update` has no arm for it")
+            && typo[1].contains("`update`'s `_ => m` drops it without a word")
+            && typo[1].contains("help: did you mean `increment`?"),
+        "{typo:#?}"
+    );
+
+    let dead = findings("tests/lint/messages_dead_arm.helix");
+    assert_eq!(dead.len(), 1, "{dead:#?}");
+    assert!(dead[0].starts_with("lint tests/lint/messages_dead_arm.helix:11: `update` handles `load_old`"), "{dead:#?}");
+
+    for quiet in ["tests/lint/messages_quiet.helix", "tests/lint/messages_forwarded.helix"] {
+        assert_eq!(findings(quiet), Vec::<String>::new(), "{quiet}");
+    }
+
+    // Every app in the tree: the examples, and the corpus programs that use std.ui.
+    let mut apps: Vec<String> = Vec::new();
+    for dir in ["examples/apps", "tests/corpus"] {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        names.sort();
+        for p in names {
+            let src = std::fs::read_to_string(&p).unwrap_or_default();
+            if p.extension().is_some_and(|x| x == "helix") && src.contains("import std.ui") && src.contains("update") {
+                apps.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    assert!(apps.len() >= 6, "{apps:?}");
+    for app in &apps {
+        let (out, _, _) = run(&["check", "--lint", app], &[], "");
+        assert!(
+            !out.contains("the view sends `") && !out.contains("but nothing sends it"),
+            "the message lint must be silent on {app}:\n{out}"
+        );
+    }
+
+    // In JSON a finding is a note on a file that is `ok`.
+    let (out, _, code) = run(&["check", "--lint", "--json", "tests/lint/messages_dead_arm.helix"], &[], "");
+    assert_eq!(code, Some(0));
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let file = &doc["files"][0];
+    assert_eq!(file["ok"], true, "{out}");
+    let notes: Vec<&serde_json::Value> =
+        file["diagnostics"].as_array().unwrap().iter().filter(|d| d["rendered"].as_str().unwrap_or("").contains("load_old")).collect();
+    assert_eq!(notes.len(), 1, "{out}");
+    assert_eq!(notes[0]["severity"], "note");
+}
+
+/// ADR 0073's spellings, at the command line: `t.5` is refused exactly as `t[5]` is (same
+/// words, same place), each misuse names its fix, and `helix fmt` leaves the new spellings as
+/// they are written.
+#[test]
+fn positions_inclusive_ranges_and_membership_say_what_their_old_spellings_say() {
+    let dir = std::env::temp_dir().join(format!("hx_spellings_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = |name: &str, src: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, src).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let (_, dotted, c1) = run(&["run", &file("a.helix", "t = (1, 2)\nprint(t.5)\n")], &[], "");
+    let (_, indexed, c2) = run(&["run", &file("b.helix", "t = (1, 2)\nprint(t[5])\n")], &[], "");
+    assert_eq!(c1, c2);
+    assert!(dotted.contains("index 5 is out of bounds for a tuple of 2 values"), "{dotted}");
+    assert_eq!(
+        dotted.replace("a.helix", "x").replace("t.5", "t[5]"),
+        indexed.replace("b.helix", "x"),
+        "`t.5` and `t[5]` are refused in the same words at the same place"
+    );
+    for (src, says) in [
+        ("print(not 2 in [1])\n", "write `x not in xs`, or `not (x in xs)`"),
+        ("print(match 3 { 1..=5 => 1, _ => 2 })\n", "`..=` is not a pattern"),
+        ("print(1 in [1] in [true])\n", "comparisons cannot be chained"),
+        ("x = let a = [1] in let b = 2 in b in a\n", "reads two ways"),
+        ("x = 1\nprint(x.99999999999999999999)\n", "a position after `.` is a whole number"),
+        ("print(1..=9223372036854775807)\n", "`a..=b` cannot include the largest Int"),
+    ] {
+        let (_, err, code) = run(&["check", &file("c.helix", src)], &[], "");
+        assert_ne!(code, Some(0), "{src}");
+        assert!(err.contains(says), "{src}: {err}");
+    }
+    // At run time the largest Int is refused at the `..=`, in the same words on every engine.
+    let top = file("e.helix", "fn top() = 9223372036854775807\nprint((5..=top()).count())\n");
+    let mut seen = Vec::new();
+    for engine in [vec![], vec![("HELIX_NOJIT", "1")], vec![("HELIX_NOVM", "1")]] {
+        let (_, err, code) = run(&["run", &top], &engine, "");
+        assert_ne!(code, Some(0));
+        assert!(err.contains("`a..=b` cannot include the largest Int") && err.contains("write `a..b`"), "{err}");
+        assert!(err.contains("e.helix:2:9"), "the caret is at the `..=`: {err}");
+        seen.push(err);
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:#?}");
+    let src = "t = (1, (2, 3))\nprint(t.1.0 + t.0)\nprint((1..=3).sum())\nprint(2 in [1, 2] and 3 not in [1])\n";
+    let f = file("d.helix", src);
+    let (out, err, code) = run(&["fmt", "--check", &f], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (out, _, _) = run(&["run", &f], &[], "");
+    assert_eq!(out, "3\n6\ntrue\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

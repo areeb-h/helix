@@ -2151,6 +2151,47 @@ The current element inside a comprehension — no parameter to name.
 10
 ```
 
+### `range`
+
+The whole numbers from `a` up to `b`: `..` stops before `b`, `..=` includes it.
+
+`a..b, a..=b`
+
+**Note:** `a..b` is `range(a, b)` and `a..=b` is `range(a, b + 1)`, written by the parser, so they cost what `range` costs and the JIT fuses them the same. `..` binds looser than `+` (`0..n + 1` is `0..(n + 1)`) and does not chain; a reversed range is empty, never counting down — `range(hi, lo, -1)` does that — and `..=` cannot end at the largest Int, which has no next one (`a..b` stops before it). In a `match` arm, `200..300` matches any NUMBER in the half-open interval; `..=` is not a pattern there, because `1..=5` would have to match 5.5. Keywords: range, interval, inclusive, exclusive, upto, through, sequence, count, integers, 1 to n.
+
+```
+>>> print(0..3, 1..=3, (1..=100).sum())
+[0, 1, 2] [1, 2, 3] 5050
+```
+
+### `in`
+
+Membership: `x in xs` is `xs.contains(x)`; `x not in xs` is `not xs.contains(x)`.
+
+`x in xs, x not in xs`
+
+**Note:** It means what `contains` means on the right-hand value: an ELEMENT of an array, a SUBSTRING of a string, a KEY of a dict or of headers. A record has no `contains`; ask it `rec.has("key")`. It binds like `<`, so `x in xs and ok` is `(x in xs) and ok`, and it does not chain. `not x in xs` is refused, because `not` binds tighter than any operator: write `x not in xs`. Inside a `let` value, `in` ends the value — `let ok = (x in xs) in …` needs the parentheses — and `for x in xs` is still a loop. The item is evaluated before the collection, as written. Keywords: in, membership, contains, includes, has, element of, member, not in, substring, key exists.
+
+```
+>>> print(2 in [1, 2], "ell" in "hello", "b" not in [("a", 1)].to_dict(), 3 in 1..=3)
+true true true true
+```
+
+### `position`
+
+A part of a tuple (or an element of an array) by position: `t.0` is `t[0]`.
+
+`t.0, t.1`
+
+**Note:** Written by the parser as `t[0]`, so an out-of-range position is `t[5]`'s error and costs nothing more. `t.1.0` is two positions. The position is a literal whole number; a computed one is `t[i]`. Keywords: tuple, field, index, element, first, second, pair, position, .0, .1.
+
+```
+>>> pair = ("Ada", 36)
+>>> nested = (1, (2, 3))
+>>> print(pair.0, pair.1, nested.1.0)
+Ada 36 2
+```
+
 ### `column`
 
 `@name` refers to a DataFrame column inside a frame verb. Anywhere else a column expression is a VALUE — the record that describes it (ADR 0052): `@age > lo` is `{kind: "bin", op: ">", left: {kind: "col", name: "age"}, right: {kind: "lit", value: lo}}`, which a library reads like any record and a frame verb takes back through a name: `p = @age > lo` then `df.where(p)`.

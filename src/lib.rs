@@ -111,6 +111,7 @@ mod markup;
 mod ufcs;
 mod managed;
 mod module;
+mod msglint;
 mod namespace;
 mod net;
 mod parser;

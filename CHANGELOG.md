@@ -20,6 +20,28 @@
 
 ### Added
 
+- **`helix check --lint` holds the view's messages against `update`** (ADR 0072). "the view
+  sends `lpa`, but `update` has no arm for it — `update`'s `_ => m` drops it without a word"
+  (with "did you mean `lap`?" when an arm is close), and "`update` handles `clear`, but nothing
+  sends it". A message is followed from where it is written — markup's `click="…"`, a props
+  record, `ui.every`/`ui.after`/`ui.environment`, and through the bodies of `ui.button`, an
+  app's own wrappers or a library's (`rm.button`) to the prop that sends it. Both are notes, with
+  a `help:` line, and each is reported only when it is certain: one arm this pass cannot read
+  (a guard, a forwarding `_ => more(m, e)`) silences the first, and one message computed at run
+  time (from the model, a menu's items in data) silences the second. Silent on every example app
+  and corpus app; the two examples that let `_ => m` drop a message on purpose now say so with
+  `"noop" => m`.
+- **`pair.0`, `1..=10` and `x in xs`** (ADR 0073). A position after `.` is `pair[0]` (`t.1.0` is
+  two), `a..=b` is `range(a, b + 1)`, and `x in xs` / `x not in xs` are `xs.contains(x)` /
+  `not xs.contains(x)` — an element of an array, a substring of a string, a key of a dict. The
+  parser writes each as its old spelling, so the bytecode is the same (a test compares it) and
+  every error is the old spelling's: `t.5` on a pair is `t[5]`'s. `in` binds like `<` and does
+  not chain; `not x in xs` is refused (it would test `not x`), naming `x not in xs`; inside a
+  `let` value `in` still ends the value, so membership there goes in parentheses, and
+  `let x = a in b in c` is refused as ambiguous; `..=` is not a `match` pattern, since a range
+  pattern matches any number. The item is evaluated before the collection, as written (bound
+  first when both sides do work). `a..=b` refuses an end of the largest Int, which has no next
+  one, rather than wrap to an empty range: "`a..=b` cannot include the largest Int". `helix describe range`, `in` and `position` document them.
 - **`App::resend`: the whole screen again, for a renderer recreated while the app runs**
   (ADR 0069 step 4, "Lifecycle"). When Android recreates an activity (a rotation, a theme
   change, a return after the system reclaimed its views) the process and the app go on, but the

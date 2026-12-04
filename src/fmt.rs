@@ -279,8 +279,9 @@ fn needs_space(prev: &Tok, next: &Tok, line: &[&Token], i: usize) -> bool {
     if matches!(prev, Comma) && matches!(next, DotDotDot) {
         return true;
     }
-    // Nothing hugs a `.`, `..` or `...` on either side — `a.b`, `0..n`, `...xs`.
-    if matches!(prev, Dot | DotDot | DotDotDot) || matches!(next, Dot | DotDot | DotDotDot) {
+    // Nothing hugs a `.`, `..`, `..=` or `...` on either side — `a.b`, `0..n`, `1..=n`,
+    // `...xs`, `pair.0`.
+    if matches!(prev, Dot | DotDot | DotDotEq | DotDotDot) || matches!(next, Dot | DotDot | DotDotEq | DotDotDot) {
         return false;
     }
     // `@col` is one lexical unit to a reader even though it is two tokens.

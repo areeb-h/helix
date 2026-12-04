@@ -265,6 +265,28 @@ fn lex_trivia_from(src: &str, line0: usize, col0: usize) -> Result<Vec<Token>, H
                     col += used;
                 }
             }
+            // A position after `.` — `pair.0`, `t.0.1` (ADR 0073) — is digits only: without
+            // this, `t.0.1` would lex its `0.1` as a Float. A digit straight after a `.` that
+            // is not part of a number parsed nowhere before (`x.5` was "expected a name"), so
+            // no program that worked changes.
+            c if c.is_ascii_digit()
+                && i > 0
+                && chars[i - 1] == '.'
+                && matches!(raw.last().map(|t| &t.tok), Some(Tok::Dot)) =>
+            {
+                let mut j = i;
+                while j < n && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let text: String = chars[i..j].iter().collect();
+                let tok = match text.parse::<i64>() {
+                    Ok(v) => Tok::Int(v),
+                    Err(_) => Tok::BigInt(text.parse::<f64>().unwrap_or(0.0), false),
+                };
+                push!(tok, start_col);
+                col += j - i;
+                i = j;
+            }
             c if c.is_ascii_digit() => {
                 let (tok, used) = lex_number(&chars, i);
                 // Two classic literal traps that used to split into two tokens
@@ -447,6 +469,12 @@ fn lex_trivia_from(src: &str, line0: usize, col0: usize) -> Result<Vec<Token>, H
             '.' => {
                 if i + 2 < n && chars[i + 1] == '.' && chars[i + 2] == '.' {
                     push!(Tok::DotDotDot, start_col);
+                    i += 3;
+                    col += 3;
+                } else if i + 2 < n && chars[i + 1] == '.' && chars[i + 2] == '=' {
+                    // `..=`, the inclusive range (ADR 0073). Before it, `..` then `=` parsed
+                    // nowhere (a range's end cannot start with `=`), so no program changes.
+                    push!(Tok::DotDotEq, start_col);
                     i += 3;
                     col += 3;
                 } else if i + 1 < n && chars[i + 1] == '.' {

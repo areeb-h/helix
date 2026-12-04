@@ -1,0 +1,25 @@
+# A planted typo for `helix check --lint` (ADR 0072): the markup button sends `incremnt`, which
+# `_ => m` swallows, and so the `increment` arm is never reached. `tests/cli.rs` holds the lint
+# to both findings, and to nothing else.
+
+import std.ui
+
+init = {count: 0, ticks: 0}
+
+fn update(m, e) = match e.msg {
+  "increment" => {...m, count: m.count + 1},
+  "reset" => {...m, count: 0},
+  "tick" => {...m, ticks: m.ticks + 1},
+  _ => m,
+}
+
+# A wrapper of the app's own: its `msg` reaches `ui.button`'s, and from there a `click`.
+fn action(label, msg) = ui.button(label, msg, variant: "ghost")
+
+fn view(m) = ui.column([
+  ui.heading("Count: {m.count}"),
+  <button click="incremnt">Add one</button>,
+  action("Reset", "reset"),
+])
+
+spec = {title: "Counter", init: init, update: update, view: view, subscriptions: (m) => [ui.every(1000, "tick")]}
