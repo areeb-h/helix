@@ -978,6 +978,32 @@ pub fn run_eval(code: &str) -> ExitCode {
 /// The diagnostics are `helix run`'s own, not a second opinion — [`check_file_capture`]
 /// is [`run_file_capture`] with the execution removed. A file that checks clean here
 /// and still fails when run therefore failed for a *runtime* reason.
+/// `helix check`'s warnings about host requests (ADR 0071 D2, D4): under a declared
+/// `[capabilities]` ceiling, a `ui.request` whose literal kind needs a family the ceiling does not
+/// grant will be answered `refused` at run time — a mistake to fix, and one the source shows.
+/// A warning, never a failure: the program runs. Silent with no ceiling (every family is then
+/// granted) and for a kind that is computed. Each is `(file, rendered)`.
+fn request_warnings(loaded: &module::Loaded) -> Vec<(String, String)> {
+    let Some(ceiling) = &loaded.ceiling else { return Vec::new() };
+    let mut out = Vec::new();
+    for (kind, line, col) in &loaded.requests {
+        let (kind, line, col) = (kind.as_str(), *line, *col);
+        let Some(family) = crate::capability::request_kind_of(kind).and_then(|k| k.family) else { continue };
+        if ceiling.family_on(family) {
+            continue;
+        }
+        let (src, file, local) = module::locate(&loaded.spans, line);
+        let e = crate::error::HelixError::new(
+            format!("this request of `{kind}` will be answered `refused`: it needs the `{family}` family, which `[capabilities]` does not grant"),
+            local,
+            col,
+        )
+        .hint(format!("grant it in helix.toml: `{family} = \"on\"` under [capabilities]"));
+        out.push((file.to_string(), e.render(src, file).replacen("error:", "warning:", 1)));
+    }
+    out
+}
+
 pub fn run_check(args: &[String]) -> ExitCode {
     let mut paths: Vec<&str> = Vec::new();
     let mut lint = false;
@@ -1088,6 +1114,11 @@ pub fn run_check(args: &[String]) -> ExitCode {
                         }
                     }
                 }
+                if let Some(loaded) = &graph {
+                    for (file, rendered) in request_warnings(loaded) {
+                        diags.push(serde_json::json!({"severity": "warning", "file": file, "rendered": rendered}));
+                    }
+                }
                 if !ok {
                     failed += 1;
                 }
@@ -1099,6 +1130,9 @@ pub fn run_check(args: &[String]) -> ExitCode {
             match check_file_capture(path) {
                 Ok(loaded) => {
                     println!("ok   {shown}");
+                    for (_, rendered) in request_warnings(&loaded) {
+                        eprint!("{rendered}");
+                    }
                     if lint {
                         for (file, src) in lint_units(&loaded, &shown, &mut linted) {
                             for note in lint_source(&file, &src) {
@@ -1306,11 +1340,18 @@ pub fn run_effects(args: &[String]) -> ExitCode {
                         serde_json::json!({ "name": n, "via": p })
                     }),
                     // The host requests it can make (ADR 0071): each kind written as a
-                    // literal, or "?" for a `ui.request` whose kind is computed.
-                    "requests": r.requests.iter().map(|(k, p)| serde_json::json!({
-                        "kind": k,
-                        "via": p,
-                    })).collect::<Vec<_>>(),
+                    // literal, or "?" for a `ui.request` whose kind is computed, with its
+                    // device family and the app's purpose for it (`[capabilities.purpose]`),
+                    // which a mobile packager writes into the platform's usage strings.
+                    "requests": r.requests.iter().map(|(k, p)| {
+                        let family = crate::capability::request_kind_of(k).and_then(|x| x.family);
+                        serde_json::json!({
+                            "kind": k,
+                            "family": family,
+                            "purpose": family.and_then(|f| loaded.ceiling.as_ref().and_then(|c| c.purpose_of(f))),
+                            "via": p,
+                        })
+                    }).collect::<Vec<_>>(),
                 })
             };
             // The top level is what the function DOES (the keys a consumer already reads);
@@ -2584,7 +2625,8 @@ fn check_file_structured(path: &std::path::Path) -> Result<module::Loaded, modul
     // What a run evaluates before it starts, `check` evaluates too (ADR 0050): a raise a
     // pure call with literal arguments meets unconditionally at the top level is reported
     // like the type error above — and only once the checker is satisfied, so a type error
-    // outranks it.
+    // outranks it. The host requests are noted as written first (`request_warnings`).
+    loaded.requests = effects::literal_requests(&loaded.stmts);
     if let Err(e) = fold::fold_program(&mut loaded.stmts, &mut types) {
         return Err(structured_diag(e, &loaded));
     }
@@ -2624,6 +2666,8 @@ fn check_file_capture(path: &std::path::Path) -> Result<module::Loaded, String> 
         Ok(t) => t,
         Err(e) => return Err(render_err(e, &loaded.spans, loaded.multi_module)),
     };
+    // The host requests as written, before the fold specialises them (`request_warnings`).
+    loaded.requests = effects::literal_requests(&loaded.stmts);
     // The fold's raise, after the checker — see `check_file_structured`.
     if let Err(e) = fold::fold_program(&mut loaded.stmts, &mut types) {
         return Err(render_err(e, &loaded.spans, loaded.multi_module));

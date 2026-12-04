@@ -54,6 +54,9 @@ use crate::pathshow::ShowPath;
 /// camera = "on"   # each device family an app may request of its host (ADR 0071): camera,
 ///                 # photos, location, notifications, clipboard, contacts, biometric,
 ///                 # sign_in, share, haptics — omitted | "on"
+///
+/// [capabilities.purpose]
+/// camera = "To photograph a receipt"   # why, for each granted family (usage strings)
 /// ```
 ///
 /// Three properties, each against a specific failure:
@@ -109,6 +112,13 @@ pub struct Capabilities {
     pub share: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub haptics: Option<String>,
+    /// Why the app asks for each device family it is granted, in the person's words
+    /// (`[capabilities.purpose]`, `camera = "To photograph a receipt"`): what the platform shows
+    /// when it asks (macOS and iOS usage strings) and what `helix effects --json` hands a mobile
+    /// packager. `helix build --app` refuses an app that requests a family needing one without
+    /// it. Each key is a granted family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<BTreeMap<String, String>>,
 }
 
 impl Capabilities {
@@ -144,6 +154,20 @@ impl Capabilities {
         for f in crate::capability::FAMILIES {
             check(f, self.family(f), &["on"])?;
         }
+        for (f, why) in self.purpose.iter().flatten() {
+            if !crate::capability::FAMILIES.contains(&f.as_str()) {
+                return Err(err(format!("`capabilities.purpose.{f}` in `{}` names no device family", path.shown()))
+                    .hint(format!("the families are {}", crate::capability::FAMILIES.join(", "))));
+            }
+            if !self.family_on(f) {
+                return Err(err(format!("`capabilities.purpose.{f}` in `{}` gives a purpose for `{f}`, which [capabilities] does not grant", path.shown()))
+                    .hint(format!("grant it beside the purpose: `{f} = \"on\"` under [capabilities]")));
+            }
+            if why.trim().is_empty() {
+                return Err(err(format!("`capabilities.purpose.{f}` in `{}` is empty", path.shown()))
+                    .hint("say, in a sentence the person will read, why the app asks: \"To photograph a receipt\""));
+            }
+        }
         Ok(())
     }
 
@@ -168,6 +192,11 @@ impl Capabilities {
     /// Whether the app may request this device family (ADR 0071 D4).
     pub fn family_on(&self, name: &str) -> bool {
         self.family(name).is_some()
+    }
+
+    /// Why the app asks for a device family (`[capabilities.purpose]`), if it says.
+    pub fn purpose_of(&self, family: &str) -> Option<&str> {
+        self.purpose.as_ref().and_then(|p| p.get(family)).map(String::as_str)
     }
 
     /// Grant one device family (`helix build --app`, from the kinds the code requests).
@@ -1769,6 +1798,16 @@ mod tests {
         assert!(why.contains("capabilities.share"), "{why}");
         let e = toml::from_str::<Manifest>("[package]\nname = \"demo\"\n\n[capabilities]\nmicrophone = \"on\"\n").unwrap_err().to_string();
         assert!(e.contains("microphone"), "an unknown family names itself; got: {e}");
+        // Purposes: a sentence per granted family.
+        let m: Manifest = toml::from_str("[package]\nname = \"demo\"\n\n[capabilities]\ncamera = \"on\"\n\n[capabilities.purpose]\ncamera = \"To photograph a receipt\"\n").unwrap();
+        let c = m.capabilities.unwrap();
+        assert_eq!(c.purpose_of("camera"), Some("To photograph a receipt"));
+        c.validate(Path::new("helix.toml")).unwrap();
+        let ungranted = Capabilities { camera: None, ..c.clone() };
+        assert!(ungranted.validate(Path::new("helix.toml")).unwrap_err().message.contains("does not grant"));
+        let mut stray = c.clone();
+        stray.purpose = Some([("microphone".to_string(), "x".to_string())].into_iter().collect());
+        assert!(stray.validate(Path::new("helix.toml")).unwrap_err().message.contains("names no device family"));
 
         // a typo in a known key is caught by the same rule
         let e = toml::from_str::<Manifest>("[package]\nnaem = \"demo\"\n")

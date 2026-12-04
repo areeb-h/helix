@@ -198,7 +198,10 @@ pub static BUILTINS: &[BuiltinDef] = &[
     BuiltinDef { path: "built_app", pure: false },
     BuiltinDef { path: "host_link", pure: false },
     BuiltinDef { path: "request_granted", pure: false },
-    BuiltinDef { path: "request_kind", pure: true },
+    // A table, but NOT pure: a call of `ui.request` with literal arguments must stay as written,
+    // where `helix effects`, `helix build --app` and `helix check` read its kind — the constant
+    // folder (ADR 0050) evaluates a pure call and leaves only its value.
+    BuiltinDef { path: "request_kind", pure: false },
     BuiltinDef { path: "read_bytes", pure: false },
     BuiltinDef { path: "read_bytes_at", pure: false },
     BuiltinDef { path: "from_hex", pure: true },

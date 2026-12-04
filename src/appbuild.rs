@@ -225,7 +225,10 @@ pub fn manifest(name: &str, inf: &Inferred) -> String {
     let requests: Vec<serde_json::Value> = inf
         .requests
         .iter()
-        .map(|(k, path)| serde_json::json!({"kind": k, "family": crate::capability::request_kind_of(k).and_then(|x| x.family), "because": path_text(path)}))
+        .map(|(k, path)| {
+            let family = crate::capability::request_kind_of(k).and_then(|x| x.family);
+            serde_json::json!({"kind": k, "family": family, "purpose": family.and_then(|f| inf.caps.purpose_of(f)), "because": path_text(path)})
+        })
         .collect();
     let doc = serde_json::json!({
         "app": name,
@@ -315,7 +318,7 @@ pub fn layout(os: &str, display: &str, exe: Vec<u8>, inf: &Inferred, version: &s
                  {usage}</dict></plist>\n",
                 d = xml(display),
                 v = xml(version),
-                usage = mac_usage(display, inf),
+                usage = mac_usage(inf),
             );
             // The App Sandbox entitlements, from the same inference. A child process cannot
             // run inside the sandbox, so an app that runs programs is built without it — and
@@ -334,7 +337,7 @@ pub fn layout(os: &str, display: &str, exe: Vec<u8>, inf: &Inferred, version: &s
                 } else if inf.caps.fs_read() {
                     body.push_str(&ent("com.apple.security.files.user-selected.read-only"));
                 }
-                for (family, key, _, _) in MAC_DEVICES {
+                for (family, key, _) in MAC_DEVICES {
                     if inf.caps.family_on(family) {
                         body.push_str(&ent(key));
                     }
@@ -387,20 +390,31 @@ pub fn layout(os: &str, display: &str, exe: Vec<u8>, inf: &Inferred, version: &s
 /// entitlement and the Info.plist usage string the system shows when it asks. Only these: the
 /// others (notifications, clipboard, biometric, sign-in, share, haptics) need neither in a
 /// sandboxed app, and nothing is declared for them.
-const MAC_DEVICES: [(&str, &str, &str, &str); 4] = [
-    ("camera", "com.apple.security.device.camera", "NSCameraUsageDescription", "take photos"),
-    ("photos", "com.apple.security.personal-information.photos-library", "NSPhotoLibraryUsageDescription", "pick photos from your library"),
-    ("location", "com.apple.security.personal-information.location", "NSLocationUsageDescription", "know your location"),
-    ("contacts", "com.apple.security.personal-information.addressbook", "NSContactsUsageDescription", "read your contacts"),
+const MAC_DEVICES: [(&str, &str, &str); 4] = [
+    ("camera", "com.apple.security.device.camera", "NSCameraUsageDescription"),
+    ("photos", "com.apple.security.personal-information.photos-library", "NSPhotoLibraryUsageDescription"),
+    ("location", "com.apple.security.personal-information.location", "NSLocationUsageDescription"),
+    ("contacts", "com.apple.security.personal-information.addressbook", "NSContactsUsageDescription"),
 ];
 
-/// The Info.plist usage strings for the families an app requests: macOS refuses access (and
-/// ends the app) without one. Until an app can give its own sentence per kind, a plain one.
-fn mac_usage(display: &str, inf: &Inferred) -> String {
+/// The families whose request the platform shows the person a usage string for, and so need
+/// the app's own purpose (`[capabilities.purpose]`): a generic sentence is what App Store
+/// review rejects.
+pub const NEEDS_PURPOSE: [&str; 4] = ["camera", "photos", "location", "contacts"];
+
+/// The families the app requests that need a purpose and have none: what `helix build --app`
+/// refuses to build without.
+pub fn missing_purposes(inf: &Inferred) -> Vec<&'static str> {
+    NEEDS_PURPOSE.iter().copied().filter(|f| inf.caps.family_on(f) && inf.caps.purpose_of(f).is_none()).collect()
+}
+
+/// The Info.plist usage strings for the families an app requests: the app's own purpose for
+/// each (`[capabilities.purpose]`). macOS refuses access, and ends the app, without one; the
+/// build refuses an app that lacks one first (`missing_purposes`), so none is ever invented.
+fn mac_usage(inf: &Inferred) -> String {
     MAC_DEVICES
         .iter()
-        .filter(|(f, _, _, _)| inf.caps.family_on(f))
-        .map(|(_, _, key, does)| format!("<key>{key}</key><string>{} asks to {does}.</string>\n", xml(display)))
+        .filter_map(|(f, _, key)| inf.caps.purpose_of(f).filter(|_| inf.caps.family_on(f)).map(|why| format!("<key>{key}</key><string>{}</string>\n", xml(why))))
         .collect()
 }
 
@@ -549,7 +563,11 @@ mod tests {
         .unwrap();
         let loaded = crate::module::load(&file).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        let inf = infer(&loaded.stmts, &loaded.spans);
+        let mut inf = infer(&loaded.stmts, &loaded.spans);
+        // The camera needs the app's purpose, and the build has none yet.
+        assert_eq!(missing_purposes(&inf), ["camera"]);
+        inf.caps.purpose = Some([("camera".to_string(), "To photograph a receipt".to_string())].into_iter().collect());
+        assert!(missing_purposes(&inf).is_empty());
         assert!(inf.caps.family_on("camera") && inf.caps.family_on("notifications"), "{:?}", inf.caps);
         assert!(!inf.caps.family_on("share") && !inf.caps.family_on("location"));
         assert_eq!(inf.requests.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["camera.take", "notify.local"]);
@@ -560,10 +578,11 @@ mod tests {
         let ent = String::from_utf8_lossy(&mac.iter().find(|e| e.path.ends_with(".entitlements")).unwrap().bytes).into_owned();
         assert!(ent.contains("com.apple.security.device.camera") && !ent.contains("location"), "{ent}");
         let plist = String::from_utf8_lossy(&mac.iter().find(|e| e.path.ends_with("Info.plist")).unwrap().bytes).into_owned();
-        assert!(plist.contains("NSCameraUsageDescription") && !plist.contains("NSLocation"), "{plist}");
+        assert!(plist.contains("<key>NSCameraUsageDescription</key><string>To photograph a receipt</string>") && !plist.contains("NSLocation"), "{plist}");
         let manifest: serde_json::Value = serde_json::from_str(&manifest("Cam", &inf)).unwrap();
         assert_eq!(manifest["capabilities"]["camera"], "on");
         assert_eq!(manifest["requests"][0]["family"], "camera");
+        assert_eq!(manifest["requests"][0]["purpose"], "To photograph a receipt");
         // An app that requests nothing declares nothing new.
         let none = infer_src("fn update(m, e) = m\n");
         assert!(none.requests.is_empty() && crate::capability::FAMILIES.iter().all(|f| !none.caps.family_on(f)));

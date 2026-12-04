@@ -538,13 +538,18 @@ pub static SYNTAX: &[SyntaxDoc] = &[
                 `share` {title, text, url}, `clipboard.read` → {text}, `clipboard.write` {text}, `haptic` {style}, \
                 `open_url` {url}, `notify.local` {title, body, tag}, `notify.cancel` {tag}, `settings.open_app`, \
                 `permission.status` {kind: a family} → \"granted\" | \"denied\" | \"blocked\" | \"undetermined\" \
-                without prompting; reserved for the shells: `camera.take` → {path}, `photos.pick` → {paths}, \
-                `location.current`, `biometric.verify`, `sign_in.browser` (secret: recorded without its value), \
+                without prompting, `location.current` {high_accuracy, timeout_ms} → {latitude, longitude, \
+                accuracy}; reserved for the shells: `camera.take` → {path}, `photos.pick` → {paths}, `biometric.verify`, `sign_in.browser` (secret: recorded without its value), \
                 `push.token` (docs/frames.md, \"Requests\"). GRANTS: every kind but `settings.open_app` and \
                 `permission.status` needs its device family — camera, photos, location, notifications, clipboard, \
                 contacts, biometric, sign_in, share, haptics — granted when a capability gate is on: `camera = \
                 \"on\"` in `[capabilities]`, `HELIX_ALLOW_CAMERA=on`, or `Grants::none().camera()` in a host; `helix \
-                effects` lists the kinds each function requests and `helix build --app` grants them. Arguments are \
+                effects` lists the kinds each function requests and `helix build --app` grants them; under a \
+                ceiling `helix check` warns of a request it would refuse. PURPOSE: why the app asks, per family, in \
+                `[capabilities.purpose]` (`camera = \"To photograph a receipt\"`): the platform shows it, and \
+                `helix build --app` refuses the camera, photos, location or contacts without it. NEVER LEFT \
+                WAITING: a request whose every page closed before answering is answered `error` (never sent \
+                again by itself). Arguments are \
                 at most 16,384 characters of JSON and answers 65,536; a file comes back as a path. In a BROWSER \
                 the page does share, the clipboard, haptic (where the device vibrates), open_url, local \
                 notifications and permission.status, while the click that caused the request still counts as \

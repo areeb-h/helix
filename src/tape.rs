@@ -74,7 +74,7 @@ fn passes_through(name: &str) -> bool {
             | "session_tape" | "host_link"
             // Whether a device family is granted (ADR 0071): asked between steps, never by
             // `update` or `view`, and a fact of the run, not an input.
-            | "request_granted"
+            | "request_granted" | "request_kind"
     )
 }
 

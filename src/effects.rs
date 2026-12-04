@@ -66,6 +66,24 @@ fn fn_arg_positions(verb: &str) -> Option<&'static [usize]> {
     }
 }
 
+/// Every call of std.ui's `request` whose kind is a literal (ADR 0071), with the kind and the
+/// call's line (in the loaded program's numbering) and column: what `helix check` holds to a
+/// declared `[capabilities]` ceiling.
+pub fn literal_requests(stmts: &[Stmt]) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    for s in stmts {
+        crate::visit::walk_stmt(s, &mut |e| {
+            if let Expr::Call { name, args, line, col } = e
+                && is_ui_request(name)
+                && let Some(Expr::Str(kind)) = args.get(1)
+            {
+                out.push((kind.clone(), *line, *col));
+            }
+        });
+    }
+    out
+}
+
 /// What one bucket of a function reaches.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Reach {
@@ -675,7 +693,7 @@ impl Walk<'_, '_> {
         // irreproducible would flag almost every program while telling no one anything.
         let irreproducible = !is_method
             && crate::registry::lookup(callee).is_some_and(|d| !d.pure)
-            && !matches!(callee, "print" | "emit" | "write" | "elog");
+            && !matches!(callee, "print" | "emit" | "write" | "elog" | "request_kind");
         let b = self.bucket(carried);
         if eff.gated() && !b.effects.iter().any(|(e, _)| *e == eff) {
             let mut p = path.to_vec();

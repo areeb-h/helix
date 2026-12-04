@@ -391,7 +391,8 @@ pub fn request_kind_of(name: &str) -> Option<&'static RequestKind> {
 }
 
 /// `request_kind(name)` — `{family, secret}` for a kind of host request (ADR 0071), `family`
-/// `missing` where none is needed; `missing` for a name that is no kind. A table, so pure.
+/// `missing` where none is needed; `missing` for a name that is no kind. A table, registered as
+/// impure only so that constant folding keeps `ui.request` calls where they can be read.
 pub fn request_kind(args: &[Value], line: usize, col: usize) -> Result<Value, HelixError> {
     use crate::symbol::Symbol;
     use std::rc::Rc;
@@ -747,6 +748,9 @@ mod tests {
             // force, which reaches nothing. The request it answers for is the host's to carry out,
             // and std.ui refuses one that is not granted before it leaves.
             "request_granted",
+            // A table of the kinds of host request (ADR 0071). Marked impure only so the constant
+            // folder leaves a `ui.request` call in place, where its kind is read statically.
+            "request_kind",
         ];
         for b in crate::registry::BUILTINS {
             if b.pure || effect_of(b.path).gated() {

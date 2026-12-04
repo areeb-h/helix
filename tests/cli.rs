@@ -5779,6 +5779,89 @@ fn a_request_outside_the_grants_is_refused_and_never_sent() {
     assert!(frames.iter().any(|f| f.contains("\"requests\":{\"add\":[{\"args\"") && f.contains("\"kind\":\"share\"")), "{frames:?}");
 }
 
+/// A request taken by a page that goes away before answering is answered `error`, so the app is
+/// not left waiting, and it is never sent again by itself. With several pages, it is in flight
+/// until one of them answers, and fails only when every page that took it is gone.
+#[test]
+fn a_request_whose_pages_all_closed_is_answered_error_and_one_page_left_keeps_it() {
+    use std::io::Write as _;
+    let mut w = AppWire::start(&["examples/apps/share.helix", "--port", "18989"], &[]);
+    let _ = w.subscribed();
+    // A second page: its own subscription, kept open.
+    let p = w.port;
+    let mut tab2 = std::net::TcpStream::connect(("127.0.0.1", p)).unwrap();
+    tab2.write_all(format!("GET /events HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {}\r\nAccept: text/event-stream\r\n\r\n", w.cookie).as_bytes()).unwrap();
+    let _ = AppWire::first_event(&mut tab2, &mut SseBuf::new(true), &w.log);
+    let screen = |w: &AppWire, want: &str| -> String {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let s = w.probe();
+            if s.contains(want) || std::time::Instant::now() > end {
+                return s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    };
+    w.post(r#"{"msg":"share","value":null,"mods":""}"#);
+    // The first page closes; the second still holds the request.
+    w.events.shutdown(std::net::Shutdown::Both).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let held = w.probe();
+    assert!(held.contains("Nothing shared yet.") && !held.contains("closed before answering"), "{held}");
+    w.post(r#"{"request":"shared","result":{"status":"ok"}}"#);
+    assert!(screen(&w, "Shared.").contains("Shared."));
+    // Asked again: only the second page takes it now. It closes too: the app is told.
+    w.post(r#"{"msg":"share","value":null,"mods":""}"#);
+    drop(tab2);
+    let told = screen(&w, "closed before answering");
+    assert!(told.contains("That failed: the page that took this request closed before answering."), "{told}\n{}", said(&w.log));
+    // Never sent again by itself: a new page gets no request.
+    let fresh = w.probe();
+    assert!(!fresh.contains("\"requests\""), "{fresh}");
+}
+
+/// `helix check` flags a request whose literal kind needs a family the declared `[capabilities]`
+/// ceiling does not grant (it would be answered `refused`), with its place and the grant to add;
+/// it says nothing without a ceiling, or for a kind it cannot see. `helix effects --json` carries
+/// the app's purpose for each family it requests.
+#[test]
+fn check_warns_of_a_request_the_ceiling_refuses_and_effects_carries_purposes() {
+    let dir = std::env::temp_dir().join(format!("helix_request_ceiling_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = "import std.ui\nfn requests(m) = [ui.request(\"pic\", \"camera.take\"), ui.request(\"s\", \"share\", {text: \"hi\"}), ui.request(\"x\", m.kind)]\nprint(requests({kind: \"haptic\"}).count())\n";
+    std::fs::write(dir.join("app.helix"), app).unwrap();
+    let file = dir.join("app.helix");
+    let f = file.to_str().unwrap();
+    // No ceiling: every family is granted, nothing to say.
+    let (out, err, code) = run(&["check", f], &[], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(!err.contains("warning"), "{err}");
+    std::fs::write(
+        dir.join("helix.toml"),
+        "[package]\nname = \"cam\"\n\n[capabilities]\nshare = \"on\"\n\n[capabilities.purpose]\nshare = \"To send the note to a friend\"\n",
+    )
+    .unwrap();
+    let (out, err, code) = run(&["check", f], &[], "");
+    assert_eq!(code, Some(0), "a warning never fails the check: {out}{err}");
+    assert!(err.contains("warning: this request of `camera.take` will be answered `refused`"), "{err}");
+    assert!(err.contains("app.helix:2:"), "{err}");
+    assert!(err.contains("help: grant it in helix.toml: `camera = \"on\"` under [capabilities]"), "{err}");
+    assert_eq!(err.matches("warning:").count(), 1, "share is granted and the computed kind is not seen: {err}");
+    let (out, err, code) = run(&["check", "--json", f], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    let j: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(j["files"][0]["diagnostics"][0]["severity"], "warning", "{j}");
+    let (out, err, code) = run(&["effects", f, "--json"], &[], "");
+    assert_eq!(code, Some(0), "{err}");
+    let all: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let reqs = &all.as_array().unwrap().iter().find(|x| x["name"] == "requests").unwrap()["requests"];
+    let share = reqs.as_array().unwrap().iter().find(|r| r["kind"] == "share").unwrap();
+    assert_eq!(share["purpose"], "To send the note to a friend", "{reqs}");
+    assert_eq!(share["family"], "share");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `helix effects` names the kinds an app requests (D4), by its `ui.request` with a literal kind.
 #[test]
 fn effects_lists_the_kinds_an_app_requests() {
