@@ -46,7 +46,9 @@ pub struct Inferred {
 ///   use to the analysis, but in a built app they act on the window's own link, which reaches
 ///   nothing but the app's page and is not behind the `net` gate (ADR 0063 D1). What the loop
 ///   calls of the APP — `update`, `view` — is counted from the app's own functions.
-const FALLBACK_ONLY: &[&str] = &["serve_tcp", "serve"];
+// `serve_asking` is the same loop for an app with host requests (ADR 0071); what it adds of
+// the app's reach is the kinds its `requests` asks for, counted from the app's own functions.
+const FALLBACK_ONLY: &[&str] = &["serve_tcp", "serve", "serve_asking"];
 
 /// A function's name as written: the merged program prefixes a module's functions (`m0$`) and
 /// suffixes a name that collided (`$263`), and neither means anything to a reader.
