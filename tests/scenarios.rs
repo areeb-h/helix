@@ -792,7 +792,7 @@ impl Run {
 
     fn step(&mut self, s: &Value) -> Result<(), String> {
         let o = s.as_object().ok_or("a step is a record")?;
-        let (kind, arg) = o.iter().find(|(k, _)| !matches!(k.as_str(), "delay_ms" | "then" | "reset" | "note")).ok_or("an empty step")?;
+        let (kind, arg) = o.iter().find(|(k, _)| !matches!(k.as_str(), "delay_ms" | "then" | "reset" | "note" | "results")).ok_or("an empty step")?;
         match kind.as_str() {
             "tap" => self.tap(arg),
             "type" => self.type_text(arg.as_str().ok_or("`type` is a text")?, s.get("delay_ms").and_then(Value::as_u64).unwrap_or(0)),
@@ -873,7 +873,12 @@ impl Run {
             let mut t = which.as_object().cloned().unwrap();
             t.insert("name".into(), json!(name));
             t.insert("nth".into(), json!(nth));
-            let r = self.tap(&Value::Object(t)).and_then(|_| then.iter().try_for_each(|st| self.step(st)));
+            // `results`: what this control in particular must leave.
+            let own = s.get("results").and_then(|r| r.get(name.as_str())).cloned();
+            let r = self.tap(&Value::Object(t)).and_then(|_| then.iter().try_for_each(|st| self.step(st))).and_then(|_| match &own {
+                Some(e) => self.expect(e),
+                None => Ok(()),
+            });
             if let Err(e) = r {
                 failed.push(format!("`{name}`: {e}"));
             }
@@ -881,6 +886,11 @@ impl Run {
         if let Some(k) = kept {
             self.stop();
             self.start(Some(k))?;
+        }
+        for n in s.get("results").and_then(Value::as_object).map(|r| r.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+            if !names.iter().any(|(x, _)| *x == n) {
+                failed.push(format!("`results` names `{n}`, which is not on this screen"));
+            }
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("\n      ")) }
     }
