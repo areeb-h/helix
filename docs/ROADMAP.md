@@ -3,7 +3,7 @@
 > **Historical record — written 2026-08-23, last revised 2026-09-07.** Kept for its reasoning; it is not
 > kept current. See [docs/STATE.md](STATE.md) and the [ADRs](adr/README.md) for the current state.
 >
-> **Looking forward (2026-12-03):** [road-to-1.0.md](road-to-1.0.md) is the plan from here to 1.0,
+> **Looking forward (2026-12-04):** [road-to-1.0.md](road-to-1.0.md) is the plan from here to 1.0, six milestones,
 > built on [gaps-2026-12.md](gaps-2026-12.md) (what exists and what is missing, area by area) and
 > [syntax-proposals.md](syntax-proposals.md) (proposed syntax, each needing its own ADR) and
 > [web-plan.md](web-plan.md) (the server library, the client, WebSockets, OpenAPI, TLS, deadlines).

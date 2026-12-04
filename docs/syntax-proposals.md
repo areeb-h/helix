@@ -224,7 +224,7 @@ and `GroupBy` become writable too.
 it and the program it hands on is unchanged) or is rewritten by the parser into constructs the
 three engines already run. Runtime cost is therefore zero by construction, and two tests hold it
 there: the compiled bytecode equals the hand-written spelling's, and the `bench/embed` instruction
-counts do not move (the v0.17 CI gate). The one real cost is check time, which is about a fifth
+counts do not move (the CI gates of road-to-1.0.md milestone 5). The one real cost is check time, which is about a fifth
 of a small app's start-up, so each proposal states its checker work and is measured on the
 gallery before it lands. Several *remove* runtime work (S21, S20).
 
@@ -387,7 +387,7 @@ so a long loop does not hit it.
 Rules, as for `for` (ADR 0066 phase 1): only names bound before the loop carry through it; a name
 first bound inside the body is local to one pass; the loop's value is nothing, the carried names
 are what it changes. No `break` or `continue`: put the stopping condition in the `while`. A loop
-that never ends runs forever, like today's recursion; the v0.17 budgets (instruction count,
+that never ends runs forever, like today's recursion; the runtime-control budgets of milestone 1 (instruction count,
 deadline, cancel) are what will stop it.
 
 ## Declined
@@ -403,7 +403,7 @@ Still declined, with the reasons recorded where they were decided:
   right.
 - **Framework keywords** (`get "/path"`, `model`, `job`, `schedule`, `workflow`). Library
   functions over records carry them without growing the grammar.
-- **`async`/`await` now.** The runtime model comes first (road-to-1.0.md v0.23), and an embedded
+- **`async`/`await` now.** The runtime model comes first (background tasks whose results arrive as events, road-to-1.0.md milestone 1), and an embedded
   runtime starts no threads of its own (ADR 0069).
 - Ternary `?:`, `&&`/`||`, `!`, string `+`, chained comparisons, semicolons, mandatory `let`:
   unchanged from earlier decisions.
