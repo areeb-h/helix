@@ -1771,10 +1771,10 @@ Turns load-time specialization off (ADR 0051): no clone of a function is made fo
 
 ### `HELIX_STD_WHOLE`
 
-Runs the front end (check, fold, compile) over the whole program at once, as before ADR 0076, instead of std's half first and the app's half after it.
+Checks and folds the whole program at once, as before ADR 0076, instead of std's statements first and the app's after them.
 
 - **Values:** any value (presence is what counts)
-- **Unset:** unset — a program whose first module is compiled-in std has std's front end run first, on its own, and the app's continue from it
+- **Unset:** unset — a program whose first module is compiled-in std has std's statements checked and folded first, on their own, and the app's continue from them
 
 **Note:** The A/B switch for ADR 0076's split (a prototype): answers, errors and frames are the same either way. Not read by an embedded process (ADR 0069 D4). Keywords: std, start-up, front end, split, differential, debug, load.
 

@@ -250,21 +250,16 @@ fn split_front_end() -> bool {
     crate::launch::var_os("HELIX_STD_WHOLE").is_none()
 }
 
-/// What the front end hands the engines.
-enum FrontEnd {
-    /// The walker runs the program itself.
-    Walker,
-    Compiled(Box<bytecode::Program>),
-}
-
 /// What the split front end built over std and keeps until the program has run: a
 /// ready-made std would not have built it, so the prototype does not count its drop.
 type Kept = (types::Checker, fold::Folder);
 
-/// The front end with the first `k` statements — a compiled-in std module — taken first and
-/// on their own: checked, folded (with the clones they make), receiver-rewritten and compiled,
-/// then the rest from where they left each pass (ADR 0076).
-fn front_end_split(program: &mut Vec<ast::Stmt>, k: usize, walker: bool) -> Result<(FrontEnd, Kept), crate::error::HelixError> {
+/// The front end with the first `k` statements — a compiled-in std module — checked and
+/// folded first, on their own, up to the clones they make; then the rest from where they
+/// left each pass, std's clones folded after the app's statements as a whole program's fold
+/// folds them (ADR 0076). Everything before [`std_prefix_ready`] is a function of std's
+/// text alone, and the program it hands on is the whole path's, statement for statement.
+fn front_end_split(program: &mut Vec<ast::Stmt>, k: usize) -> Result<(types::TypeMap, Kept), crate::error::HelixError> {
     let app = program.split_off(k);
     let mut checker = match types::check_first(program) {
         Ok(c) => c,
@@ -277,42 +272,19 @@ fn front_end_split(program: &mut Vec<ast::Stmt>, k: usize, walker: bool) -> Resu
     let nofold = crate::launch::var_os("HELIX_NOFOLD").is_some();
     let specialize = crate::launch::var_os("HELIX_NOSPECIALIZE").is_none();
     let mut folder = fold::Folder::new(program, checker.take_types(), specialize, None);
-    if !nofold {
-        folder.fold_module(program, 0, fold::Clones::Deferred)?;
-    }
-    folder.place_hoisted(program);
-    ufcs::resolve_by_type_from(program, 0, folder.types());
-    let mut compiling = if walker {
-        None
-    } else {
-        let mut c = bytecode::Compiling::begin_first(program, Some(folder.types().clone()))
-            .map_err(|_| crate::error::HelixError::new("internal error: the compiler could not lower std", 0, 0))?;
-        c.compile_from(program, 0)
-            .map_err(|_| crate::error::HelixError::new("internal error: the compiler could not lower std", 0, 0))?;
-        Some(c)
-    };
-    // Everything above is a function of std's text alone: what an image would hold.
+    // std's own statements, and not the clones they make: a whole program's fold reaches
+    // those after the app's statements, with what the app's left of the budget.
+    let std_clones = if nofold { Vec::new() } else { folder.fold_statements(program, 0)? };
     let base = std_prefix_ready(program.len());
     folder.append(program, app);
     let app_types = checker.check_rest(&program[base..])?;
     folder.add_module(program, base, app_types);
+    folder.append(program, std_clones);
     if !nofold {
-        folder.fold_module(program, base, fold::Clones::AfterDeferred)?;
+        folder.fold_from(program, base)?;
     }
     let types = folder.finish_keeping(program);
-    ufcs::resolve_by_type_from(program, base, &types);
-    let front = match compiling {
-        None => FrontEnd::Walker,
-        Some(ref mut c) => {
-            c.set_types(types);
-            c.compile_from(program, base)
-                .map_err(|_| crate::error::HelixError::new("internal error: the compiler could not lower a type-checked program (please report)", 0, 0))?;
-            FrontEnd::Compiled(Box::new(compiling.take().unwrap().finish(program).map_err(|_| {
-                crate::error::HelixError::new("internal error: the compiler could not lower a type-checked program (please report)", 0, 0)
-            })?))
-        }
-    };
-    Ok((front, (checker, folder)))
+    Ok((types, (checker, folder)))
 }
 
 /// [`run_program_then`], told how many leading statements are a compiled-in std module.
@@ -328,47 +300,30 @@ pub(crate) fn run_program_prefixed(
     module::set_file_lines(
         spans.iter().map(|s| (s.start_line, s.filename.clone())).collect(),
     );
-    if let Some(k) = std_prefix.filter(|_| split_front_end()) {
-        let walker = crate::launch::var_os("HELIX_NOVM").is_some();
-        let (front, kept) = front_end_split(program, k, walker).map_err(|e| render_err(e, spans, multi))?;
-        // The front end's state is not needed to run, and the run's heap is the whole path's.
-        drop(kept);
-        let ran = match front {
-            FrontEnd::Walker => {
-                let mut interp = Interp::new();
-                ready();
-                interp.run(program).map_err(|e| render_err(e, spans, multi))
-            }
-            FrontEnd::Compiled(prog) => {
-                let jit = if crate::launch::var_os("HELIX_NOJIT").is_some() {
-                    None
-                } else {
-                    jit::build(
-                        program,
-                        &prog.reduce_loops,
-                        &prog.map_kernels,
-                        &prog.filter_kernels,
-                        &prog.search_kernels,
-                        &prog.fused_kernels,
-                        &prog.scan_loops,
-                    )
-                };
-                ready();
-                vm::run(&prog, jit.as_ref()).map(|_| ()).map_err(|e| render_err(e, spans, multi))
-            }
-        };
-        return ran;
-    }
+    // A program whose first module is compiled-in std has that module's check and fold
+    // done on its own first (ADR 0076); the program and types it hands on are the whole
+    // path's, so everything from the receiver rewrite on is the same code.
+    let (types, kept) = match std_prefix.filter(|_| split_front_end()) {
+        Some(k) => {
+            let (types, kept) = front_end_split(program, k).map_err(|e| render_err(e, spans, multi))?;
+            (types, Some(kept))
+        }
+        None => {
+            let mut types = types::check(program).map_err(|e| render_err(e, spans, multi))?;
+            // A pure call with literal arguments is evaluated now, once, and replaced by its
+            // value (ADR 0050), and a call is specialized for what its site knows (ADR 0051) —
+            // after the checker, so it typed the call the programmer wrote and a type error
+            // outranks a raise the fold would report; before the receiver-directed rewrite,
+            // which needs the types the fold gives the nodes it makes; before the engines, so
+            // all three run the one program the fold produced.
+            fold::fold_program(program, &mut types).map_err(|e| render_err(e, spans, multi))?;
+            (types, None)
+        }
+    };
+    // The front end's state is not needed to run, and the run's heap is the whole path's.
+    drop(kept);
     // The inferred receiver types feed the compiler so it can route
     // receiver-polymorphic methods (DataFrame/Tensor column-verbs) correctly.
-    let mut types = types::check(program).map_err(|e| render_err(e, spans, multi))?;
-    // A pure call with literal arguments is evaluated now, once, and replaced by its value
-    // (ADR 0050), and a call is specialized for what its site knows (ADR 0051) — after the
-    // checker, so it typed the call the programmer wrote and a type error outranks a raise
-    // the fold would report; before the receiver-directed rewrite, which needs the types the
-    // fold gives the nodes it makes; before the engines, so all three run the one program
-    // the fold produced.
-    fold::fold_program(program, &mut types).map_err(|e| render_err(e, spans, multi))?;
     // The receiver decides where it is known (src/ufcs.rs); every engine below runs
     // the same rewritten program, the JIT included.
     ufcs::resolve_by_type(program, &types);

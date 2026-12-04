@@ -557,7 +557,7 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/serve.rs:188,193,198,202` | `IS_SHARD`, `SSE_PENDING`, `INBUF_PENDING`, `READ_SCRATCH` | per-run | per thread | each shard and each runtime thread has its own |
 | `src/serve.rs:226` | `HELIX_STACK_MB` | environment | through `launch`; the default embedded | *Step 4, done:* `Config::stack_size`, by default this function's answer without the variable (128 MiB optimised, 1 GiB debug) |
 | `src/run.rs:111,224,238` | `HELIX_DOC_EXAMPLE`, `HELIX_NOVM`, `HELIX_NOJIT` | environment | through `launch`; unset embedded (the default engine) | engine choice is the oracle's A/B, not an app's |
-| `src/run.rs:250,277–278` | `HELIX_STD_WHOLE`, `HELIX_NOFOLD`, `HELIX_NOSPECIALIZE` | environment | through `launch`; unset embedded (the default front end) | ADR 0076's split front end reads the fold's switches as the whole path does, and its own A/B |
+| `src/run.rs:250,272–273` | `HELIX_STD_WHOLE`, `HELIX_NOFOLD`, `HELIX_NOSPECIALIZE` | environment | through `launch`; unset embedded (the default front end) | ADR 0076's split front end reads the fold's switches as the whole path does, and its own A/B |
 | `src/cli.rs:56` | `var@install_authority_from_env` | environment | the reader of `HELIX_CAP`, `HELIX_ALLOW_FS`/`NET`/`PROCESS`/`DB`, from `launch`; refuses outside the command line | D4: a host's environment is never authority |
 | `src/cli.rs:64,2462,2463` | `current_exe@run_built_program`, `args@run_embedded`, `current_exe@run_embedded` | environment | through `launch`: a host's executable is never read as a built program or ceiling | D4 |
 | `src/cli.rs:663` | `HELIX_NOJIT` | environment | through `launch` | `helix jit-explain`, a command |

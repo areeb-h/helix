@@ -1,7 +1,8 @@
 # ADR 0076 — std's front end, done once: start-up that does not grow with the standard library
 
-- **Status:** Proposed — the split is prototyped and proved exact (`claude/std-compiled`); the
-  image that makes it pay is designed here, not built
+- **Status:** Proposed — the split of check and fold is built and proved exact
+  (`claude/std-compiled`); the image is designed here, not built, and as the bar stands it needs
+  std's compiled code relocated per app and read per function (D3)
 - **Date:** 2026-12-04
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -83,174 +84,128 @@ code, three of them hold only for the app's half; one held for a small part of s
    analysis.
 
 So the front end splits at the end of module 0 into **std's half, a function of std's text
-alone**, and **the app's half, which continues from the state std's half left** — once std's
-clones are made part of std's half (D2).
+alone**, and **the app's half, which continues from the state std's half left** — for the check
+and the fold, with std's clones left pending at the cut (D2). The compile does not split so
+simply (D3).
 
 ## Decision
 
-### D1. The front end runs a module at a time when module 0 is compiled-in std
+### D1. Check and fold run a module at a time when module 0 is compiled-in std
 
-When module 0's text is a compiled-in std module's, the front end runs std's statements alone —
-check (`types::check_first`), fold (`fold::Folder`), receiver rewrite, compile
-(`bytecode::Compiling`) — and stops at a cut point (`run::std_prefix_ready`). Then the app's
-statements are appended and each stage continues from where std's half left it:
-`Checker::check_rest`, `Folder::fold_module`, `ufcs::resolve_by_type_from`,
-`Compiling::compile_from`. Each stage's state is a value that outlives its first call; nothing is
-recomputed for the second.
+When module 0's text is a compiled-in std module's, std's statements are checked
+(`types::check_first`) and folded (`Folder::fold_statements`) alone, up to a cut point
+(`run::std_prefix_ready`). Then the app's statements are appended, checked from where std's check
+left (`Checker::check_rest`), learnt by the fold (`Folder::add_module`), and folded from where
+std's statements left it (`Folder::fold_from`). From the receiver rewrite on, the program and its
+types are the whole path's, and the same code runs on them. The checker's copy of each std body is
+its own (`Checker::own_bodies`), so the fold remains a body's only owner, as before.
 
-Two details carry over from whole-program order and are kept exactly:
+### D2. std's clones stay pending at the cut and fold where a whole program's fold folds them
 
-- the checker's copy of each std body is its own (`Checker::own_bodies`), so the fold remains a
-  body's only owner and rewrites lambdas in place as before; the app's bodies are dropped from the
-  checker when its check ends, for the same reason;
-- each module's hoisted captures go at the start of that module (`Folder::place_hoisted`), and the
-  sandbox's notes of where a binding is move with them.
+The clones std's statements make are not folded in std's half. They are taken out of the program
+at the cut (unfolded; the specialiser's memo, clone numbering and budget already account for
+them), and put back after the app's statements, where a whole program's fold appends them, so
+they fold after the app's statements with the fuel those left, and before the app's own clones.
+Hoisted captures from both halves go at the program's start in the order they were made, as a
+whole program's fold puts them.
 
-### D2. std's clones are folded with std; what they did is applied where it used to happen
+So the fold is the whole path's in every respect, clone numbers included: over all 30
+std-importing programs the folded program (`HELIX_FOLD_DUMP=all`, in order) and the compiled
+program (every chunk, constant, function name and global) are identical to the whole path's.
 
-std's half folds std's clones too (`Clones::Deferred`), with the fuel std's statements left. What
-folding them did to the shared state — fuel spent, labels found futile, top-level bindings
-evaluated, the specialiser's memo, devirtualisations, bound-name cache, globals and node count —
-is taken back before the app's statements (`Folder::take_back`, `Specializer::take_since`) and
-applied after them, just before the app's clones (`Clones::AfterDeferred`,
-`Folder::apply_deferred`; fuel saturating at 0). Clone numbering is not taken back, so no name
-collides.
-
-So the app's statements fold in exactly the state they fold in today, and the app's clones too:
-today they got `max(0, R − 94)` fuel after std's clones took `min(94, R)` of the `R` the app's
-statements left; with D2, `R` saturating minus 94 — the same number. What changes is std's clones
-in the five starved programs: they are now folded fully, always, as in every other program. They
-are function bodies, so the difference is seen only as speed, and it is the same for every app.
+(A first version folded std's clones inside std's half and replayed what that did after the
+app's statements. It was exact for the app's code but folded std's clones differently in five
+programs, and the gallery's tab switch cost up to 0.5% more. It is withdrawn.)
 
 ### D3. The image: std's half, compiled in and read lazily
 
-Everything before the cut point is a function of std's text and this build, so it is made ahead
-of time and compiled in, like ADR 0070's parse image, and the app's half starts from it. What the
-app's half reads, and so what the image holds:
+Everything before the cut point is a function of std's text and this build, so it can be made
+ahead of time and compiled in, like ADR 0070's parse image, and the app's half started from it:
+each std global's type and the checker's name sets and memo; std's unchecked bodies; the fold's
+fuel, futile labels, pending bindings, evaluated top-level values, sandbox closures, the
+specialiser's `FnDef`s, memo, devirtualisations and next clone id; std's folded statements and
+pending clones; and the types of their nodes, by preorder position, since the type map is keyed by
+address.
 
-| stage | state at the cut | read by the app's half | how it is read |
-|---|---|---|---|
-| check | each std global's type; the name sets (`fn_decls`, `mut_globals`, `value_globals`, …); std's **unchecked** bodies; the specialisation memo and count | the types of the names the app uses; a body when the app's call specialises it | the env and sets eagerly (small); each body on first specialisation |
-| fold | fuel left, futile labels, the top-level bindings evaluated (as values), the specialiser's `FnDefs` (unfolded body + its types in preorder), memo, devirt maps, next clone id; D2's deferred delta; the sandbox's functions | a std function when the app's fold calls it or specialises it | each `FnDef` and each sandbox closure on first use; the rest eagerly |
-| rewrite | the names in scope | all | eagerly (a name list) |
-| compile | global slots, function table, each function's chunk, the main chunk, the analyses' answers | slots and the table at once; a chunk when the VM first calls it | the table eagerly; chunks on first call |
-| walker, JIT | std's folded statements | the walker runs std's top level; the JIT reads a hot function's body | per function, on first use |
+That alone does not take std out of start-up, because the receiver rewrite and the compile still
+run over all of std after the cut: 31.7 M of the stopwatch's 60.1 M after it, and ~12 M for every
+556 unused lines of std (below). Imaging std's compiled code is harder than it looked with the
+withdrawn D2. std's compiled code now depends on the app:
 
-The unit of laziness is the std function: an app pays to read what its own check, fold and run
-touch. A function no app calls — host requests' helpers in an app that makes no requests — is
-bytes in the binary and nothing at start-up.
+- a std function's call to one of std's clones names a function slot after the app's functions;
+- the captures the app's fold hoists are compiled before std's statements, so std's global slots,
+  its kernels' numbers and its top-level code all move by what the app's fold hoisted;
+- the analyses the compiler consults for kernels (int eligibility, mixed signatures) and the
+  memo analysis read callees' facts, and std calls its clones, whose bodies the app's fold
+  decides.
+
+So the image needs std's chunks stored relocatable (slots, kernel numbers and jumps patched per
+app), the analyses proved independent of the clones when the image is made (or recomputed for the
+std functions that reach a clone), and, for unused std code not to show, every reader lazy per
+function: the checker's bodies, the sandbox's globals, the specialiser's `FnDef`s, the fold's
+pending std statements, the VM's chunks and the JIT's bodies. The VM's laziness is on its call
+path and must be measured against the per-event bar.
 
 ### D4. Staleness and trust: ADR 0070's rules, extended
 
 - **Keyed by text and by build.** The image is used only if its header's text hash is the
-  compiled-in text's and its key is this build's. 0070's codec key hashes the files that shape the
-  parse; this image is also a function of the checker, the fold (and every builtin it may
-  evaluate), the rewrite and the compiler, so its key hashes the crate's `src/` as compiled
-  (computed at compile time, as 0070's is). A key or hash mismatch, or an image that does not
-  decode completely, falls back to D1 run live: same results, slower. An image can make a start
-  slower, never different.
-- **Held to the code by a test.** A test makes the image from std's text with D1's std half and
-  compares it byte for byte with the committed one (`UPDATE_STD_IMAGE=1 cargo test --lib
-  stdimage` makes it again), so a change that alters std's half fails the gate until the image is
-  remade; and the differential tests of the prototype (below) run with the image as without.
-- **Trusted like code, because it is code's.** The image is only ever compiled in (`include_bytes!`);
-  nothing is read from disk. A std.ui on disk is used only through its text, as 0070 says: a
-  byte-identical copy takes the compiled-in image, any other text runs today's path. The decoder is
-  total (a damaged image is refused, never a panic) and has no `unsafe`.
+  compiled-in text's and its key is this build's: 0070's codec key extended to the crate's `src/`
+  as compiled, since the image is a function of the checker, the fold (and every builtin it may
+  evaluate) and the compiler. A key or hash mismatch, an app whose module 0 is not std, or an image
+  that does not decode completely takes the whole-program path — not D1 run live, which costs
+  more than it (below).
+- **Held to the code by a test**, byte for byte, as 0070's is.
+- **Trusted like code, because it is code's.** Only ever compiled in; the decoder is total and has
+  no `unsafe`.
 
 ### D5. The engines
 
-- **The VM** runs std's compiled chunks from the image and the app's from the continuation, in
-  one `Program`; the program it runs is the one D1 compiles live.
-- **The tree-walker stays an independent reference.** It never reads bytecode: it runs std's folded
-  statements (from the image) and the app's (from the continuation). The fold it shares with the
-  VM is shared today too; the parity scripts compare it with the VM and the JIT as before.
-- **The JIT** takes `&Expr`: it reads a hot std function's folded body from the image when it
-  first compiles it.
+- **The VM** runs std's relocated chunks and the app's in one `Program`, the whole path's.
+- **The tree-walker stays an independent reference**: it runs std's folded statements, never
+  bytecode.
+- **The JIT** reads a hot std function's folded body when it first compiles it.
 
 ## Measurements
 
-The prototype (`claude/std-compiled`, D1 and D2, the std half run live, no image) against base
-`12132fe`, `bench/embed`, Ir under callgrind; `RESULTS.md` §9.7 has the full tables.
+`bench/embed`, Ir under callgrind, against base `12132fe` (156.5 M stopwatch, 151.0 M clock,
+456.3 M gallery, measured earlier on this machine); `RESULTS.md` §9.7 has the tables.
 
-**It is exact.** Over all 30 std-importing programs in `tests/` and `examples/` (apps through a
-replay), split against whole-program: output identical in all; the app's fold — its statements and
-its clones — identical modulo clone numbers in all; std's clones differ in the five starved
-programs only (above). Stopwatch and gallery replays are byte-identical to base on the VM and the
-walker. The gate passes with the split on (`GATE_RC=0`, RESULTS.md §9.7).
+**It is exact** (D2): fold and bytecode identical to the whole path's over all 30 std-importing
+programs; the program the engines run is the whole path's, so per-event cost is too.
 
-**What the app's half costs** — from the cut point to the first frame, which is what an app pays
-once std's half is read from an image (plus the image read, below):
+**Where the cut falls** (D1 run live, no image; App::start to the first frame):
 
-| app | base, start → first frame | app's half (its front end, then its run to the first frame) | app's parse | base minus both |
+| app | total, live | before the cut (std's parse, check, fold) | after the cut | of which rewrite + compile |
 |---|---:|---:|---:|---:|
-| stopwatch | 156.5 M | 27.0 M | 1.2 M | −128.3 M (−82%) |
-| clock | 151.0 M | 22.5 M | 0.3 M | −128.2 M (−85%) |
-| gallery | 456.3 M | 313.7 M | 12.1 M | −130.5 M (−29%) |
+| stopwatch | 161.4 M | 100.1 M | 60.1 M | 31.7 M |
+| clock | 155.7 M | 99.8 M | 55.5 M | 31.2 M |
+| gallery | 461.2 M | 102.0 M | 347.0 M | 42.3 M |
 
-The app's half includes 4.1–4.8 M of freeing the std-sized state the prototype builds live; most
-of it is never built from a lazily read image.
+Run live, the split costs 1–3% more than the whole path; it saves only with an image.
 
-**It does not grow with std.** The same, with unused std code added (copies of std.ui's chart
-section, renamed and unexported, 139 lines each; std.ui read from the text, so the parse is
-counted in neither):
-
-| program | std copies added | today: whole front end | split: app's half |
-|---|---:|---:|---:|
-| `import std.ui` + `print(1)` | 0 / 4 / 8 | 116.0 / 150.9 / 186.4 M | 0.68 / 0.95 / 1.23 M |
-| stopwatch | 0 / 4 / 8 | 125.8 / 161.0 / 196.2 M | 10.15 / 10.56 / 10.82 M |
-| gallery | 0 / 4 / 8 | 242.3 / 276.9 / 312.9 M | 125.2 / 126.1 / 126.9 M |
-
-Today 556 lines of std (four copies; host requests' size) cost every app ~35 M. The app's half
-grows by 0.3–0.9 M for them, 1–2.5% of that, from two passes that still walk a std-sized list:
-the bytecode compiler resolves a name by a linear search of its globals and functions
-(`Compiler::resolve`), and hoisting re-keys every statement's root type
-(`Folder::place_hoisted`). The image keeps both per module (D3: the name tables as maps).
-
-**The image read is not measured**, because the image is not built. It is bounded: reading all of
-std's parse back costs 16.9 M (ADR 0070); a lazy read costs in proportion to the functions the app
-touches.
-
-**Run live, the split costs** (`startup`, two interleaved runs each; the per-event rows):
-
-| | base | prototype | change |
-|---|---:|---:|---:|
-| stopwatch start-up | 156.57 / 156.55 M | 169.48 / 169.51 M | +8.3% |
-| gallery start-up | 456.32 / 456.32 M | 469.20 / 469.18 M | +2.8% |
-| stopwatch events, send → `on_frame` | 424.8–495.5 K | 424.1–493.5 K | −0.4% to 0.0% |
-| gallery tab switch | 32.87–33.03 M | 33.00–33.04 M | +0.05% to +0.5% |
-
-Per event is outside the ±0.1% the goal asks. The stopwatch runs the same program (clone numbers
-aside) and its events are slightly cheaper; the gallery's std clones are now folded (D2: its own
-statements used to leave them no fuel), and a tab switch is up to 0.5% dearer while the work after
-the frame is 3% cheaper. This has to be measured again with the image, which changes the heap
-again, and traced if it stays.
+**How each stage grows with unused std code** (the whole path, eight copies of std.ui's chart
+section, 1,112 lines, added to `import std.ui` + `print(1)`): check +18.6 M, fold +27.5 M,
+rewrite +1.7 M, compile +22.5 M. An image of check and fold alone leaves the last two, ~12 M per
+556 lines, plus reading the image.
 
 ## Consequences
 
-- With the image, a small app's start becomes its own front end plus what it touches of std: the
-  stopwatch from 156.5 M to about 24 M plus the image read; the gallery from 456 M to about 321 M
-  plus the read. Adding code to std costs an app start only if the app's check, fold or run
-  reaches it.
-- ADR 0071's host requests and ADR 0075's environment work can land at no start-up cost once the
-  image exists.
-- Every change to `src/` that alters std's half needs the image remade (the gate says so), as a
-  parser change needs 0070's.
-- The prototype alone is not worth landing: run live, the split costs more than the whole path
-  (stopwatch +8.3%, gallery +2.8%), because it adds the bookkeeping of D1 and D2 and saves nothing.
+- An image of check and fold alone would take the stopwatch from 156.5 M to 60.1 M plus the image
+  read, and the gallery from 456.3 M to 347.0 M plus the read, with the program exactly the whole
+  path's; but unused std code would still cost ~12 M per 556 lines and more with the read. It is a
+  trade-off against the bar, and is not built.
+- Meeting the bar needs D3 in full: relocatable, lazily read compiled code. Until then ADR 0071's
+  host requests and ADR 0075's environment work still cost start-up.
+- D1 alone should not land: it costs 1–3% more than the whole path.
 
 ## Not done
 
-- **The image (D3, D4).** It needs codecs for the checker's `Type`s, the fold's values and
-  closures, the specialiser's state, bytecode chunks and their constants, and lazy hooks in the
-  checker (`fn_bodies`), the sandbox (globals), the specialiser (`FnDefs`), the VM (chunks) and
-  the walker and JIT (bodies). That is the bulk of the work, and it is where the start-up is won.
-- **`helix check`** (the CLI's whole-program path) still checks whole; it can take the split
-  when the image exists.
-- **The compiler's name lookups** (`Compiler::resolve`, `ufcs_fn_slot`) search the globals and
-  functions linearly; with std's tables read from an image they should be maps, which would also
-  speed up today's whole path.
-- **Per-event cost** is outside ±0.1% for the gallery (above), not yet traced.
+- **The image (D3, D4)**, in full: codecs for the checker's types, the fold's values and closures,
+  the specialiser's state and relocatable chunks; lazy readers in the checker, the sandbox, the
+  specialiser, the fold's pending statements, the VM and the JIT.
+- **`helix check`** checks whole.
+- **The compiler's name lookups** (`Compiler::resolve`, `ufcs_fn_slot`) search linearly; a separate
+  change.
 
 ## Rejected
 
@@ -259,7 +214,7 @@ again, and traced if it stays.
   app, and `serve_asking` is a branch of `app`), so an app reaches them whether it makes requests
   or not; the gallery reaches most of std.
   It would also move the fold's budget: dropping std statements changes what the app's statements
-  find left, unless std's spend is replayed as a constant — which is D2's bookkeeping, without D2's
+  find left, unless std's spend is replayed as a constant — the withdrawn first D2's bookkeeping, without its
   guarantee.
 - **A budget per module** (ADR 0070's own suggestion). It makes std's half app-independent, but it
   changes the app's fold in every program where std's statements and the app's together now

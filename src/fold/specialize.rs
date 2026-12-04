@@ -271,35 +271,6 @@ struct MemoEntry {
     cut: bool,
 }
 
-/// Where a [`Specializer`] was (ADR 0076).
-pub(crate) struct Mark {
-    memo: HashSet<(String, Vec<Binding>)>,
-    devirt: HashSet<(String, String)>,
-    devirt_by_closure: HashSet<usize>,
-    bound: HashSet<String>,
-    globals: HashSet<String>,
-    total: usize,
-    nodes: usize,
-}
-
-/// A memo key: the function and what its call site knows.
-type MemoKey = (String, Vec<Binding>);
-/// A devirtualized closure, kept alive while its address is a key, and its function.
-type ByClosure = (Rc<FuncVal>, Option<String>);
-/// A record's closure-valued fields.
-type BoundFields = Vec<(String, Rc<FuncVal>)>;
-
-/// What a [`Specializer`] learnt since a [`Mark`] (ADR 0076).
-pub(crate) struct Learnt {
-    memo: Vec<(MemoKey, MemoEntry)>,
-    devirt: Vec<((String, String), Option<String>)>,
-    devirt_by_closure: Vec<(usize, ByClosure)>,
-    bound: Vec<(String, BoundFields)>,
-    globals: Vec<String>,
-    total: usize,
-    nodes: usize,
-}
-
 pub(crate) struct Specializer {
     types: TypeMap,
     funcs: HashMap<String, FnDef>,
@@ -420,61 +391,6 @@ impl Specializer {
                     },
                 );
             }
-        }
-    }
-
-    /// Take back what has been learnt since `before` was taken, leaving the specializer as
-    /// it was then — but for the clone numbering, which goes on, so no name is made twice
-    /// (ADR 0076: the app's walk does not see what std's clones taught the specializer, as
-    /// it did not when they were folded after it).
-    pub(crate) fn take_since(&mut self, before: &Mark) -> Learnt {
-        let memo: Vec<_> = self.memo.keys().filter(|k| !before.memo.contains(*k)).cloned().collect();
-        let memo = memo.into_iter().map(|k| { let v = self.memo.remove(&k).unwrap(); (k, v) }).collect();
-        let devirt: Vec<_> = self.devirt.keys().filter(|k| !before.devirt.contains(*k)).cloned().collect();
-        let devirt = devirt.into_iter().map(|k| { let v = self.devirt.remove(&k).unwrap(); (k, v) }).collect();
-        let by: Vec<usize> = self.devirt_by_closure.keys().filter(|k| !before.devirt_by_closure.contains(*k)).copied().collect();
-        let devirt_by_closure = by.into_iter().map(|k| { let v = self.devirt_by_closure.remove(&k).unwrap(); (k, v) }).collect();
-        let bound: Vec<String> = self.bound.keys().filter(|k| !before.bound.contains(*k)).cloned().collect();
-        let bound = bound.into_iter().map(|k| { let v = self.bound.remove(&k).unwrap(); (k, v) }).collect();
-        let globals: Vec<String> = self.globals.iter().filter(|g| !before.globals.contains(*g)).cloned().collect();
-        for g in &globals {
-            self.globals.remove(g);
-        }
-        let learnt = Learnt { memo, devirt, devirt_by_closure, bound, globals, total: self.total - before.total, nodes: self.nodes - before.nodes };
-        self.total = before.total;
-        self.nodes = before.nodes;
-        learnt
-    }
-
-    /// What [`Specializer::take_since`] took, given back: an entry learnt meanwhile is kept.
-    pub(crate) fn give_back(&mut self, l: Learnt) {
-        for (k, v) in l.memo {
-            self.memo.entry(k).or_insert(v);
-        }
-        for (k, v) in l.devirt {
-            self.devirt.entry(k).or_insert(v);
-        }
-        for (k, v) in l.devirt_by_closure {
-            self.devirt_by_closure.entry(k).or_insert(v);
-        }
-        for (k, v) in l.bound {
-            self.bound.entry(k).or_insert(v);
-        }
-        self.globals.extend(l.globals);
-        self.total += l.total;
-        self.nodes += l.nodes;
-    }
-
-    /// Where the specializer is, for [`Specializer::take_since`].
-    pub(crate) fn mark(&self) -> Mark {
-        Mark {
-            memo: self.memo.keys().cloned().collect(),
-            devirt: self.devirt.keys().cloned().collect(),
-            devirt_by_closure: self.devirt_by_closure.keys().copied().collect(),
-            bound: self.bound.keys().cloned().collect(),
-            globals: self.globals.clone(),
-            total: self.total,
-            nodes: self.nodes,
         }
     }
 

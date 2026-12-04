@@ -68,13 +68,12 @@ The embedded path, measured with `bench/embed` (callgrind instructions; bench/em
 section 9 has every before/after). Nothing a program computes or a renderer receives changes:
 the frames are the same bytes.
 
-- **std's front end split from the app's (ADR 0076, a prototype that should not ship alone).**
-  A program whose first module is compiled-in std has std's check, fold, receiver rewrite and
-  compile run first, on their own, and the app's continue from the state they left; std's clones
-  are folded with std and their effect on the shared fold budget is applied where it used to
-  happen, so the app's own code folds as before. It is the half an image of std's front end would
-  replace (the stopwatch's app half is 28 M of 156.5 M instructions); run live it costs +8.3% on the
-  stopwatch and +2.8% on the gallery. `HELIX_STD_WHOLE=1` runs the front end whole, for an A/B.
+- **std's check and fold split from the app's (ADR 0076; should not ship alone).** A program
+  whose first module is compiled-in std has std's statements checked and folded first, on their
+  own; the clones they make wait, and fold after the app's statements, where a whole program's
+  fold folds them. The program the engines run is the whole path's, fold and bytecode alike. It is
+  the half an image of std's front end would replace (100 M of the stopwatch's 156.5 M); run
+  live it costs 1–3% more. `HELIX_STD_WHOLE=1` runs the front end whole, for an A/B.
 
 - **A view tree is read once per round, not three times.** `view_diff` and `view_classes` read a
   tree into nodes through a cache of the last two trees, keyed by the tree's identity and holding

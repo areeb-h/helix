@@ -438,41 +438,6 @@ pub(crate) struct Folder {
     hoisted: Vec<(usize, Vec<Stmt>)>,
     made: Vec<String>,
     dumping: bool,
-    /// What folding the first module's clones did, held back from the next module's own
-    /// statements and applied after them (ADR 0076; see [`Clones`]).
-    deferred: Option<Deferred>,
-}
-
-/// The fold's state where a module's clones begin, to be restored after them (ADR 0076).
-struct Before {
-    fuel: u64,
-    futile: HashSet<String>,
-    pending: HashMap<String, usize>,
-    mark: specialize::Mark,
-}
-
-/// How [`Folder::fold_from`] orders a module's clones against the module after it.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Clones {
-    /// As made, after the statements: a whole program's fold.
-    Inline,
-    /// The first module's, folded now, but what folding them did to the fold's state —
-    /// the budget spent, the callees found futile, the bindings evaluated, what the
-    /// specializer learnt — is taken back and held for after the next module's statements,
-    /// where a whole program's fold meets them (ADR 0076).
-    Deferred,
-    /// The next module's: its statements see the state the first module's statements
-    /// left, and the held-back effects of its clones are applied before its own clones.
-    AfterDeferred,
-}
-
-/// The effects of folding the first module's clones (see [`Clones::Deferred`]).
-struct Deferred {
-    fuel: u64,
-    futile: Vec<String>,
-    held: Vec<(String, Value)>,
-    tried: Vec<String>,
-    learnt: specialize::Learnt,
 }
 
 impl Folder {
@@ -488,7 +453,6 @@ impl Folder {
             hoisted: Vec::new(),
             made: Vec::new(),
             dumping: crate::launch::var_os("HELIX_FOLD_DUMP").is_some(),
-            deferred: None,
         }
     }
 
@@ -499,34 +463,27 @@ impl Folder {
         self.sb.add_module(&stmts[from..], &mut self.sp);
     }
 
-    /// The checker's types as the fold has kept them so far.
-    pub(crate) fn types(&mut self) -> &mut TypeMap {
-        self.sp.types()
-    }
-
     /// Fold every foldable call in `stmts[from..]`, in program order, with the clones it
     /// makes appended and folded when the walk reaches them. `Err` is a raise the program
     /// would meet unconditionally at the top level.
     pub(crate) fn fold_from(&mut self, stmts: &mut Vec<Stmt>, from: usize) -> Result<(), HelixError> {
-        self.fold_module(stmts, from, Clones::Inline)
+        self.fold_walk(stmts, from, usize::MAX)
     }
 
-    /// [`Folder::fold_from`], with the module's clones ordered by `clones`.
-    pub(crate) fn fold_module(&mut self, stmts: &mut Vec<Stmt>, from: usize, clones: Clones) -> Result<(), HelixError> {
-        let statements_end = stmts.len();
-        let mut before: Option<Before> = None;
+    /// Fold `stmts[from..]`'s own statements and none of the clones they make: those are
+    /// taken out of the program and returned, unfolded, to be put back where a whole
+    /// program's fold would reach them — after the next module's statements (ADR 0076).
+    pub(crate) fn fold_statements(&mut self, stmts: &mut Vec<Stmt>, from: usize) -> Result<Vec<Stmt>, HelixError> {
+        let end = stmts.len();
+        self.fold_walk(stmts, from, end)?;
+        Ok(take_tail(stmts, self.sp.types(), end))
+    }
+
+    /// The walk of [`Folder::fold_from`], stopping at `stop`.
+    fn fold_walk(&mut self, stmts: &mut Vec<Stmt>, from: usize, stop: usize) -> Result<(), HelixError> {
         let mut i = from;
         // Clones are appended as they are made and folded when the walk reaches them.
-        while i < stmts.len() {
-            if i == statements_end {
-                match clones {
-                    Clones::Inline => {}
-                    Clones::Deferred => {
-                        before = Some(Before { fuel: self.sb.program_fuel, futile: self.sb.futile.clone(), pending: self.sb.pending.clone(), mark: self.sp.mark() });
-                    }
-                    Clones::AfterDeferred => self.apply_deferred(),
-                }
-            }
+        while i < stmts.len() && i < stop {
             let (sb, sp) = (&mut self.sb, &mut self.sp);
             {
                 // The statements before this one are where a name the sandbox is asked for is
@@ -559,60 +516,13 @@ impl Folder {
             }
             i += 1;
         }
-        if clones == Clones::AfterDeferred && statements_end == stmts.len() {
-            self.apply_deferred();
-        }
-        if let Some(Before { fuel, futile, pending, mark }) = before {
-            self.take_back(fuel, futile, pending, mark);
-        }
+        // At the program's start, as a whole program's fold puts them: the later walk's after
+        // the earlier's, in the order they were made.
         let hoisted = self.sp.take_hoisted();
         if !hoisted.is_empty() {
-            self.hoisted.push((from, hoisted));
+            self.hoisted.push((0, hoisted));
         }
         Ok(())
-    }
-
-    /// Take back what folding the clones did since the state `fuel`, `futile`, `pending`,
-    /// `mark` (see [`Clones::Deferred`]).
-    fn take_back(&mut self, fuel: u64, futile: HashSet<String>, pending: HashMap<String, usize>, mark: specialize::Mark) {
-        let spent = fuel - self.sb.program_fuel;
-        self.sb.program_fuel = fuel;
-        let added: Vec<String> = self.sb.futile.iter().filter(|l| !futile.contains(*l)).cloned().collect();
-        self.sb.futile = futile;
-        let mut held = Vec::new();
-        let mut tried = Vec::new();
-        for (name, idx) in &pending {
-            if !self.sb.pending.contains_key(name) {
-                if let Some(v) = self.sb.interp.global_value(name).cloned() {
-                    self.sb.interp.forget_global(name);
-                    held.push((name.clone(), v));
-                } else {
-                    tried.push(name.clone());
-                }
-                self.sb.pending.insert(name.clone(), *idx);
-            }
-        }
-        // In a fixed order, so the application below is too.
-        held.sort_by(|a, b| a.0.cmp(&b.0));
-        tried.sort();
-        let learnt = self.sp.take_since(&mark);
-        self.deferred = Some(Deferred { fuel: spent, futile: added, held, tried, learnt });
-    }
-
-    /// Apply what [`Folder::take_back`] held back, once (see [`Clones::AfterDeferred`]).
-    fn apply_deferred(&mut self) {
-        let Some(d) = self.deferred.take() else { return };
-        self.sb.program_fuel = self.sb.program_fuel.saturating_sub(d.fuel);
-        self.sb.futile.extend(d.futile);
-        for (name, v) in d.held {
-            if self.sb.pending.remove(&name).is_some() {
-                self.sb.hold(name, v);
-            }
-        }
-        for name in d.tried {
-            self.sb.pending.remove(&name);
-        }
-        self.sp.give_back(d.learnt);
     }
 
     /// Put each module's hoisted captures first in that module: every statement that may
@@ -722,6 +632,18 @@ fn move_stmts(stmts: &mut Vec<Stmt>, types: &mut TypeMap, f: impl FnOnce(&mut Ve
             types.insert(p, t);
         }
     }
+}
+
+/// Split `stmts[at..]` off, carrying the checker's types of their roots (see [`move_stmts`]).
+fn take_tail(stmts: &mut Vec<Stmt>, types: &mut TypeMap, at: usize) -> Vec<Stmt> {
+    let saved: Vec<Option<crate::types::Type>> = stmts[at..].iter().map(|s| root_of(s).and_then(|p| types.remove(&p))).collect();
+    let tail = stmts.split_off(at);
+    for (s, t) in tail.iter().zip(saved) {
+        if let (Some(p), Some(t)) = (root_of(s), t) {
+            types.insert(p, t);
+        }
+    }
+    tail
 }
 
 /// Fold inside `e` (children first), then `e` itself where it is a candidate, then

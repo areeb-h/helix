@@ -515,202 +515,139 @@ pub(crate) fn take_heads_for(body: &Expr, p: &str) -> Vec<String> {
 /// to compile without a prior type-check (tests/fuzzers), where such methods route by
 /// runtime receiver type instead.
 pub fn compile_with_types(program: &[Stmt], types: Option<crate::types::TypeMap>) -> R<Program> {
-    let mut p = Compiling::begin(program, types)?;
-    p.compile_from(program, 0)?;
-    p.finish(program)
-}
-
-/// A compile in progress, a module at a time (ADR 0076): the compiler and the top level's
-/// chunk. [`compile_with_types`] compiles a whole program with one; a program whose first
-/// module is compiled-in std compiles that module with one, keeps it, and goes on with the
-/// app's statements.
-pub(crate) struct Compiling {
-    c: Compiler,
-    main: Builder,
-    /// What the analyses found of the first module, when it was compiled on its own and a
-    /// later module is to start from it (ADR 0076).
-    first: Option<(crate::jit::JitFacts, MemoFacts, usize)>,
-}
-
-impl Compiling {
-    /// A compiler for `program`, its analyses taken over it (a later module adds to them).
-    pub(crate) fn begin(program: &[Stmt], types: Option<crate::types::TypeMap>) -> R<Compiling> {
-        let c = Compiler {
-            // Seeded from `interp::SEEDED_CONSTANTS`, the ONE list, so the compiler
-            // cannot know a different set of constants than the tree-walker does. When
-            // these were two hand-written lists, `nan` was added to one of them and
-            // `helix check` then passed a program `helix run` rejected.
-            globals: crate::interp::seeded_names().map(Into::into).collect(),
-            global_mut: crate::interp::seeded_names().map(|_| false).collect(),
-            global_init: crate::interp::SEEDED_CONSTANTS
-                .iter()
-                .map(|(_, v, _)| Value::Float(*v))
-                .chain(std::iter::once(Value::PyObject(std::rc::Rc::new(
-                    crate::python::PyHandle::namespace(),
-                ))))
-                .collect(),
-            func_names: vec!["<main>".into()],
-            func_arity: vec![0], // main takes no params
-            funcs: vec![None], // slot 0 reserved for main
-            builtins: Vec::new(),
-            reduce_loops: Vec::new(),
-            map_kernels: Vec::new(),
-            filter_kernels: Vec::new(),
-            search_kernels: Vec::new(),
-            fused_kernels: Vec::new(),
-            scan_loops: Vec::new(),
-            no_fuse: false,
-            body_depth: 0,
-            jit_fns: std::rc::Rc::new(crate::jit::int_eligible_fns(program)),
-            user_fns: std::rc::Rc::new(std::iter::once("<main>".to_string()).collect()),
-            mixed_sigs: crate::jit::mixed_fn_sigs(program),
-            types,
-            take_heads: Vec::new(),
-        };
-        Ok(Compiling { c, main: Builder::new(), first: None })
-    }
-
-    /// [`Compiling::begin`] for a program's first module, compiled on its own, with what
-    /// its analyses found kept for the modules after it (ADR 0076).
-    pub(crate) fn begin_first(program: &[Stmt], types: Option<crate::types::TypeMap>) -> R<Compiling> {
-        let mut p = Compiling::begin(program, types)?;
-        p.first = Some((crate::jit::JitFacts::of(program), MemoFacts::of(program), program.len()));
-        Ok(p)
-    }
-
-    /// Reserve `program[from..]`'s functions and compile its statements onto the top level.
-    /// `program` is the whole program so far, for the analyses a later module adds to.
-    pub(crate) fn compile_from(&mut self, program: &[Stmt], from: usize) -> R<()> {
-        let c = &mut self.c;
-        if from > 0 {
-            let more = match &self.first {
-                Some((facts, _, k)) if *k == from => facts.with(&program[from..]),
-                _ => None,
-            };
-            match more {
-                Some((ints, mixed)) => {
-                    c.jit_fns = std::rc::Rc::new(ints);
-                    c.mixed_sigs = mixed;
-                }
-                None => {
-                    self.first = None;
-                    c.jit_fns = std::rc::Rc::new(crate::jit::int_eligible_fns(program));
-                    c.mixed_sigs = crate::jit::mixed_fn_sigs(program);
-                }
-            }
-        }
-        // PASS ONE: reserve a function-table slot for every top-level `fn`, before compiling any
-        // body. `compile_func` already reserved its OWN index before compiling its own body, so
-        // that a recursive self-call could resolve; this is the same trick widened to peers, and
-        // it is what makes mutual recursion compile:
-        //
-        //     fn even(n) = if n == 0 then true else odd(n - 1)
-        //     fn odd(n)  = if n == 0 then false else even(n - 1)
-        //
-        // Without it, `odd` had no index when `even`'s body was compiled, so the call lowered to
-        // a raise — while the TREE-WALKER ran the same program fine, because it resolves names at
-        // call time. Two engines disagreeing about whether a program exists is the worst shape of
-        // divergence this project can have, and it was hidden behind a front-end error that fired
-        // first.
-        //
-        // Only the first `fn` of a given name reserves; a later one appends its own slot when
-        // `compile_func` finds no free reservation, which preserves today's duplicate-definition
-        // behaviour exactly.
-        //
-        // A name that SHADOWS A BUILTIN never reserves. Reserving it would make the shadow
-        // retroactive — the walker resolves such a name at call time, so every call above the
-        // definition reaches the builtin and only calls below reach the user's function:
-        //
-        //     print(round(1.4))     # 1  -- the builtin
-        //     fn round(x) = 99
-        //     print(round(1.4))     # 99 -- the user's
-        //
-        // `tests/corpus/j14_rounders_and_int_mixed.helix` is exactly this program (it calls the
-        // builtin `round` twenty times, then defines `fn round(x) = 99` at line 55) and it
-        // caught the retroactive reading: `[99, 99, 99, 99]` where the walker says `[1, 2, 3, 4]`.
-        // Order-blind reservation cannot express "builtin until here, user's after", so a
-        // shadowing name keeps the source-order path it has always had. The exclusion costs only
-        // mutual recursion BETWEEN TWO BUILTIN NAMES, which resolves to the builtins anyway.
-        for stmt in &program[from..] {
-            if let Stmt::Func { name, params, .. } = stmt
-                && !c.func_names.iter().any(|n| n == name)
-            {
-                c.push_func_name(name);
-                c.func_arity.push(params.len() as u32);
-                c.funcs.push(None);
-            }
-        }
-
-        for stmt in &program[from..] {
-            c.compile_stmt(&mut self.main, stmt)?;
-        }
-        Ok(())
-    }
-
-    /// Replace the checker's types: a later module's, for its nodes.
-    pub(crate) fn set_types(&mut self, types: crate::types::TypeMap) {
-        self.c.types = Some(types);
-    }
-
-    /// The program compiled so far.
-    pub(crate) fn finish(self, program: &[Stmt]) -> R<Program> {
-        let Compiling { mut c, main, first } = self;
-        let main_chunk = Chunk {
-            code: main.code,
-            consts: main.consts,
-            pos: main.pos,
-            n_params: 0,
-            n_locals: main.max_slot,
-            defaults: Vec::new(),
-        };
-        c.funcs[0] = Some(main_chunk);
-
-        // A slot reserved by PASS ONE stays empty when the definition statement was *rejected*
-        // rather than compiled: `fn inf(x) = ...` over the seeded immutable `inf`, or over a
-        // user global bound earlier in the file. That arm emits a raise at the definition point
-        // and returns without a body, and PASS ONE cannot predict it — a user global only enters
-        // `globals` as compilation reaches its binding, so the collision is not knowable before
-        // the walk. The slot must still hold a chunk, because indices are baked into every
-        // emitted `Call`; it just has to be one that cannot answer.
-        // The set the kernel analyses ask is exactly the names in `func_names`, which only
-        // `push_func_name` appends to; every program a unit test compiles checks that it is.
-        #[cfg(test)]
-        assert_eq!(
-            *c.user_fns,
-            c.func_names.iter().cloned().collect::<std::collections::HashSet<_>>(),
-            "`user_fns` drifted from `func_names`"
-        );
-        let funcs: Vec<Chunk> = (0..c.funcs.len())
-            .map(|i| match c.funcs[i].take() {
-                Some(chunk) => chunk,
-                None => rejected_fn_chunk(&c.func_names[i], c.func_arity[i]),
-            })
-            .collect();
-        let memo_set = match &first {
-            Some((_, facts, k)) => facts.with(&program[*k..]),
-            None => memoizable_fns(program),
-        };
-        let memoizable: Vec<bool> = c
-            .func_names
+    let mut c = Compiler {
+        // Seeded from `interp::SEEDED_CONSTANTS`, the ONE list, so the compiler
+        // cannot know a different set of constants than the tree-walker does. When
+        // these were two hand-written lists, `nan` was added to one of them and
+        // `helix check` then passed a program `helix run` rejected.
+        globals: crate::interp::seeded_names().map(Into::into).collect(),
+        global_mut: crate::interp::seeded_names().map(|_| false).collect(),
+        global_init: crate::interp::SEEDED_CONSTANTS
             .iter()
-            .map(|n| memo_set.contains(n.as_str()))
-            .collect();
-        Ok(Program {
-            funcs,
-            func_names: c.func_names,
-            builtins: c.builtins,
-            global_init: c.global_init,
-            memoizable,
-            reduce_loops: c.reduce_loops,
-            map_kernels: c.map_kernels,
-            filter_kernels: c.filter_kernels,
-            search_kernels: c.search_kernels,
-            fused_kernels: c.fused_kernels,
-            scan_loops: c.scan_loops,
-            global_names: std::rc::Rc::new(c.globals),
-        })
+            .map(|(_, v, _)| Value::Float(*v))
+            .chain(std::iter::once(Value::PyObject(std::rc::Rc::new(
+                crate::python::PyHandle::namespace(),
+            ))))
+            .collect(),
+        func_names: vec!["<main>".into()],
+        func_arity: vec![0], // main takes no params
+        funcs: vec![None], // slot 0 reserved for main
+        builtins: Vec::new(),
+        reduce_loops: Vec::new(),
+        map_kernels: Vec::new(),
+        filter_kernels: Vec::new(),
+        search_kernels: Vec::new(),
+        fused_kernels: Vec::new(),
+        scan_loops: Vec::new(),
+        no_fuse: false,
+        body_depth: 0,
+        jit_fns: std::rc::Rc::new(crate::jit::int_eligible_fns(program)),
+        user_fns: std::rc::Rc::new(std::iter::once("<main>".to_string()).collect()),
+        mixed_sigs: crate::jit::mixed_fn_sigs(program),
+        types,
+        take_heads: Vec::new(),
+    };
+
+    // PASS ONE: reserve a function-table slot for every top-level `fn`, before compiling any
+    // body. `compile_func` already reserved its OWN index before compiling its own body, so
+    // that a recursive self-call could resolve; this is the same trick widened to peers, and
+    // it is what makes mutual recursion compile:
+    //
+    //     fn even(n) = if n == 0 then true else odd(n - 1)
+    //     fn odd(n)  = if n == 0 then false else even(n - 1)
+    //
+    // Without it, `odd` had no index when `even`'s body was compiled, so the call lowered to
+    // a raise — while the TREE-WALKER ran the same program fine, because it resolves names at
+    // call time. Two engines disagreeing about whether a program exists is the worst shape of
+    // divergence this project can have, and it was hidden behind a front-end error that fired
+    // first.
+    //
+    // Only the first `fn` of a given name reserves; a later one appends its own slot when
+    // `compile_func` finds no free reservation, which preserves today's duplicate-definition
+    // behaviour exactly.
+    //
+    // A name that SHADOWS A BUILTIN never reserves. Reserving it would make the shadow
+    // retroactive — the walker resolves such a name at call time, so every call above the
+    // definition reaches the builtin and only calls below reach the user's function:
+    //
+    //     print(round(1.4))     # 1  -- the builtin
+    //     fn round(x) = 99
+    //     print(round(1.4))     # 99 -- the user's
+    //
+    // `tests/corpus/j14_rounders_and_int_mixed.helix` is exactly this program (it calls the
+    // builtin `round` twenty times, then defines `fn round(x) = 99` at line 55) and it
+    // caught the retroactive reading: `[99, 99, 99, 99]` where the walker says `[1, 2, 3, 4]`.
+    // Order-blind reservation cannot express "builtin until here, user's after", so a
+    // shadowing name keeps the source-order path it has always had. The exclusion costs only
+    // mutual recursion BETWEEN TWO BUILTIN NAMES, which resolves to the builtins anyway.
+    for stmt in program {
+        if let Stmt::Func { name, params, .. } = stmt
+            && !c.func_names.iter().any(|n| n == name)
+        {
+            c.push_func_name(name);
+            c.func_arity.push(params.len() as u32);
+            c.funcs.push(None);
+        }
     }
+
+    let mut main = Builder::new();
+    for stmt in program {
+        c.compile_stmt(&mut main, stmt)?;
+    }
+
+    let main_chunk = Chunk {
+        code: main.code,
+        consts: main.consts,
+        pos: main.pos,
+        n_params: 0,
+        n_locals: main.max_slot,
+        defaults: Vec::new(),
+    };
+    c.funcs[0] = Some(main_chunk);
+
+    // A slot reserved by PASS ONE stays empty when the definition statement was *rejected*
+    // rather than compiled: `fn inf(x) = ...` over the seeded immutable `inf`, or over a
+    // user global bound earlier in the file. That arm emits a raise at the definition point
+    // and returns without a body, and PASS ONE cannot predict it — a user global only enters
+    // `globals` as compilation reaches its binding, so the collision is not knowable before
+    // the walk. The slot must still hold a chunk, because indices are baked into every
+    // emitted `Call`; it just has to be one that cannot answer.
+    // The set the kernel analyses ask is exactly the names in `func_names`, which only
+    // `push_func_name` appends to; every program a unit test compiles checks that it is.
+    #[cfg(test)]
+    assert_eq!(
+        *c.user_fns,
+        c.func_names.iter().cloned().collect::<std::collections::HashSet<_>>(),
+        "`user_fns` drifted from `func_names`"
+    );
+    let funcs: Vec<Chunk> = (0..c.funcs.len())
+        .map(|i| match c.funcs[i].take() {
+            Some(chunk) => chunk,
+            None => rejected_fn_chunk(&c.func_names[i], c.func_arity[i]),
+        })
+        .collect();
+    let memo_set = memoizable_fns(program);
+    let memoizable: Vec<bool> = c
+        .func_names
+        .iter()
+        .map(|n| memo_set.contains(n.as_str()))
+        .collect();
+    Ok(Program {
+        funcs,
+        func_names: c.func_names,
+        builtins: c.builtins,
+        global_init: c.global_init,
+        memoizable,
+        reduce_loops: c.reduce_loops,
+        map_kernels: c.map_kernels,
+        filter_kernels: c.filter_kernels,
+        search_kernels: c.search_kernels,
+        fused_kernels: c.fused_kernels,
+        scan_loops: c.scan_loops,
+        global_names: std::rc::Rc::new(c.globals),
+    })
 }
+
 
 mod analysis;
 pub(crate) use analysis::*;
