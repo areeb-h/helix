@@ -1,0 +1,66 @@
+{
+  "scenario": 1,
+  "name": "Recreate the renderer, and restart the process, and come back to the same screen",
+  "app": "apps/notes.helix",
+  "device": {
+    "width": 360,
+    "height": 780,
+    "text_scale": 1.0,
+    "theme": "light"
+  },
+  "steps": [
+    {
+      "tap": {
+        "name": "New note"
+      }
+    },
+    {
+      "tap": {
+        "label": "Title"
+      }
+    },
+    {
+      "type": "Draft that must survive"
+    },
+    {
+      "recreate": true
+    },
+    {
+      "expect": {
+        "screen": "same",
+        "model": {
+          "screen": "edit",
+          "title": "Draft that must survive"
+        }
+      }
+    },
+    {
+      "restart": true
+    },
+    {
+      "expect": {
+        "screen": "same",
+        "model": {
+          "screen": "edit",
+          "title": "Draft that must survive"
+        }
+      }
+    },
+    {
+      "tap": {
+        "label": "Title"
+      }
+    },
+    {
+      "type": "!"
+    },
+    {
+      "expect": {
+        "value": "Draft that must survive!",
+        "model": {
+          "title": "Draft that must survive!"
+        }
+      }
+    }
+  ]
+}

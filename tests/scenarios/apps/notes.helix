@@ -1,0 +1,76 @@
+# Notes: the std.ui pattern behind "typing lost focus" (ADR 0077), as a small app the
+# compatibility suite drives. A list, an editor pushed over it, a message shown above a field
+# only while there is one, a count that changes on every key, and a theme switch.
+#
+#   helix run tests/scenarios/apps/notes.helix          (in a browser)
+#   helix run tests/scenarios/apps/notes.helix --replay (the session below, as HTML screens)
+import std.ui
+
+fn update(m, e) = match e.msg {
+  "title" => {...m, title: e.value ?? "", error: ""},
+  "body" => {...m, body: e.value ?? ""},
+  "tag" => {...m, tag: e.value ?? ""},
+  "save" => if m.title.trim() == "" then {...m, error: "Give the note a title"} else {...m,
+    notes: m.notes.concat([{id: "{m.next}", title: m.title.trim(), body: m.body, tag: m.tag}]),
+    next: m.next + 1, title: "", body: "", tag: "", screen: "list"},
+  "new" => {...m, screen: "edit"},
+  "open" => {...m, screen: "note", open: e.value ?? ""},
+  "back" => {...m, screen: "list", error: ""},
+  "dark" => {...m, dark: e.value ?? false},
+  "env" => {...m, env: e.value},
+  _ => m,
+}
+
+# The editor. The message above the title has no key and the title field no id: written the
+# way people write it. The hint between the fields appears with the first word of the body.
+fn editor(m) = <main class="mx-auto max-w-md space-y-3 p-4">
+  <ui.Toolbar label="Editor">
+    <ui.Button caption="Back" msg="back" variant="ghost" />
+    <span class="flex-1 font-semibold">New note</span>
+    <ui.Button caption="Save" msg="save" variant="primary" />
+  </ui.Toolbar>
+  {if m.error != "" then <p role="alert" class="text-danger">{m.error}</p>}
+  <input input="title" value={m.title} aria-label="Title" placeholder="Title" class="w-full rounded-control bg-surface-2 px-3 py-2" />
+  {if m.body != "" then <p class="text-muted">{m.body.count()} characters</p>}
+  <ui.Textarea id="body" label="Body" value={m.body} msg="body" rows={8} />
+  <ui.TextInput id="tag" label="Tag" value={m.tag} msg="tag" hint={if m.tag == "" then missing else "Notes with this tag are grouped"} />
+</main>
+
+fn list(m) = <main class="mx-auto max-w-md space-y-3 p-4">
+  <div class="flex items-center gap-2">
+    <h1 class="flex-1 text-xl font-semibold">Notes</h1>
+    <ui.Toggle id="dark" label="Dark" on={m.dark} msg="dark" />
+  </div>
+  {if m.notes.count() == 0 then <p class="text-muted">No notes yet.</p>}
+  <ul class="space-y-2">{m.notes.map(<li key={it.id}><ui.Button caption={it.title} msg="open" value={it.id} variant="ghost" /></li>)}</ul>
+  <ui.Button caption="New note" msg="new" variant="primary" />
+</main>
+
+fn note(m) = do {
+  n = m.notes.filter((x) => x.id == m.open).first() ?? {title: "", body: "", tag: ""}
+  <main class="mx-auto max-w-md space-y-3 p-4">
+    <ui.Button caption="Back" msg="back" variant="ghost" />
+    <h1 class="text-xl font-semibold">{n.title}</h1>
+    <p class="whitespace-pre-wrap">{n.body}</p>
+  </main>
+}
+
+fn view(m) = match m.screen { "edit" => editor(m), "note" => note(m), _ => list(m) }
+
+INIT = {notes: [], next: 1, title: "", body: "", tag: "", error: "", screen: "list", open: "", dark: false, env: missing}
+spec = {title: "Notes", init: INIT, update: update, view: view,
+  theme: (m) => if m.dark then "dark" else "light",
+  subscriptions: (m) => [ui.environment("env")]}
+
+SESSION = [
+  {msg: "new", value: missing},
+  {msg: "save", value: missing},
+  {msg: "title", value: "Milk"},
+  {msg: "body", value: "Two litres"},
+  {msg: "save", value: missing},
+  {msg: "open", value: "1"},
+  {msg: "back", value: missing},
+  {msg: "dark", value: true},
+]
+
+fn main(replay: Bool = false, port: Int = 8080) = if replay then ui.replay(spec, SESSION).map((h) => print(h)) else ui.app({...spec, port: port})

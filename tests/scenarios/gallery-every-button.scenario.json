@@ -1,0 +1,28 @@
+{
+  "scenario": 1,
+  "name": "Every button of the component gallery's first screen does something",
+  "app": "../../examples/apps/gallery.helix",
+  "device": {
+    "width": 412,
+    "height": 915,
+    "theme": "light"
+  },
+  "xfail": {
+    "web": "the gallery is wider than a 412 px phone: its header's actions do not wrap, and the Actions menu is past the right edge (ADR 0077 finding 5)"
+  },
+  "steps": [
+    {
+      "each": {
+        "role": "button"
+      },
+      "reset": true,
+      "then": [
+        {
+          "expect": {
+            "diagnostics": []
+          }
+        }
+      ]
+    }
+  ]
+}
