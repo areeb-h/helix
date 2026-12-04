@@ -1,8 +1,9 @@
 # ADR 0076 — std's front end, done once: start-up that does not grow with the standard library
 
-- **Status:** Proposed — the split of check and fold is built and proved exact
-  (`claude/std-compiled`); the image is designed here, not built, and as the bar stands it needs
-  std's compiled code relocated per app and read per function (D3)
+- **Status:** Superseded by the bundle milestone (start-up, milestone 5 of 6), 2026-12-04.
+  Proposed before that: the split of check and fold is built and proved exact
+  (`claude/std-compiled`, which does not land); the image was designed, not built. Its
+  measurements and the D1 cut analysis are kept for the bundle work.
 - **Date:** 2026-12-04
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -15,6 +16,27 @@
   - [ADR 0071](0071-host-requests.md): host requests, reverted at `12132fe` because their 500 lines
     of std.ui made every start 19.9% dearer; ADR 0075's environment work is held for +3.1%.
   - `bench/embed/RESULTS.md` §9.7 (this prototype, measured).
+
+## Superseded
+
+Milestone 5's definition of done is that launching a built app skips the source front end:
+verified compiled-bytecode bundles, with measured start-up and memory gains. A bundle skips the
+check, the fold and the compile for std and the app together, so an image of std's half (D3,
+and the check-and-fold image proposed as its first stage) would be superseded by it and is not
+built. What carries over to the bundle work:
+
+- **The cut (D1).** std's check and fold are a function of std's text, up to the clones they
+  make; those wait and fold after the app's statements. Split there, the program is exactly the
+  whole path's: the folded tree and the bytecode are identical over 30 std-importing programs.
+- **What the front end costs, by stage** (Context, and Measurements below): of the stopwatch's
+  156.5 M Ir to its first frame, 100.1 M falls before the cut; the rewrite and the compile after
+  it are 31.7 M. The gallery's own code is the largest part of its 461 M.
+- **What an image cannot hold without relocation (D3):** std's compiled code depends on the
+  app (its clones' slots, the app's hoisted captures). A bundle compiles both together, so it
+  does not meet this.
+
+std's text compiled in deflated and inflated only when read (ADR 0070's text, not this ADR's
+image) is a separate change on `claude/std-text-lazy`.
 
 ## Context
 
