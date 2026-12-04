@@ -1,0 +1,155 @@
+{
+  "scenario": 1,
+  "name": "Type a paragraph into every kind of field without losing focus or the caret",
+  "app": "apps/notes.helix",
+  "device": {
+    "width": 360,
+    "height": 780,
+    "text_scale": 1.0,
+    "theme": "light"
+  },
+  "xfail": "the diff compares unkeyed children by position: a message above a field that comes or goes rebuilds the field (ADR 0077 finding 1-2)",
+  "steps": [
+    {
+      "tap": {
+        "name": "New note"
+      }
+    },
+    {
+      "tap": {
+        "name": "Save"
+      }
+    },
+    {
+      "expect": {
+        "shows": "Give the note a title",
+        "model": {
+          "error": "Give the note a title"
+        }
+      }
+    },
+    {
+      "note": "the message above the title goes with the first key",
+      "tap": {
+        "label": "Title"
+      }
+    },
+    {
+      "type": "The quick brown fox jumps over the lazy dog. Typing a whole paragraph, with commas, full stops and \"quotes\", should never lose the caret."
+    },
+    {
+      "expect": {
+        "focused": {
+          "label": "Title"
+        },
+        "value": "The quick brown fox jumps over the lazy dog. Typing a whole paragraph, with commas, full stops and \"quotes\", should never lose the caret.",
+        "selection": [
+          137,
+          137
+        ],
+        "model": {
+          "title": "The quick brown fox jumps over the lazy dog. Typing a whole paragraph, with commas, full stops and \"quotes\", should never lose the caret.",
+          "error": ""
+        }
+      }
+    },
+    {
+      "note": "a count appears above the body with the first key",
+      "tap": {
+        "label": "Body"
+      }
+    },
+    {
+      "type": "The quick brown fox jumps over the lazy dog. Typing a whole paragraph, with commas, full stops and \"quotes\", should never lose the caret."
+    },
+    {
+      "expect": {
+        "focused": {
+          "label": "Body"
+        },
+        "value": "The quick brown fox jumps over the lazy dog. Typing a whole paragraph, with commas, full stops and \"quotes\", should never lose the caret.",
+        "selection": [
+          137,
+          137
+        ],
+        "model": {
+          "body": "The quick brown fox jumps over the lazy dog. Typing a whole paragraph, with commas, full stops and \"quotes\", should never lose the caret."
+        }
+      }
+    },
+    {
+      "key": "Enter"
+    },
+    {
+      "type": "The quick brown fox jumps over the lazy dog. Typing a whole paragraph, with commas, full stops and \"quotes\", should never lose the caret.",
+      "delay_ms": 5
+    },
+    {
+      "expect": {
+        "focused": {
+          "label": "Body"
+        },
+        "selection": [
+          275,
+          275
+        ],
+        "model": {
+          "body": "The quick brown fox jumps over the lazy dog. Typing a whole paragraph, with commas, full stops and \"quotes\", should never lose the caret.\nThe quick brown fox jumps over the lazy dog. Typing a whole paragraph, with commas, full stops and \"quotes\", should never lose the caret."
+        }
+      }
+    },
+    {
+      "select": [
+        4,
+        9
+      ]
+    },
+    {
+      "type": "slow"
+    },
+    {
+      "expect": {
+        "value": "The slow brown fox jumps over the lazy dog. Typing a whole paragraph, with commas, full stops and \"quotes\", should never lose the caret.\nThe quick brown fox jumps over the lazy dog. Typing a whole paragraph, with commas, full stops and \"quotes\", should never lose the caret.",
+        "selection": [
+          8,
+          8
+        ]
+      }
+    },
+    {
+      "tap": {
+        "label": "Tag"
+      }
+    },
+    {
+      "type": "errands"
+    },
+    {
+      "expect": {
+        "focused": {
+          "label": "Tag"
+        },
+        "value": "errands",
+        "selection": [
+          7,
+          7
+        ],
+        "model": {
+          "tag": "errands"
+        },
+        "shows": "Notes with this tag are grouped"
+      }
+    },
+    {
+      "key": "Backspace"
+    },
+    {
+      "expect": {
+        "value": "errand",
+        "model": {
+          "tag": "errand"
+        }
+      }
+    }
+  ]
+}

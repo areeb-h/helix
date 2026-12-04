@@ -1,0 +1,221 @@
+# ADR 0077 — The app compatibility suite: one set of scenarios, the runtime and every renderer
+
+- **Status:** Accepted — the format and the headless and web runners are implemented, with the
+  six scenarios; each fix lands with the scenario that failed without it (D4). The Android
+  runner is rust-mobile's. D5 items 3-5 are planned
+- **Date:** 2026-12-04
+- **Deciders:** Areeb + Claude (Helix and rust-mobile sessions)
+- **Related:**
+  - [ADR 0055](0055-apps.md) D6: a focused control owns its value; the app confirms with `acks`.
+  - [ADR 0063](0063-the-app-platform.md) D2 (the black box) and D5 (the UI is an API).
+  - [ADR 0069](0069-an-embeddable-runtime.md): `helix::embed`, `App::send`, `App::resend`,
+    `App::model`, `Config::restore`.
+  - [ADR 0072](0072-the-message-lint.md): the static half of "a message no arm handles".
+  - [docs/frames.md](../frames.md): the protocol every runner here reads.
+  - rust-mobile: `crates/native` (the Android renderer), `spike/android-shell`, the `device` job.
+
+## Context
+
+Milestone 2 of the mobile track is "reliable app development". People building real apps with
+Helix and rust-mobile hit invalid generated strings, layout problems, buttons that did nothing,
+crashes, and **typing that lost focus**. Some of these were the Android renderer's or the
+packaging's, not Helix's, but a person sees one product, and each repository's tests could only
+see its own half:
+
+- `ui.replay` and `helix replay` prove that `update` and `view` give the same screens on three
+  engines. They never type, never focus, never lay out, never rotate.
+- `tests/frames/check.rs` proves the frames are well formed and build the app's screen. It holds
+  no notion of *which* node is which, so a frame that rebuilds the field being typed into passes.
+- `mobile shot` and `tests/ui/gallery.cjs` drive Chromium, but fill a field in one call
+  (`fill`), which is not typing.
+- rust-mobile's `device` job taps through one app by label, and checks texts.
+
+Frame parity cannot establish focus, keyboard behaviour or layout. They need interaction tests:
+the same event sequences, typed and tapped as a person does, run against the runtime alone and
+against each renderer, with assertions about what a person sees.
+
+### What was found (2026-12-04), before anything here was built
+
+Typed with Playwright, one key at a time, into a std.ui app (`tests/scenarios/apps/notes.helix`)
+on Helix main `12132fe`:
+
+1. **Keystrokes lost.** A field without an `id` or `key`, under an element shown only while
+   something is true (`{if m.error != "" then <p>…</p>}`): the first key clears the error, the
+   paragraph goes, and the runtime's diff, which compares unkeyed children **by position**,
+   `replace`s every sibling after it — the field among them. The page script restores focus by
+   `data-key` or `id`, and this field has neither: focus went to `<body>` and **all 137 typed
+   characters were lost** (0 of 137 arrived). *Where:* Helix (the diff); the page script cannot
+   recover a node it cannot name.
+2. **Focus blinks.** The same with std.ui's `ui.text_input`/`ui.textarea`, which carry an `id`:
+   a hint appearing above them (`{if m.body != "" then <p>Unsaved</p>}`) replaced them, the page
+   script found the new node by `id` and focused it again. The text arrived, but each such frame
+   fired `focusout`/`focusin`: on a phone the soft keyboard closes and reopens, and an IME's
+   composition (the word being typed) is cut. *Where:* Helix (the diff).
+3. **The native renderer cannot restore at all.** `crates/native` keys every Android view by its
+   Blitz node id, and a `replace` makes new nodes: the `EditText` is destroyed and a new one made,
+   with the keyboard and the caret gone, whatever the node's `key` or `id`. *Where:* rust-mobile
+   (the renderer), made constant by 1-2.
+4. **The keyboard can hide the field.** With a field focused near the bottom, the viewport
+   shrunk as a soft keyboard shrinks it (360×640 → 360×340): the field stayed below the visible
+   area, before and after typing. A phone's browser scrolls it into view itself; the page script
+   and the native renderer do not, and the app is never told the keyboard is there (the
+   environment report has no keyboard inset). *Where:* the renderers; Helix (the environment).
+5. **The component gallery is wider than a phone.** Every button of its first screen, pressed
+   in Chromium at 412×915: its header's actions row (`.actions`, 564 px in a 364 px header)
+   does not wrap, the page grows to 588 px, and the Actions menu sits past the right edge where
+   a tap cannot reach it. *Where:* the example's layout (std.ui's toolbar does not wrap it).
+6. **The rm starter does not load on Helix main.** It uses `ui.request` and `ui.simulate` (host
+   requests, ADR 0071), which main reverted after `34c9929`; rust-mobile pins `34c9929`.
+   *Where:* the pin; a repin now costs rust-mobile its share sheet (see Consequences).
+
+## Decision
+
+### D1 — A scenario is data, one format for both repositories
+
+A scenario is a JSON file, `*.scenario.json`: what a person does, and what must then be true.
+
+```json
+{
+  "scenario": 1,
+  "name": "type a paragraph without losing focus",
+  "app": "apps/notes.helix",
+  "device": {"width": 360, "height": 780, "text_scale": 1.0, "theme": "light"},
+  "steps": [
+    {"tap": {"name": "New note"}},
+    {"tap": {"label": "Title"}},
+    {"type": "The quick brown fox jumps over the lazy dog."},
+    {"expect": {"focused": {"label": "Title"}, "value": "The quick brown fox jumps over the lazy dog.",
+                "selection": [44, 44], "model": {"title": "The quick brown fox jumps over the lazy dog."}}}
+  ]
+}
+```
+
+- **`app`** is relative to the scenario file; a runner may be given another (rust-mobile runs its
+  scenarios against the starter as `mobile new` makes it).
+- **`device`**: `width` and `height` in CSS pixels (dp), `text_scale` (1.0 is the platform's
+  default), `theme` (`light`/`dark`). Each is optional; a step `{"device": {...}}` changes them
+  mid-scenario (rotation is `{"device": {"width": 780, "height": 360}}`, or `{"rotate": true}`).
+- **Targets** name what a person sees, never a path: `{"name": "Save"}` (an accessible name: a
+  button's text, `aria-label`), `{"label": "Title"}` (a field by its label: `<label for>` or
+  `aria-label`), `{"role": "tab", "name": "Done"}`, `{"text": "Buy milk"}`, `{"key": "3"}`,
+  `{"id": "draft"}`. A target matches exactly one thing or the step fails, naming the candidates.
+- **Steps:** `tap`, `type` (one key at a time: `{"type": "...", "delay_ms": 0}`), `key` (`Enter`,
+  `Backspace`, `Escape`), `select` (`{"select": [0, 5]}`, the focused field's selection), `back`
+  (the system Back), `keyboard` (`{"keyboard": 300}`: a soft keyboard of that height opens; `0`
+  closes it), `device`, `rotate`, `recreate` (the renderer is made again while the app runs:
+  Android's activity recreation, a page reload), `restart` (the process ends and starts again
+  from the kept model: `App::model` then `Config::restore`), `wait` (ms), `each` (below), and
+  `expect`.
+- **Assertions** (`expect`): `model` (a record whose every given field, at any depth, must equal
+  the app's), `focused` (a target, or `null` for nothing), `value` (the focused field's text),
+  `selection` (`[start, end]` in UTF-16 units, as both platforms count), `visible` (a target, or
+  `"focused"`: its whole box inside the viewport less the keyboard), `shows` (a text on screen),
+  `hides` (one not on screen), `theme`, `screen` (`"same"`: the screen as before the last
+  `recreate` or `restart`), `changed` (whether the last press changed the model), and
+  `diagnostics` (what went wrong since the last `expect`: a rebuilt focused field, an `update`
+  or view that raised, a page error; and the runtime's notes, D5.5. `[]` means none; a text in
+  the list allows a note containing it). A focused field rebuilt under the person fails every
+  `expect`, whatever it asks.
+- **`each`** exercises every control of a kind on the current screen: `{"each": {"role":
+  "button"}, "then": [...steps], "reset": true}` taps each in turn (from the same state when
+  `reset`), runs `then` after each, and fails naming the control. Disabled controls, and those
+  under another layer, are not pressable and are not pressed. "Every button does something" is
+  `then: [{"expect": {"diagnostics": [], "changed": true}}]`; a screen where pressing the selected
+  option rightly changes nothing asks only for no diagnostics.
+
+A runner that cannot check an assertion says so and skips it (`skip: visible (headless)`); it
+never passes it silently. The format is versioned by `"scenario": 1`; a runner refuses a version,
+a step or an assertion it does not know, naming it.
+
+### D2 — Three runners
+
+| Runner | Where | What it is | What it can check |
+|---|---|---|---|
+| **headless** | Helix, `tests/scenarios.rs` | The app through `helix::embed`, with a mirror of the screen that gives every node an identity as a renderer does (a node keeps its identity through `attrs`, `text` and `move`; `replace` and `insert` make new ones) and plays the page script's part: it resolves targets, sends the events the page would send (with `seq`s, honouring `acks`), and holds the focused field's text and caret as the page does | model, focused (by identity: a rebuilt field is a lost focus), value, selection, shows/hides, theme, screen after `recreate` (`App::resend`) and `restart` (`App::model` + `Config::restore`), diagnostics. Not `visible` (no layout) |
+| **web** | Helix, `tests/scenarios/web.cjs` (rust-mobile vendors it) | `helix run` in Chromium with Playwright (`require('playwright')`, already installed where it runs; no other browser) | everything, `visible` included; `keyboard` shrinks the viewport by the keyboard's height, as Android's `adjustResize` does; `text_scale` scales the root font size; `recreate` reloads the page; `restart` restarts `helix run` (the model is kept by `--watch`'s handover, D5.4) |
+| **android** | rust-mobile, `spike/scenario.py` | The packaged app on the emulator (adb, `uiautomator dump`, `input text`), in the `device` job | focused, value, selection (from the dump), visible (bounds against the window less the IME), shows/hides, theme, `recreate` (`am` config change), `restart` (`am kill` in the background, relaunch); `model` through the session recording pulled after the run |
+
+The headless runner is the reference: a scenario that fails there fails on every renderer, so
+it runs in Helix's gate on every change; the web runner runs in Helix's CI and rust-mobile's
+`ui` job; the Android runner in rust-mobile's `device` job (an emulator needs KVM, which the
+development machines do not have).
+
+### D3 — The suite: six scenarios, run on the rm starter and a std.ui app
+
+1. **Type a paragraph** (137 characters, one key at a time, with and without a delay) into each
+   kind of field — a text input, a textarea, a field under a conditional element — and keep
+   focus, value and caret throughout.
+2. **The keyboard opens and the active field stays visible**, near the bottom of a screen.
+3. **Navigate away and back** (a pushed screen, a tab) without losing the draft or the screen.
+4. **Recreate the renderer, and restart the process**, and come back to the same screen and
+   model.
+5. **Every button** on each screen does something, with no diagnostic.
+6. **Narrow (320×568), large text (2.0), dark mode and rotation**: the field and the primary
+   action stay visible and usable.
+
+Helix runs them on `tests/scenarios/apps/notes.helix` (the std.ui pattern that lost keystrokes)
+and on `examples/apps/gallery.helix`; rust-mobile on `templates/app/app.helix`.
+
+### D4 — A failure is reproduced by a scenario before it is fixed
+
+Each fix lands in its own commit with the scenario that failed without it, and each runtime fix
+states its measured cost (`bench/embed/run.py startup` and `events`, callgrind, against main).
+
+### D5 — What the runtime owes the renderers
+
+1. **Stable identity across frames (done, this ADR).** A node is matched to the node it was by
+   its *slot*: where it was written in its parent's children. `{if c then <X/>}` and `{xs.map(…)}`
+   are each one slot, whether they hold nothing, one node or many, so a conditional element that
+   comes or goes is an `insert` or a `remove`, and the siblings after it are left alone — the
+   field among them, with its focus, caret, IME composition and Android view. This is React's
+   rule (a `false` child keeps its place). Children whose slots are each a single node keep
+   today's positional diff exactly, so their frames are byte for byte what they were; keyed
+   children (`data-key`, all unique) are matched by key as before. Nothing changes on the wire.
+2. **Focus and selection preserved (renderers, using 1).** A renderer that must rebuild the focused
+   node (its tag or key changed) moves focus, value and selection to the node with the same `key`
+   or `id`, as the page script does; rust-mobile's renderer does the same for its `EditText`.
+   The runtime does not carry focus in frames: focus is the person's, held by the renderer
+   (ADR 0055 D6), and identity is what lets the renderer hold it.
+3. **Insets and the keyboard (planned).** The environment report gains `keyboard` (the soft
+   keyboard's height in CSS px, `0` when closed) and `text_scale` (the platform's font scale), so
+   an app can lay out around the keyboard and the suite can assert on large text; renderers keep
+   the focused field visible when the keyboard opens (`visible: "focused"`). Additive fields of
+   the report: no new protocol version.
+4. **Lifecycle and restore (exists; planned additions).** `App::resend` and `Config::restore` are
+   the runtime's half and the suite holds them to "the same screen" (`screen: "same"`). Planned:
+   `ui.lifecycle(msg)` (foreground and background) beside `ui.environment(msg)`, and an initial
+   environment in `Config`, so the restored first frame already has the device's theme.
+5. **Event diagnostics (planned).** A runner, and `helix run` in development, hears when an event
+   names a message no arm of `update` handles (the event fell into `_ => m`, read from ADR 0072's
+   analysis of the arms, at no cost unless asked), when `update` raised (today only logged), and
+   when an event arrived for a node no longer on screen. These are notes on `Stream::Err` and in
+   the scenario's `diagnostics`; nothing in a release build.
+
+## Consequences
+
+- Both repositories test the product a person uses: an interaction that breaks in either half
+  breaks a scenario, and the scenario names the half (headless passes and Android fails: the
+  renderer).
+- The headless runner joins Helix's gate. It costs one embedded app per scenario, run one at a
+  time (one app per process, ADR 0069), a few seconds in all.
+- The slot diff changes the frames of apps whose conditional children come and go: fewer
+  operations (an `insert` instead of a `replace` of every later sibling). The stopwatch fixture
+  and every frame test are unchanged; the cost is in the commit that makes it.
+- rust-mobile pins `34c9929`, which has host requests and lacks this ADR's fixes. Taking them
+  means repinning to a main that, until host requests return, has no `ui.request` and
+  `ui.simulate`: the starter's share button and `checks()` would not load. So rust-mobile takes
+  the runners now (they need nothing new from Helix) and the runtime fixes when host requests are
+  back on main, or with a cherry-pick of D5.1 onto its pin.
+
+## Rejected
+
+- **Carrying focus and selection in frames.** The runtime would echo state the renderer already
+  holds, a round trip behind the person, and fight the keyboard; identity is enough.
+- **A smarter positional diff** (trim a common prefix and suffix by tag). It guesses: two `<p>`
+  siblings, one removed, align on the wrong one and rebuild the field after them. Slots are what
+  the program wrote, so there is nothing to guess.
+- **Requiring a `key` on every field.** It would fix 1 only where people remember, and say
+  nothing to the person whose keystrokes vanished.
+- **Pixel screenshots as the assertion.** They catch layout changes but not focus, and they break
+  on every font hinting change; `visible` and `focused` say what matters, and screenshots stay
+  what a person looks at (`mobile shot`).

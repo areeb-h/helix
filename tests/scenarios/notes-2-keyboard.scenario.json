@@ -1,0 +1,55 @@
+{
+  "scenario": 1,
+  "name": "The keyboard opens and the active field stays visible",
+  "app": "apps/notes.helix",
+  "device": {
+    "width": 360,
+    "height": 640,
+    "text_scale": 1.0,
+    "theme": "light"
+  },
+  "xfail": {
+    "web": "the page script does not keep the focused field in view when the keyboard shrinks the viewport (ADR 0077 finding 4)"
+  },
+  "steps": [
+    {
+      "tap": {
+        "name": "New note"
+      }
+    },
+    {
+      "tap": {
+        "label": "Tag"
+      }
+    },
+    {
+      "keyboard": 300
+    },
+    {
+      "expect": {
+        "focused": {
+          "label": "Tag"
+        },
+        "visible": "focused"
+      }
+    },
+    {
+      "type": "home"
+    },
+    {
+      "expect": {
+        "focused": {
+          "label": "Tag"
+        },
+        "visible": "focused",
+        "value": "home",
+        "model": {
+          "tag": "home"
+        }
+      }
+    },
+    {
+      "keyboard": 0
+    }
+  ]
+}
