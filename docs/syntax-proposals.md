@@ -17,9 +17,9 @@ Several come from building a real app this month (the rust-mobile calculator).
 | S5 | `try … else` | load-or-default boilerplate | parser (desugar) |
 | S6 | Trailing blocks for children | bracket-heavy UI code | parser, careful rule |
 | S7 | Exact decimal literals | `rational(1, 10)` for 0.1 | lexer, value |
-| S8 | Message lint | swallowed misspelt messages | `helix check` only |
+| S8 | Message lint — **built, [ADR 0072](adr/0072-the-message-lint.md)** | swallowed misspelt messages | `helix check` only |
 | S9 | `fn f(x) { … }` block bodies | `= do { … }` ceremony | parser (desugar) |
-| S10 | Small gaps: `t.0`, `..=`, `x in xs` | papercuts | parser |
+| S10 | Small gaps: `t.0`, `..=`, `x in xs` — **built, [ADR 0073](adr/0073-positions-inclusive-ranges-membership.md)** | papercuts | parser |
 | S11 | Destructuring in parameters | `fn area(r) = r.w * r.h` noise | parser (desugar) |
 | S12 | Generic annotations | `Array[Int]` unwritable | parser, checker |
 | S13-S22 | [The zero-cost tier](#further-the-zero-cost-tier) | checked, then erased | none at run time |
@@ -162,6 +162,9 @@ Not syntax: `helix check --lint` cross-references every message a view can send 
 view sends `kye`; `update` has no arm for it" and "`update` handles `clear`; nothing sends it".
 It works on today's string messages, so it can ship before S1.
 
+**Built (ADR 0072).** It follows a message through wrappers' bodies (`ui.button`, an app's own,
+`rm.button`) and reports only what it can prove; see the ADR for when it stays silent.
+
 ## S9. Block bodies
 
 ```helix
@@ -187,6 +190,10 @@ pair.0                                      # today: pair[0]
 1..=10                                      # today: 1..11
 x in xs                                     # today: xs.contains(x); `in` is already reserved
 ```
+
+**Built (ADR 0073)**, each written out by the parser (bytecode identical to the old spelling).
+`x not in xs` too; `not x in xs` is refused, `..=` is not a `match` pattern, and in a `let`
+value membership goes in parentheses.
 
 ## S11. Destructuring in parameters
 

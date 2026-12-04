@@ -81,6 +81,8 @@ pub enum Tok {
     Comma,
     Dot,
     DotDot,    // .. (range literal: `0..n`)
+    /// `..=` — the inclusive range literal (ADR 0073): `1..=10` is `range(1, 10 + 1)`.
+    DotDotEq,
     DotDotDot, // ... (record spread: `{ ...base, k: v }`)
     Colon,     // :
     Arrow,    // ->
@@ -162,6 +164,7 @@ impl Tok {
             Tok::Comma => "`,`".into(),
             Tok::Dot => "`.`".into(),
             Tok::DotDot => "`..`".into(),
+            Tok::DotDotEq => "`..=`".into(),
             Tok::DotDotDot => "`...`".into(),
             Tok::Colon => "`:`".into(),
             Tok::Arrow => "`->`".into(),

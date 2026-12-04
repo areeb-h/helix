@@ -1,0 +1,43 @@
+exit: 0
+--- stdout ---
+Ada
+37
+5
+30
+Ada is 36
+(36, "Ada")
+15
+1
+0
+[1, 4, 9, 16]
+[0, 1, 2, 3]
+true
+false
+true
+true
+true
+true
+true
+true
+true
+false
+true
+[1, 3]
+item
+collection
+true
+item
+collection
+true
+start
+end
+[1, 2]
+`a..=b` cannot include the largest Int, 9223372036854775807
+1
+true
+yes
+6
+success
+index 5 is out of bounds for length 2
+true
+--- stderr ---

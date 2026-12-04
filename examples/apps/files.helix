@@ -429,6 +429,8 @@ fn update(m, e) = match e.msg {
   "tree-select" => if in_tree(m.tree, "{e.value}") then go(m, "{e.value}".split("/")) else m,
   "tree-toggle" => if in_tree(m.tree, "{e.value}") then with_tree({...m, tree_open: toggled(m.tree_open, "{e.value}")}) else m,
   "side" => {...m, side: ui.resized(e.value, 160, 380, m.side)},
+  # The name field is read when the form is submitted, not as it is typed.
+  "noop" => m,
   _ => m,
 }
 

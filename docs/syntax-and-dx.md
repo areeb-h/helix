@@ -150,7 +150,9 @@ gap(3, open: -10)                          # override one parameter by name
 - **Status:** implemented as pure front-end sugar — `a..b` desugars to `range(a, b)` at parse
   time, so all three engines *and* the JIT range-fusion path handle it unchanged. Exclusive of
   the upper bound (matches `range`); binds looser than `+`/`-` (so `0..n+1` is `0..(n+1)`) and
-  does not chain. (`0..=n` inclusive form left for later if a need appears.)
+  does not chain. `0..=n`, the inclusive form, shipped 2026-12-03 (ADR 0073): `range(0, n + 1)`,
+  written by the parser the same way. It is not a `match` pattern, where `200..300` already
+  matches any number in the half-open interval.
 
 ---
 
@@ -318,6 +320,39 @@ Two rules matter and are easy to get wrong from another language's prior:
 
 If a user-level Result type with constructors is ever wanted, that is an ADR,
 not a convention — until then, `try`'s record is the shape.
+
+## Small gaps: `t.0`, `a..=b`, `x in xs` (ADR 0073, shipped 2026-12-03)
+
+Three first guesses that did not parse, each now the program its old spelling is:
+
+```helix
+pair.0                 # pair[0]; t.1.0 is t[1][0]
+1..=10                 # range(1, 10 + 1)
+x in xs                # xs.contains(x): an element, a substring, a dict key
+x not in xs            # not xs.contains(x)
+```
+
+- **Why:** closeness of mapping (records already read `.name`; maths writes `1..=n` and `∈`)
+  and Stefik's word-over-symbol result: `x in xs` is a word where `xs.contains(x)` reverses the
+  sentence.
+- **How:** desugared at parse time, so the checker, the fold, the compiler and both run-time
+  engines see the old spelling; a test compares the bytecode of each pair. Every error is the
+  old spelling's (`t.5` is `t[5]`'s).
+- **Precedence:** `in` binds like `<` and does not chain (`x in xs and y` is
+  `(x in xs) and y`). `not x in xs` is refused — Helix's `not` binds tighter than any operator,
+  so it would test `not x` — and names `x not in xs`. Inside a `let` value an `in` still ends
+  the value: `let ok = (x in xs) in …`. `for x in xs` is still a loop.
+- **Cost:** three rules to learn, each one line, and one refusal (`not x in xs`) that Python
+  readers will meet once.
+
+## The message lint (ADR 0072, shipped 2026-12-03)
+
+Not syntax, but the cheapest defence against the cost of stringly messages until tagged unions
+(S1 in `syntax-proposals.md`): `helix check --lint` follows each message from where it is
+written (markup `click="…"`, a props record, `ui.every`, and through wrapper functions) to the
+prop that sends it, and holds the set against `update`'s `match e.msg`. "the view sends `lpa`,
+but `update` has no arm for it" and "`update` handles `clear`, but nothing sends it" — and
+silence whenever a message or an arm is only known at run time.
 
 ## Anti-proposals — what NOT to do (the evidence forbids it)
 

@@ -1,0 +1,73 @@
+# ADR 0073: `t.0`, `a..=b` and `x in xs`, each the program its old spelling is.
+
+# A position: `t.N` is `t[N]`, and `t.1.0` is two of them.
+pair = ("Ada", 36)
+nested = (1, (2, 3))
+print(pair.0)
+print(pair.1 + 1)
+print(nested.1.0 + nested.1.1)
+print([10, 20, 30].2)
+print("{pair.0} is {pair.1}")
+fn swap(p) = (p.1, p.0)
+print(swap(pair))
+
+# The inclusive range: `a..=b` is `range(a, b + 1)`, so a reversed one is empty, like `..`.
+print((1..=5).sum())
+print((3..=3).count())
+print((5..=1).count())
+fn squares(n) = (1..=n).map((x) => x * x)
+print(squares(4))
+n = 2
+print(0..=n + 1)
+
+# Membership: `x in xs` is `xs.contains(x)` — an element of an array, a substring of a
+# string, a key of a dict.
+xs = [1, 2, 3]
+print(2 in xs)
+print(4 in xs)
+print(4 not in xs)
+print("ell" in "hello")
+print("" in "hello")
+d = [("a", 1)].to_dict()
+print("a" in d)
+print("b" not in d)
+print(9 in 0..=9)
+print(2 in xs and 3 in xs)
+print(not (2 in xs))
+print(2 + 1 in xs)
+print(xs.filter((x) => x not in [2]))
+
+# The item is evaluated before the collection, as written.
+fn say(tag, v) = do {
+  print(tag)
+  v
+}
+print(say("item", 2) in say("collection", [1, 2]))
+print(say("item", 3) not in say("collection", [1, 2]))
+print(say("start", 1)..=say("end", 2))
+
+# `..=` cannot end at the largest Int: no Int comes after it.
+fn top() = 9223372036854775807
+print((try (1..=top()).count()).error)
+big = 9223372036854775806
+print((big..=big).count())
+
+# The other `in`s are as they were.
+print(let y = 4 in (y in [4]))
+print(let ok = (2 in xs) in if ok then "yes" else "no")
+mut total = 0
+for x in xs {
+  total += x
+}
+print(total)
+print(match 250 {
+  200..300 => "success",
+  _ => "other",
+})
+
+# An out-of-range position is the error `t[5]` gives (at the top level the checker says so
+# before anything runs, in the same words for both).
+fn fifth(t) = t.5
+fn fifth_indexed(t) = t[5]
+print((try fifth(pair)).error)
+print((try fifth(pair)).error == (try fifth_indexed(pair)).error)

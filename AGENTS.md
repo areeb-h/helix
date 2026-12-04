@@ -107,6 +107,12 @@ fn main(replay: Bool = false, port: Int = 8080) = if replay then ui.replay(spec,
   literally in `ui.el(tag, {…}, kids)`, `ui.with_props(node, {…})` or a `{tag, props, children}`
   record, with the fix markup gives (`aria`, `click: "save"`, `class`, `attrs: {href: …}`); a
   props record built at run time, or a spread's fields, is not checked.
+- **A misspelt message is swallowed by `_ => m`.** `helix check --lint` holds the messages the
+  view and the subscriptions send (through `ui.button`, your own wrappers and markup) against
+  `update`'s `match e.msg` arms: "the view sends `kye`, but `update` has no arm for it", and
+  "`update` handles `clear`, but nothing sends it". It says nothing when a message is computed
+  (from the model, or `"open:{id}"` against an arm it cannot match), so give a message you
+  mean to drop an arm of its own: `"noop" => m`.
 - **The cascade, and a design system's own look:** the page's CSS is `@layer hx-components,
   hx-utilities;`, then std.ui's tokens and components in `hx-components`, then the app's `style:`
   UNLAYERED (it beats both), and the utilities in `hx-utilities` (they beat components, whatever
