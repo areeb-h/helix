@@ -547,27 +547,30 @@ and with `HELIX_PATH` pointing at a byte-identical std (read from the image) and
 
 ### 9.7 Host requests, for an app that has none (ADR 0071 D9)
 
-ADR 0071 adds `requests:` to the loop: compared after a round that changed the model, for an
-app that has them. An app without them pays one flag per round (`asking`, read from the
-runtime's record) and, per event, the check for an answer's `{request}` body. Base: the roadmap
-branch at `bc2c2ea`; after: `claude/host-requests`. `run.py events` and `idle-ir`, both
-`embedbench` builds in one target directory, measured one after the other.
+ADR 0071 adds `requests:` to the loop. An app that has them runs `serve_asking`, the same round
+plus the requests; an app without them runs `serve`, which is byte for byte the function it was
+(and so are `step`, `frame`, `handle` and `guard`). Its one new instruction is in `route`: an
+event body is read for a host's answer only when the app has requests (`st.rt.asks`). Base: the
+roadmap branch at `bc2c2ea`; after: `claude/host-requests`. Both `embedbench` builds,
+measured INTERLEAVED — base, after, base, after, base, after — with `run.py events` (the
+stopwatch, 4 cycles of 4 events) and `run.py idle-ir` (the clock's tick rounds): the median of
+the three runs, and the base's own spread across them.
 
-| | before | after | change |
-|---|---:|---:|---:|
-| stopwatch `start`, send → on_frame (Ir) | 456,944 | 457,875 | +0.2% |
-| stopwatch `lap` | 490,442 | 492,138 | +0.3% |
-| stopwatch `stop` | 498,560 | 500,360 | +0.4% |
-| stopwatch `reset` | 427,179 | 429,371 | +0.5% |
-| stopwatch on_frame → wait | 37,070–40,043 | 37,485–40,284 | +0.6 to +1.1% |
-| gallery tab switch, send → on_frame | 33.35–33.49 M | 33.31–33.38 M | −0.1 to −0.3% |
-| gallery on_frame → wait | 1.506–1.510 M | 1.434–1.436 M | −4.8% |
-| clock tick, one round (median) | 352,199 | 354,814 | +0.7% |
-| frames (bytes) | 262 / 181 / 261 / 67 / 344 | the same | 0 |
+| | before (3 runs) | after (3 runs) | change | base spread |
+|---|---:|---:|---:|---:|
+| stopwatch `start`, send → on_frame (Ir) | 456,954 | 455,145 | −0.40% | 0.04% |
+| stopwatch `lap` | 490,575 | 490,198 | −0.08% | 0.03% |
+| stopwatch `stop` | 498,530 | 496,513 | −0.40% | 0.01% |
+| stopwatch `reset` | 427,807 | 425,685 | −0.50% | 0.02% |
+| stopwatch on_frame → wait (4 events) | 37,070–40,043 | 36,459–39,262 | −1.6 to −2.0% | 0.00% |
+| clock tick, one round (median of 8) | 352,180 | 351,420 | −0.22% | 0.005% |
+| frames (bytes) | 262 / 181 / 261 / 67 | the same | 0 | |
 
-The differences are of the size 9.6 found between identical programs whose heaps were shaped
-differently (+0.4 to +1.1%), and go both ways (the gallery's are smaller); the frames are the
-same bytes. A first measurement, with the request code inline in every frame's construction
-(`frame` taking the requests as a parameter, checked each round), was +0.7 to +0.9% per
-stopwatch event; the code an app without requests runs was then cut to the one flag, which is
-the version measured here.
+Every row is FEWER instructions, not more: the loop an app without requests runs is the same
+code, and the difference is the binary's (the std image and the strings it interns are laid out
+differently), of the size 9.6 found between identical programs. It is deterministic per binary
+(each column's runs agree within 0.05%), so it is not noise in the measurement; it is not this
+change's cost either, which is one field read per event. Before the loop was split, with the
+request code behind a flag inside the one loop, the same measurement read +0.20% for a tick and
++0.3 to +0.8% on the tail; with the code inline in every frame's construction, +0.7 to +0.9%
+per event.

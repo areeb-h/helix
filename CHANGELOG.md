@@ -42,7 +42,14 @@
     effects` lists the kinds each function requests (by a `ui.request` with a literal kind), and
     `helix build --app` grants their families and writes the declarations that exist: the macOS
     entitlement and usage string for the camera, photos, location and contacts, and the Flatpak
-    bus names for notifications and location.
+    bus names for notifications and location. The usage strings are the app's own:
+    `[capabilities.purpose]` in `helix.toml` (`camera = "To photograph a receipt"`), which
+    `helix effects --json` also gives a mobile packager; `helix build --app` refuses an app that
+    requests one of those families without its purpose. Under a declared ceiling, `helix check`
+    warns, at its line, of a `ui.request` whose kind's family the ceiling does not grant.
+  - **No request is left waiting.** One whose every page closed before answering is answered
+    `{status: "error"}` (never sent again by itself); with several tabs it waits while one that
+    took it is open. An answer in a round whose view fails is given again, once, in the next.
   - **Survival** (D3): `Config::requests_in_flight` gives a restarted host's app the keys it
     sent before the process ended; they are not sent again, and their results arrive as the
     ordinary event. `Event::result(key, json)` is a host's answer.
@@ -54,11 +61,12 @@
     flight. `examples/apps/share.helix` is the smallest app that uses it.
   - **The page script answers what a browser can** (D8): `share`, `clipboard.read`,
     `clipboard.write`, `haptic` (where `navigator.vibrate` exists), `open_url`, `notify.local`,
-    `notify.cancel` and `permission.status`, acted on as the frame arrives so a click's user
-    activation still holds; every other kind is `unsupported`.
-  - An app without `requests` pays one flag per round: the stopwatch's instructions per event
-    through `helix::embed` moved +0.2 to +0.5% and the gallery's −0.1 to −0.3%, the size of the
-    noise between identical programs; its frames are the same bytes (bench/embed/RESULTS.md 9.7).
+    `notify.cancel`, `location.current` (geolocation) and `permission.status`, acted on as the
+    frame arrives so a click's user activation still holds; every other kind is `unsupported`.
+  - An app without `requests` runs the loop it ran before, unchanged (an app with them runs
+    `serve_asking`); its only new instruction reads one field per event. Measured interleaved
+    against the base, the stopwatch and the clock take 0.1 to 2% FEWER instructions — the
+    binary's layout, not this change — and send the same frame bytes (bench/embed/RESULTS.md 9.7).
 - **`App::resend`: the whole screen again, for a renderer recreated while the app runs**
   (ADR 0069 step 4, "Lifecycle"). When Android recreates an activity (a rotation, a theme
   change, a return after the system reclaimed its views) the process and the app go on, but the

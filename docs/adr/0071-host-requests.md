@@ -159,6 +159,15 @@ What was built, decision by decision, and where it departs from the text above.
   raises or returns something other than a list leaves the table as it was — a bug must not
   cancel a camera that is open. The list is compared only after a round that changed the
   model, and once at start.
+  **No request is left waiting.** A request is in flight until a renderer that took it (a
+  subscriber whose frame carried its `add`) answers; when every one has gone — a page reloaded
+  or closed, found by a non-blocking peek of its socket (`is_open` on a streaming connection) —
+  the runtime answers `{status: "error", error: "the page that took this request closed before
+  answering"}` and never re-sends it (a notification must not fire twice). With several tabs it
+  fails only when all that took it are gone. An embedding host's link never counts as gone (it
+  keeps its requests across its renderer and the process). An answer that reached `update` in a
+  round whose view failed is undone with that round and given again, untaped, at the start of
+  the next round — exactly once (the recording holds it from the round it arrived in).
 - **D2.** The answer reaches `update` as `{msg, value: <result>, key}`: `key` is added, so an
   app whose one-shots share a message can tell them apart. The host's answer on the wire is the
   event body `{"request": <key>, "result": {...}}` (a renderer knows the key, not the message).
@@ -180,15 +189,21 @@ What was built, decision by decision, and where it departs from the text above.
   whose arguments are too large); an app that asks again after each such answer is stopped
   after eight passes, and said. `helix effects` reports, per function, each kind it requests
   through a `ui.request` whose kind is a literal (`--json`: `requests: [{kind, via}]`), and `?`
-  for one whose kind is computed. `helix build --app` grants the families of the literal kinds
-  (a computed kind is listed as not followed, so it is refused when made), holds them to a
-  declared `[capabilities]` ceiling, and writes only the declarations that exist: macOS App
-  Sandbox entitlements and `Info.plist` usage strings for the camera, photos, location and
-  contacts, and Flatpak's `--talk-name=org.freedesktop.Notifications` and
-  `--system-talk-name=org.freedesktop.GeoClue2`. The usage strings are a plain sentence until an
-  app can give its own per kind (the text above says it will); `AndroidManifest.xml` is
-  rust-mobile's `mobile package`, which reads the kinds from `helix effects --json`.
-  `helix check` does not yet flag a `refused` request statically (D2's table).
+  for one whose kind is computed, with each kind's family and purpose in `--json`.
+  `helix build --app` grants the families of the literal kinds (a computed kind is listed as not
+  followed, so it is refused when made), holds them to a declared `[capabilities]` ceiling, and
+  writes only the declarations that exist: macOS App Sandbox entitlements and `Info.plist` usage
+  strings for the camera, photos, location and contacts, and Flatpak's
+  `--talk-name=org.freedesktop.Notifications` and `--system-talk-name=org.freedesktop.GeoClue2`.
+  **Purposes** are the app's: `[capabilities.purpose]` in `helix.toml` (`camera = "To photograph
+  a receipt"`), one sentence per granted family (a purpose for a family the table does not
+  grant, or for no family, is refused). The usage strings are those sentences, never a generic
+  one: `helix build --app` refuses an app that requests the camera, photos, location or
+  contacts without its purpose. `helix effects --json` carries them for rust-mobile's
+  `mobile package`, which writes `AndroidManifest.xml` and the iOS strings. **`helix check`**
+  warns (a warning: the program runs) of a `ui.request` whose literal kind needs a family the
+  declared ceiling does not grant, at its file and line, with the grant to add; it is silent
+  with no ceiling and for a computed kind.
 - **D5.** Frames carry `requests: {add: [{key, kind, args}], cancel: [key]}` only when one list
   is not empty, on every frame of the round that made them (a subscriber's patch and a first
   frame alike); requests made while no renderer is subscribed wait for the first frame one is
@@ -216,11 +231,16 @@ What was built, decision by decision, and where it departs from the text above.
   animation frame that applies it), so a click's user activation still holds. It does `share`,
   `clipboard.read`, `clipboard.write`, `haptic` (`navigator.vibrate`), `open_url` (http, https,
   mailto and tel only; not in an app's own window, which opens no other), `notify.local`,
-  `notify.cancel` and `permission.status`; the rest, `location.current` included, are
-  `unsupported` for now. Its answers go through the same event queue (same origin, the
+  `notify.cancel`, `location.current` (`navigator.geolocation`, `{high_accuracy, timeout_ms}` →
+  `{latitude, longitude, accuracy}`; refused is `blocked` when the browser's permission is now
+  `denied`, else `denied`; a timeout or no position is `error`) and `permission.status`; the rest
+  are `unsupported`. Its answers go through the same event queue (same origin, the
   session's cookie). A cancelled request is never answered.
-- **D9.** An app without `requests` reads one flag per round and checks each event body for an
-  answer; nothing else. Measured with bench/embed (RESULTS.md 9.7): the stopwatch's events +0.2 to
-  +0.5% Ir, the gallery's −0.1 to −0.3%, a clock tick +0.7% — the size of the difference between
-  identical programs with differently shaped heaps — and the same frame bytes. An app with
-  requests pays one keyed comparison per round that changed its model.
+- **D9.** An app that has `requests` runs `serve_asking`, chosen once at start; an app
+  without them runs `serve`, the loop it ran before, byte for byte (with `step`, `frame`,
+  `handle` and `guard`), and reads event bodies for answers not at all: its one new instruction
+  is the field read that decides it, per event. Measured interleaved with bench/embed
+  (RESULTS.md 9.7): the stopwatch's events and the clock's tick take 0.1 to 2% fewer instructions
+  than the base — the binary's layout, deterministic per build and the size RESULTS.md 9.6 found
+  between identical programs — and its frames are the same bytes. An app with requests pays one
+  keyed comparison per round that changed its model.
