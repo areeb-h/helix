@@ -316,9 +316,13 @@ def fingerprint():
 def check_points(exe):
     """Every dump point must be a function in the binary, or callgrind never cuts there."""
     names = subprocess.run(["nm", "--demangle", exe], capture_output=True, text=True).stdout
-    missing = [p for p in ["bench::mark_start", "bench::mark_frame", "bench::mark_send"] if p not in names]
+    marks = ["bench::mark_start", "bench::mark_frame", "bench::mark_send"]
+    missing = [p for p in marks if p not in names]
     if missing:
         sys.exit(f"error: {exe} has no {', '.join(missing)} (inlined or renamed?): callgrind would not cut there")
+    addrs = {line.split()[0] for line in names.splitlines() if any(line.endswith(m) for m in marks)}
+    if len(addrs) != len(marks):
+        sys.exit(f"error: {exe}'s markers share an address ({sorted(addrs)}): callgrind cannot tell them apart")
 
 
 def measure(bin_dir, groups, jobs, arch, work=None):

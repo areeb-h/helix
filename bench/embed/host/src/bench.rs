@@ -26,19 +26,20 @@ embed-bench <app.helix> [options]   run an app through helix::embed and measure 
 // Where the performance gate's callgrind cuts its dumps (bench/perf/run.py): a start, a frame
 // handed to the host, an event sent. The host's own functions, never inlined, so they exist in a
 // build laid out as the release profile lays it out (fat LTO, one codegen unit), where the
-// library's own `App::start` or `on_frame` closure may be inlined into their callers. Each body
-// differs, so no two are merged into one symbol.
+// library's own `App::start` or `on_frame` closure may be inlined into their callers. Each
+// counts into a static of its own, so no two can be folded into one address (`run.py` checks).
+static MARKS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 #[inline(never)]
 pub fn mark_start() {
-    std::hint::black_box(1u32);
+    MARKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 #[inline(never)]
 pub fn mark_frame() {
-    std::hint::black_box(2u32);
+    MARKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 #[inline(never)]
 pub fn mark_send() {
-    std::hint::black_box(3u32);
+    MARKS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn run() {
