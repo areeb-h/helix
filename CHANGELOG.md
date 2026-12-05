@@ -20,6 +20,14 @@
 
 ### Added
 
+- **A performance gate in CI** (ADR 0079, `.github/workflows/perf.yml`, `bench/perf/`). Every
+  push and pull request is measured on the release profile's code layout, on x86-64 and arm64:
+  instruction counts (callgrind) and allocation totals (DHAT) for the embedded apps' start-up,
+  events, stop, idle wake-ups and memory, 14 programs and 9 kernels on the JIT, the VM and the
+  tree-walker, and the JIT's parallel path, each beside a hash of what it computed. A number
+  that moves past 3x its measured noise (0.05% for start-up) fails, faster included, unless the
+  commit changes its line in `bench/perf/baseline.tsv` with a `fix:` or `untouched:` reason;
+  each accepted reason is listed in the job's summary.
 - **`helix check --lint` holds the view's messages against `update`** (ADR 0072). "the view
   sends `lpa`, but `update` has no arm for it — `update`'s `_ => m` drops it without a word"
   (with "did you mean `lap`?" when an arm is close), and "`update` handles `clear`, but nothing

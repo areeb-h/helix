@@ -14,9 +14,15 @@ not depend on how busy the runner is.
 | `memory` | DHAT on the system allocator | bytes, blocks, peak: the start, and per event | the frames' hash |
 | `vm` | `bench/general` and 5 of `examples/`, on the JIT, the VM and the tree-walker | instructions per program per engine | stdout's hash |
 | `kernels` | `bench/kernels` k1–k9 at a reduced N, three engines | the same | stdout's hash |
+| `parallel` | the JIT's parallel path: k1 and k4, larger, four threads | instructions over all threads | stdout's hash |
 
 x86-64 measures every group; arm64 (what phones are) `startup`, `events` and `idle`, with lines
 of its own (`aarch64/...`).
+
+What would otherwise change from run to run or runner to runner is fixed: glibc's copy
+thresholds (`GLIBC_TUNABLES`), mimalloc's purging (off), the programs' worker threads (one,
+except in `parallel`), and, in CI, the cache sizes faer's GEMM reads from `/sys`
+(`pin-caches.sh`).
 
 ## Running it
 

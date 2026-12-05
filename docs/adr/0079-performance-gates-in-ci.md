@@ -95,7 +95,10 @@ GitHub's runners are not one CPU. **AVX-512** is hidden by valgrind, so code tha
 it takes the AVX2 paths everywhere. **glibc's copy thresholds**, derived from the cache sizes a
 CPU reports, are pinned with `GLIBC_TUNABLES`. **mimalloc's purging**, which happens after a
 delay in wall time (so how much of it a run did depended on valgrind's speed: `stop` moved
-0.5%), is turned off with `MIMALLOC_PURGE_DELAY=-1`. The runner's CPU is printed with every run.
+0.5%), is turned off with `MIMALLOC_PURGE_DELAY=-1`. **The cache sizes** faer's GEMM reads from `/sys`
+are bound to one fixed set in CI. **Worker threads**: the programs and kernels run on one
+(`HELIX_THREADS=1`), since rayon's split points depend on stealing; the parallel path has its
+own group. The runner's CPU and the cache sizes it reports are printed with every run.
 
 ### D5. Thresholds from the measured noise
 
@@ -104,7 +107,48 @@ Each number's noise is the spread (max − min, over the median) of six runs on 
 spread, and never under 0.05%**; it is **reported** above its own noise. Groups: start-up,
 each app's events, stop, idle, memory, and the programs and kernels by engine.
 
-⟨noise table⟩
+Measured at `7ba2b15` (main `a1b2e7c` plus the gate), x86-64 on AMD EPYC 7763 and 9V74
+runners, arm64 on two Arm runners (CPU parts `0xd49`, `0xd84`). Earlier runs on an Intel
+Xeon 8573C runner are what found the GEMM's cache dependence (D4).
+
+| group | numbers | largest spread (which) | fails at |
+|---|---:|---:|---:|
+| `startup` | 3 | 0.0129% (clock) | 0.050% |
+| `events/gallery` | 3 | 0.0198% (tab:about) | 0.059% |
+| `events/stopwatch` | 4 | 0.0620% (lap) | 0.186% |
+| `stop` | 2 | 0.0074% (gallery) | 0.050% |
+| `idle` | 2 | 0.0451% (clock round); wake-ups exactly 0 | 0.135%; exact |
+| `memory` | 12 | 0.0314% (gallery events peak) | 0.094% |
+| `vm/*/jit` | 14 | 0.0575% (match) | 0.173% |
+| `vm/*/vm` | 14 | 0.0454% (match) | 0.136% |
+| `vm/*/walker` | 14 | 0.2068% (lockout_model) | 0.620% |
+| `kernel/*/jit` | 9 | 0.1693% (k3_basel) | 0.508% |
+| `kernel/*/vm` | 9 | 0.0882% (k8_matmul) | 0.265% |
+| `kernel/*/walker` | 9 | 0.0409% (k8_matmul) | 0.123% |
+| `parallel/*/jit` | 2 | 0.1159% (k1_dot, 8 runs) | 0.348% |
+| `aarch64/startup` | 3 | 0.0163% (clock) | 0.050% |
+| `aarch64/events/gallery` | 3 | 0.0004% | 0.050% |
+| `aarch64/events/stopwatch` | 4 | 0.0104% (stop) | 0.050% |
+| `aarch64/stop` | 2 | 0.0223% (stopwatch) | 0.067% |
+| `aarch64/idle` | 2 | 0.0029% (clock round); wake-ups exactly 0 | 0.050%; exact |
+
+Start-up fails at 0.05% on both architectures: 71 k instructions of the stopwatch's 141.9 M on
+x86-64. What was found and fixed on the way to these numbers, each a source of movement that
+was not the code:
+
+| movement | cause | fixed by |
+|---|---|---|
+| `kernel/k8_matmul` 1.2–2.5% between an Intel and an AMD runner, every engine | faer's GEMM sizes its blocking from `/sys/devices/system/cpu/*/cache` | CI binds a fixed copy over each CPU's (`bench/perf/pin-caches.sh`) |
+| `stop/*` 0.19–0.49% | mimalloc purges freed memory after a wall-time delay | `MIMALLOC_PURGE_DELAY=-1` |
+| JIT kernels 0.24–0.50% (k1, k4) | rayon's split points depend on which thread steals what | the programs run on one worker thread (`HELIX_THREADS=1`); the parallel path is measured on its own (`parallel`) |
+| the clock's timer round 8.2% | a round the timer reached late carries an extra wake-up | the cheapest round, not the median |
+| `jit` equal to `vm` to 0.01% | the executable had no JIT (D2) | the executable built on its own, and checked |
+
+What is left is the order of `RandomState` hash maps, which differs in every process: the
+walker's `memcmp` work in `lockout_model` and `gallery`, and Cranelift's compile in the JIT
+kernels, move by up to 0.21% and 0.17%. Those groups' thresholds are the widest. A fixed hash
+order in those two places would narrow them; that is a change to Helix, not to the gate, and is
+proposed separately.
 
 ### D6. The baseline, and the only reasons a number may go up
 
@@ -134,8 +178,13 @@ number that went up, the functions whose own cost moved most. That is the eviden
 
 ### D8. arm64
 
-valgrind 3.22 on `ubuntu-24.04-arm` (Neoverse ⟨⟩) works: start-up, events, stop and idle are
-measured as on x86-64, with D3's wrapped markers. ⟨arm64 numbers and noise⟩
+valgrind 3.22 on `ubuntu-24.04-arm` works: start-up, events, stop and idle are measured as on
+x86-64, with D3's wrapped markers, and are as stable or more (start-up ≤ 0.016%, events
+≤ 0.010%, the clock's round 0.003%). The stopwatch starts in 130.9 M instructions there (141.9 M
+on x86-64), the gallery in 398.3 M (412.4 M). A measurement takes 3–4 minutes (x86-64, with every group: 2.5–3.5).
+The VM-heavy programs and kernels are not measured on arm64: the same code, and the JIT's arm64
+back end is exercised by the `JIT on macOS arm64` CI job; they could be added at about 8 more
+minutes per run.
 
 ### D9. The job
 
@@ -155,9 +204,21 @@ On branches that do not land, each a planted change on top of the gate's first g
 - An improvement has to be written down, and is then protected.
 - A change that only moves code around can still cross; the A/B shows it, and the `untouched:`
   line names the functions.
-- The JIT's numbers have wider thresholds than the VM's (⟨⟩): Cranelift's compile uses
-  `RandomState` hash maps, whose order changes from run to run. Making that order fixed would
-  narrow them.
+- The widest thresholds are the walker's programs (0.62%) and the JIT's kernels (0.51%),
+  because of hash-map order (D5); everything an app does on a phone (start-up, events, stop,
+  idle, memory) fails at 0.05–0.19%.
+
+### What is and is not covered
+
+Covered: the embedded app's start, events, stop, idle and allocations on x86-64 and arm64; 14
+programs and 9 kernels on three engines, single-threaded; the JIT's parallel path (k1, k4) with
+four threads; a correctness hash beside every number.
+
+Not covered: wall time and RSS (shared runners); arm64 for programs and kernels; the parallel
+path on the VM and the walker (it has none) or for kernels other than k1 and k4 (no other
+kernel's count moves with threads); `helix check`, the language server, the web renderer and
+the Android renderer; programs other than these. A cost there is not seen until a number is
+added, which is a baseline line with `new:`.
 
 ## Rejected
 
