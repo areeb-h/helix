@@ -2620,8 +2620,7 @@ CLIENT = """
   const owned = (n) => n === document.activeElement;   // a focused control owns its value (D6)
   // ...while the person is editing it. A value the app sends that is not what the field last
   // sent, with nothing from the field still on its way, is the app's answer — a search cleared
-  // by Escape — and the field shows it. (Before, the attribute then matched the app's tree, so
-  // the value was never sent again and the field stayed wrong.)
+  // by Escape — and the field shows it.
   //
   // Which value is the app's answer is decided by acknowledgement, not by timing: each edit
   // carries a `seq`, and the server lists it in `acks` on the first frame computed after it.
@@ -3670,11 +3669,10 @@ CLIENT = """
     if (tablist || radios) items[j].click();
   });
 
-  // --- The environment (`ui.environment`): what this page can measure about where it is shown,
-  // reported once now and again whenever it changes. Only these fields ever leave the page this
-  // way, and only to its own app, which passes them to `update` only if it listens. A browser
-  // cannot know a screen's corner radius, so that one is null (`missing`); a native host sends
-  // the same record with it.
+  // --- The environment (`ui.environment`): what the page can measure about where it is shown,
+  // reported now and on each change: only these fields, only to its own app (`update` gets
+  // them if it listens). A browser cannot know a screen's corner radius: null (`missing`); a
+  // native host sends it. A shorter screen (a keyboard) keeps the focused field in view.
   (() => {
     const probe = document.createElement('div');
     probe.setAttribute('aria-hidden', 'true');
@@ -3694,12 +3692,15 @@ CLIENT = """
     let sent = '', soon = false;
     function report() {
       soon = false;
+      const f = document.activeElement;
+      if (f && editable(f)) f.scrollIntoView({ block: 'nearest' });
       const e = measure(), t = JSON.stringify(e);
       if (t !== sent) { sent = t; post({ environment: e }, true); }
     }
     const later = () => { if (!soon) { soon = true; requestAnimationFrame(report); } };
     for (const m of Object.values(Q)) m.addEventListener('change', later);
     addEventListener('resize', later);
+    visualViewport?.addEventListener('resize', later);
     report();
   })();
 })();
