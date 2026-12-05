@@ -7,6 +7,11 @@ reliable app behaviour, types they can declare, and editor support. Helix alread
 interesting features to show its value; the next work makes it dependable. Each item still becomes
 an ADR before it is built, and [STATE.md](STATE.md) stays the record of what is done.
 
+Amended 2026-12-05 for the connected design (ADRs 0083–0086): milestone 3 gains refinements,
+brands and checked failures, with strict typing as its destination; milestone 3b (contracts,
+typed data, the outbox, `std.web`) follows it; the invoice and remittance app is the flagship.
+This cycle is unchanged.
+
 ## Principles for choosing
 
 1. **Fix what blocks serious use before adding surface.** A milestone below comes before another
@@ -30,10 +35,13 @@ an ADR before it is built, and [STATE.md](STATE.md) stays the record of what is 
 |---|---|---|---|
 | 1 | **Runtime control** | Cancellation, execution deadlines, instruction budgets, memory limits | A runaway program can be stopped without ending its host; the behaviour is tested on all three engines |
 | 2 | **Reliable app development** | Input identity, focus preservation, keyboard and insets, lifecycle restoration, event diagnostics | Automated interaction tests reproduce, and then prevent, the failures met building real apps |
-| 3 | **Types people can declare** | Record types, tagged unions, aliases, exhaustive `match`, typed component and event boundaries | Misspelled fields, missing event cases and invalid state transitions fail during checking |
+| 3 | **Types people can declare** | Record types, tagged unions, aliases, exhaustive `match`, typed component and event boundaries; refinements and brands; checked failures | Misspelled fields, missing event cases and invalid state transitions fail during checking; so do a customer id passed as an invoice id, an amount in the wrong currency and an unhandled failure |
+| 3b | **Contracts and data** | Contracts that derive decoders, OpenAPI, client types and form constraints; typed query plans; transactions with a durable outbox; `std.web` (W2–W7) | The invoice app's integration mistakes (its plan's measure 2) fail during checking, and its failure scenarios hold their invariants in every run |
 | 4 | **Editor support** | A small language server: diagnostics, hover, completion, definitions | Someone can discover APIs and fix errors without repeatedly consulting the documentation |
 | 5 | **Predictable start-up** | Benchmark gates in CI, cheaper checking and folding, verified compiled-bytecode bundles | Launching a built app skips the source front end, with measured start-up and memory improvements |
 | 6 | **Easier Python integration** | Basic CPython calls separate from DataFrame interchange; better package discovery | A small Python-backed app builds without pulling in the whole DataFrame bridge |
+
+Milestone 3b is numbered so that the milestones after it keep the numbers other documents use.
 
 **This cycle:** milestone 1 (runtime interruption, then memory limits), milestone 2's compatibility
 suite, and milestone 4's minimal language server. Milestone 3 is designed in parallel and is the
@@ -112,7 +120,50 @@ There is no separate type system for UI messages: the same facilities model scie
 server requests and policy states. Generics in annotations (`Array[Int]`, `Dict[String, Float]`),
 DataFrame schemas (S15), array patterns and the rule for missing fields follow on the same design.
 Types are checked and erased before run time. The proposals are S1–S3 and S8 in
-[syntax-proposals.md](syntax-proposals.md).
+[syntax-proposals.md](syntax-proposals.md); the design is ADRs
+[0080](adr/0080-declared-types.md)–[0082](adr/0082-typed-messages-and-components.md) (accepted).
+
+The milestone also gains, from the connected design of 2026-12-05:
+
+5. **refinement types and brands** ([ADR 0084](adr/0084-contracts.md) §1–§3): `Positive[N]`,
+   `Text[max: n]`, `Email`, `Date`, `Money[C]` with its currency in its type, and `Id[T]`, a
+   nominal tag erased at run time, so ids and amounts cannot be mixed up;
+6. **checked failures** ([ADR 0085](adr/0085-checked-failures.md)): `-> T fails A | B`,
+   `fail(v)`, postfix `?`, `catch`, failure sets polymorphic through callbacks, free on the
+   success path; built only if the invoice app's comparison with `Result` values confirms it.
+
+**Strict typing is the destination** ([ADR 0083](adr/0083-strict-typing.md)): every expression
+typed and nothing silently `Any`, types written at the edges (exported functions, an app's model
+and messages, data from outside) and inferred inside, generic bodies checked with structural
+bounds. Reached in three steps: milestone 3 checks what is declared; then modules opt in with
+`## strict`; then an edition makes strict the default, with `helix fix` writing the annotations.
+ADR 0002's "never refuse a correct program" is replaced by "refuse what cannot be typed, and name
+the edit".
+
+### 3b. Contracts and data
+
+The user's direction (2026-12-05): Helix's advantage is simple code whose types, database
+operations, permissions and UI stay connected. A value is validated where it enters, keeps its
+meaning through the logic and the storage, and reaches the UI with its failures and state
+checked. On milestone 3's types:
+
+- **Contracts** ([ADR 0084](adr/0084-contracts.md)): one declaration gives the server's decoder
+  and validated types, the OpenAPI document, a Helix client's types and decoder, and a form's
+  constraints and error locations; never tables, access, labels or layout. `helix contract diff`
+  says whether a change breaks clients.
+- **Typed data** ([ADR 0086](adr/0086-typed-data.md)): declared schemas checked against the
+  database once; queries as plans built from column expressions, typed against the schema and
+  translated to parameterised SQL with Helix's semantics; transactions that roll back on failure
+  and refuse external calls; an outbox that commits with them and delivers at least once to
+  idempotent consumers; `helix explain`, `helix query explain`, and replays that list what they
+  did not capture.
+- **`std.web`**: web-plan W2–W7 (router and handlers typed by their routes, sessions and auth,
+  the client, per-request deadlines, WebSockets, typed routes and OpenAPI) land here, because
+  they are what contracts and failures are for.
+
+Done when the invoice app's plan ([invoice-app-plan.md](research/invoice-app-plan.md)) meets its
+targets: its 20 integration mistakes caught at check (at least 16), its failure scenarios holding
+every invariant in 100 of 100 runs, and a field change pointed to everywhere by the checker.
 
 ### 4. Editor support
 
@@ -152,20 +203,30 @@ small Python-backed app builds without the whole DataFrame bridge; Python packag
 
 ## A flagship application
 
-One application drives development and gives Helix a recognisable reason to exist: a **policy and
-simulation workbench**. Interactive scenarios, bounded state exploration, shortest
-counterexamples, replay, and export to Rust. It exercises what Helix already has (the model
-checker, replay, the UI library, the Rust emitter) and every milestone above: runtime control for
-exploration that must stop, typed states and transitions, the language server for writing
-policies, start-up for a desktop and mobile app. It is built after this cycle, on milestones 1–4.
+One application drives development and gives Helix a recognisable reason to exist: an **invoice
+and remittance app** ([plan](research/invoice-app-plan.md)). Customers, invoices with a typed
+status, payments in several currencies converted at a recorded rate, an HTTP API declared by
+contracts, a rust-mobile client, and an outbox worker that notifies a receipt provider and a
+remittance partner. It exercises every milestone: runtime control for cancelled loads, typed
+states and transitions, the language server, start-up for the mobile client, and above all
+milestone 3b. It is measured against the same app in today's Helix, and against Laravel and Axum
+with sqlx as described comparators, on five counted measures: definitions changed per field
+change, integration mistakes caught at check, code read to understand a workflow, behaviour under
+database failure, duplicate delivery and cancellation, and the time a new developer takes to make
+a correct change. Its baseline in today's Helix can be built now.
+
+It replaces the policy and simulation workbench (2026-12-04), which stays a demonstration of the
+model checker and the Rust emitter rather than the flagship: it showed what Helix already does,
+while the invoice app tests what Helix claims next.
 
 ## After the six
 
 Kept from the first version of this plan, in no committed order:
 
-- **Everyday ergonomics** (S4–S7, S9–S12, S16–S23): nested record update, `try … else`, decimal
-  literals, block bodies, `..=`, `x in xs`, `const`, duration literals, injection-safe
-  `sql"…"`/`html"…"`; each with its ADR, three-engine tests and a corpus program.
+- **Everyday ergonomics** (S4–S7, S9–S12, S18–S23): nested record update, `try … else`, decimal
+  literals, block bodies, `..=`, `x in xs`, `const`, duration literals, `html"…"`; each with its
+  ADR, three-engine tests and a corpus program. (S16, one query syntax, and S17's `sql"…"` move
+  to milestone 3b with typed data, ADR 0086.)
 - **Execution breadth:** the JIT without the cliff, quickening and inline caches in the VM, a
   persistent code cache.
 - **Isolation:** several runtimes per process, scoped grants (paths, hosts, ports), capabilities as
@@ -185,12 +246,12 @@ Runs alongside the milestones; the design is [web-plan.md](web-plan.md).
 | Phase | Contents | Lands with |
 |---|---|---|
 | W1 | Host-scoped `net`, SSRF guard, redaction in recordings, port-sharing fix | after the six (network authority) |
-| W2 | `std.web` core: router, handlers filled from their signatures, bodies, responses, CORS, security headers, request ids, graceful shutdown, `web.test` | after milestone 3 (typed requests and responses) |
-| W3 | Sessions, cookies, CSRF, auth helpers, rate limits, static files, compression, forms, multipart | with W2 |
-| W4 | Client: `expect`, `json()`, retries, opt-in proxy, pinning, mTLS, streaming uploads | with W2 |
-| W5 | Per-request deadlines and instruction budgets | after milestone 1 |
-| W6 | WebSockets (mandatory `Origin` check; handlers as `init`/`update`, replayable) | after W2 |
-| W7 | Typed routes and generated OpenAPI 3.1 | after milestone 3 |
+| W2 | `std.web` core: router, handlers filled from their routes (ADR 0084 §6), bodies, responses, failures to statuses (ADR 0085 §7), CORS, security headers, request ids, graceful shutdown, `web.test` | milestone 3b |
+| W3 | Sessions, cookies, CSRF, auth helpers, rate limits, static files, compression, forms, multipart | milestone 3b |
+| W4 | Client: `web.call` on a typed route, `expect`, `json()`, retries, opt-in proxy, pinning, mTLS, streaming uploads | milestone 3b |
+| W5 | Per-request deadlines and instruction budgets | milestone 3b (after milestone 1) |
+| W6 | WebSockets (mandatory `Origin` check; handlers as `init`/`update`, replayable) | milestone 3b |
+| W7 | Typed routes and generated OpenAPI 3.1, from contracts (ADR 0084) | milestone 3b |
 | W8 | Built-in TLS (optional; rustls, hot-reloaded certificates, HSTS) | later |
 | W9 | `http_all` | with background tasks (milestone 1, next) |
 | W10 | HTTP/2 | after W8, measured |

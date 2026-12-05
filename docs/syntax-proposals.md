@@ -233,8 +233,8 @@ gallery before it lands. Several *remove* runtime work (S21, S20).
 | S13 | Units of measure | check | Rust needs a crate (`uom`), Go and PHP have none |
 | S14 | Tensor shapes in types | check | none of the three check shapes |
 | S15 | DataFrame schemas: a misspelt column is a check error | check | Eloquent and Polars find it at run time |
-| S16 | One query syntax for arrays of records and DataFrames | parse | three syntaxes elsewhere |
-| S17 | Injection-safe tagged strings: `sql"…"`, `html"…"` | parse | Laravel's raw queries and Go's `fmt.Sprintf` SQL |
+| S16 | One query syntax for arrays of records and DataFrames — **extended to database tables, [ADR 0086](adr/0086-typed-data.md)** | parse | three syntaxes elsewhere |
+| S17 | Injection-safe tagged strings: `sql"…"`, `html"…"` — **`sql"…"` is typed data's raw form, [ADR 0086](adr/0086-typed-data.md)** | parse | Laravel's raw queries and Go's `fmt.Sprintf` SQL |
 | S18 | Patterns in function heads | parse | Rust and Go need a `match`/`switch` |
 | S19 | `match` lambdas | parse | — |
 | S20 | Declared effects (`pure fn`), checked | check | none of the three |

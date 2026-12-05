@@ -241,3 +241,31 @@ Untyped apps are never asked to move. The message lint covers them as it does to
    events stay free at run time. Development and release differ only in this check, which raises
    where release would have continued with a malformed event; it would have caught rust-mobile's
    numbers sent as text before `ad89dad`.
+
+## Amendment (2026-12-05): `Load[T, E]` and forms from contracts
+
+Two additions from the connected-design ADRs, using only the facilities above:
+
+- **`Load[T, E]`** joins std.ui's types (section 2):
+
+  ```helix
+  export type Load[T, E] = Loading | Ready(T) | Failed(E)
+  ```
+
+  A screen that shows the result of a request keeps a `Load` in its model and renders it with an
+  exhaustive `match` (ADR 0081); `E` is the request's failure set (ADR 0085), so a failure the
+  screen does not show fails checking. Apps import the variants by name
+  (`import std.ui.{Loading, Ready, Failed}`) or qualify them (`ui.Ready`).
+
+  ```helix
+  fn invoices(m: Model) -> ui.Node[Msg] = match m.invoices {
+    Loading => rm.skeleton(),
+    Ready(page) => rm.list(page.rows.map(row), "Invoices"),
+    Failed(NetworkFailure(..)) => rm.card([rm.type("body", "Offline. Pull to try again.")]),
+    Failed(Timeout) => rm.card([rm.type("body", "The server took too long.")]),
+  }
+  ```
+
+- **Forms read contracts** ([ADR 0084](0084-contracts.md) §4–§6): a form submits a `Form`,
+  `decode` turns it into the contract's type or fails `Invalid(problems)`, `rm.limits(T.f)` gives
+  a field its constraints and `problems.at("f")` its error. Labels and layout stay the app's.
