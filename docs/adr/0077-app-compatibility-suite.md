@@ -72,7 +72,7 @@ on Helix main `12132fe`:
    *Fixed*: the row wraps.
 6. **The rm starter does not load on Helix main.** It uses `ui.request` and `ui.simulate` (host
    requests, ADR 0071), which main reverted after `34c9929`; rust-mobile pins `34c9929`.
-   *Where:* the pin; a repin now costs rust-mobile its share sheet and its device example (see
+   *Where:* the pin; rust-mobile repins when ADR 0087 step D gives keyed requests (see
    Consequences).
 
 ## Decision
@@ -245,13 +245,14 @@ the script is the same length, so hashing it costs the same.
   start-up longer: every number is below base or inside base's own rounds, and Measured says
   where each moved, the one cost in changed code included (D5.1: 187 instructions over the
   stopwatch's events, in a window that is 2,880 fewer).
-- rust-mobile pins `34c9929`, which has host requests and lacks this ADR's fixes. Taking them
-  means repinning to main, which has no `ui.request` and `ui.simulate` until host requests
-  return (ADR 0087 D). The starter can lose its share button and the `checks()` that simulate
-  it; rust-mobile's `examples/device` cannot, being made of host requests (share, clipboard,
-  haptics, notifications and their permission), and its device check exercises each one. No
-  cherry-pick onto the pin: that forks the runtime. Until the repin, rust-mobile runs the
-  runners (they need nothing new from Helix; the starter's scenarios pass on the pin).
+- rust-mobile stays on its current Helix pin, `34c9929`, which has host requests and lacks this
+  ADR's runtime fixes. Main has no `ui.request` and `ui.simulate` until ADR 0087 step D gives
+  keyed requests, and rust-mobile's `examples/device`, its `spike/device-check.sh` and
+  `crates/native/tests/requests.rs` are its on-device coverage of host requests (share,
+  clipboard, haptics, notifications and their permission): they keep it until then, and the
+  repin happens when step D lands. No cherry-pick onto the pin: that forks the runtime. Until
+  then rust-mobile runs the runners, which need nothing new from Helix (the starter's
+  scenarios pass on the pin).
 - "Every button" with `results` holds an app's controls to what each must do, not only to doing
   something: in rust-mobile it reproduced a toast action that lost its value (Undo got
   `missing`) and a Retry that sent Undo's message, both fixed there with the scenario that
