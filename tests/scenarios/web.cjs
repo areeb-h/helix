@@ -27,7 +27,8 @@ const { chromium } = (() => {
 
 const argv = process.argv.slice(2);
 const opt = (name, dflt) => { const i = argv.indexOf('--' + name); if (i < 0) return dflt; const v = argv[i + 1]; argv.splice(i, 2); return v; };
-const HELIX = opt('helix', 'target/gate/helix');
+// A path is taken from where this runs (each app runs in its own folder); a bare name from PATH.
+const HELIX = ((h) => (h.includes('/') ? path.resolve(h) : h))(opt('helix', 'target/gate/helix'));
 const APP = opt('app', null);
 const CWD = opt('cwd', null);
 const OUT = opt('out', null);
@@ -193,7 +194,31 @@ class Run {
       case 'device': Object.assign(this.device, arg); await this.applyDevice(); return this.settle();
       case 'rotate': [this.device.width, this.device.height] = [this.device.height, this.device.width]; await this.applyDevice(); return this.settle();
       case 'keyboard': this.device.keyboard = arg; await this.applyDevice(); return this.settle();
-      case 'back': this.skipped.push('back (a browser has no system Back for an app)'); return;
+      case 'back': {
+        // What Android's Back does to a page in rust-mobile's shell: Escape to the topmost open
+        // thing that dismisses, else the top screen's back button. A page with neither has no
+        // Back to give, and the step is reported as skipped.
+        const did = await this.page.evaluate(() => {
+          const ds = [...document.querySelectorAll('[data-dismiss]')].filter((d) => {
+            if (d.closest('[inert]')) return false;
+            if (d.tagName === 'DIALOG') return d.open;
+            const r = d.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          });
+          if (!ds.length) {
+            const bs = [...document.querySelectorAll('[data-rm-back]')].filter((b) => !b.disabled && !b.closest('[inert]'));
+            if (!bs.length) return false;
+            bs[bs.length - 1].click();
+            return true;
+          }
+          const d = [...ds].reverse().find((x) => x.tagName === 'DIALOG') || ds[ds.length - 1];
+          if (d.tagName === 'DIALOG') d.dispatchEvent(new Event('cancel', { cancelable: true }));
+          else d.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+          return true;
+        });
+        if (!did) this.skipped.push('back (nothing on this page answers a system Back)');
+        return this.settle();
+      }
       case 'recreate': {
         this.before = await this.screen();
         await this.page.reload();
@@ -335,8 +360,11 @@ class Run {
 function within(have, want, at, bad) {
   if (want && typeof want === 'object' && !Array.isArray(want)) {
     for (const [k, v] of Object.entries(want)) within(have == null ? null : have[k], v, `${at}.${k}`, bad);
-  } else if (JSON.stringify(have ?? null) !== JSON.stringify(want)) bad.push(`${at}: wanted ${JSON.stringify(want)}, it is ${JSON.stringify(have)}`);
+  } else if (canon(have ?? null) !== canon(want)) bad.push(`${at}: wanted ${JSON.stringify(want)}, it is ${JSON.stringify(have)}`);
 }
+
+// A value as text with its records' fields in order, so `{id, title}` equals `{title, id}`.
+const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x));
 
 (async () => {
   const browser = await chromium.launch();
