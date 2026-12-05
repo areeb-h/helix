@@ -65,19 +65,19 @@ GLIBC_TUNABLES = ("glibc.cpu.x86_rep_movsb_threshold=8192:glibc.cpu.x86_rep_stos
                   "glibc.cpu.x86_non_temporal_threshold=0x300000")
 
 
-# Where callgrind cuts: the measuring host's own markers (bench/embed/host/src/bench.rs), which a
-# fat-LTO build keeps, and the loop's wait in the library.
+# Where callgrind cuts: the measuring host's own markers (bench/embed/host/src/bench.rs). A build
+# laid out as the release profile lays it out inlines the library's `App::start`, its frame
+# closure and the loop's `Link::wait`, so the cuts are the host's calls around them.
 P_START = "*bench::mark_start"
 P_FRAME = "*bench::mark_frame"
 P_SEND = "*bench::mark_send"
-P_WAIT = E.WAIT
 START_POINTS = [("before", P_START), ("before", P_FRAME)]
-EVENT_POINTS = [("before", P_SEND), ("before", P_FRAME), ("before", P_WAIT)]
+EVENT_POINTS = [("before", P_SEND), ("before", P_FRAME)]
 
 
 def trig(d):
     t = d["trigger"]
-    for name, key in [("mark_start", "start"), ("mark_frame", "frame"), ("mark_send", "send"), ("Link>::wait", "wait")]:
+    for name, key in [("mark_start", "start"), ("mark_frame", "frame"), ("mark_send", "send")]:
         if name in t:
             return key
     return "end"
@@ -228,26 +228,21 @@ def m_events(c, app):
 
 
 def m_idle(c, app):
-    """An idle app's wake-ups and what one costs: the loop's rounds over 8 s, from dumps at each
-    entry to its wait. The stopwatch (no timer) must not wake; the clock wakes once a second."""
-    work = os.path.join(c.out, f"idle-{app}")
-    dumps, out = callgrind([c.bin("embed-bench"), E.APPS[app], "--idle", "8"], EVENT_POINTS, work, "i")
-    # A round is wait -> wait, possibly cut in two by a frame.
-    merged, acc, prev = [], 0, None
-    for d in dumps:
-        t = trig(d)
-        if prev in ("wait", "frame") and t in ("wait", "frame"):
-            acc += d["ir"]
-            if t == "wait":
-                merged.append(acc)
-                acc = 0
-        prev = t
-    merged = merged[1:]  # the first is the first frame's
+    """An idle app's wake-ups, counted by the kernel (the runtime thread's context switches over
+    8 s, outside valgrind), and what a timer's round costs (callgrind, frame to frame). The
+    stopwatch has no timer while stopped and must not wake; the clock wakes once a second."""
+    exe = c.bin("embed-bench")
+    out = subprocess.run([exe, E.APPS[app], "--idle", "8"], capture_output=True, text=True, env=env_with(), check=True).stdout
+    idle = next(json.loads(l) for l in out.splitlines() if '"kind":"idle"' in l)
+    wakes = sum(t["voluntary"] + t["involuntary"] for t in idle["threads"] if t["name"] == "helix-app")
     if app == "stopwatch":
-        return {"idle/stopwatch/wakeups": {"value": len(merged), "check": "exact"}}
-    ok = 6 <= len(merged) <= 10
-    return {"idle/clock/round": {"value": int(statistics.median(merged)) if merged else 0,
-                                 "check": f"rounds:{'ok' if ok else len(merged)}"}}
+        return {"idle/stopwatch/wakeups": {"value": wakes, "check": "exact"}}
+    work = os.path.join(c.out, f"idle-{app}")
+    dumps, _ = callgrind([exe, E.APPS[app], "--idle", "8"], [("before", P_FRAME)], work, "i")
+    rounds = [d["ir"] for d in dumps if trig(d) == "frame"][1:]  # the first is the start's
+    ok = 6 <= wakes <= 12 and len(rounds) >= 5
+    return {"idle/clock/round": {"value": int(statistics.median(rounds)) if rounds else 0,
+                                 "check": "rounds:ok" if ok else f"rounds:{len(rounds)},wakes:{wakes}"}}
 
 
 def m_memory(c, app):
@@ -317,7 +312,7 @@ def fingerprint():
 def check_points(exe):
     """Every dump point must be a function in the binary, or callgrind never cuts there."""
     names = subprocess.run(["nm", "--demangle", exe], capture_output=True, text=True).stdout
-    missing = [p for p in ["bench::mark_start", "bench::mark_frame", "bench::mark_send", P_WAIT] if p not in names]
+    missing = [p for p in ["bench::mark_start", "bench::mark_frame", "bench::mark_send"] if p not in names]
     if missing:
         sys.exit(f"error: {exe} has no {', '.join(missing)} (inlined or renamed?): callgrind would not cut there")
 
