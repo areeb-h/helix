@@ -149,16 +149,19 @@ def cmd_build(a):
     host = os.path.join(root, "bench", "embed", "host")
     out = os.path.join(a.target_dir, "perfgate")
     env = dict(os.environ, CARGO_INCREMENTAL="0")
+    # At the same time: each ends in one long single-threaded LTO link, so together they take
+    # little longer than the slower one.
+    procs, t = [], time.time()
     for what, manifest, target, extra in [
             ("hosts", os.path.join(host, "Cargo.toml"), a.target_dir,
              ["-p", "helix-embed-bench", "--bin", "embed-bench", "--bin", "embed-bench-sysalloc"]),
             ("helix", os.path.join(root, "Cargo.toml"), a.target_dir + "-cli", ["--bin", "helix"])]:
-        t = time.time()
-        p = subprocess.run(["cargo", "--config", cfg, "build", "--profile", "perfgate", "--manifest-path", manifest,
-                            "--target-dir", target] + extra, env=env)
-        if p.returncode != 0:
+        procs.append((what, subprocess.Popen(["cargo", "--config", cfg, "build", "--profile", "perfgate", "--manifest-path",
+                                              manifest, "--target-dir", target] + extra, env=env)))
+    for what, p in procs:
+        if p.wait() != 0:
             sys.exit(f"error: the build of {what} failed")
-        print(f"build: {what} in {time.time() - t:.0f} s ({a.lto} LTO, one codegen unit)", flush=True)
+        print(f"build: {what} done at {time.time() - t:.0f} s ({a.lto} LTO, one codegen unit)", flush=True)
     shutil.copy2(os.path.join(a.target_dir + "-cli", "perfgate", "helix"), os.path.join(out, "helix"))
     for b in ["embed-bench", "embed-bench-sysalloc", "helix"]:
         print(b, os.path.getsize(os.path.join(out, b)))
@@ -623,13 +626,25 @@ def cmd_update(a):
     print(f"update: {changed} line(s) written to {a.baseline}")
 
 
-def group_noise(k, noise, rows, own):
-    """A number fails at 3x its group's spread (startup, events/<app>, ...), so one quiet run of
-    a noisy group cannot set a threshold below what that group does."""
+def group_of(k):
+    """The group a number's threshold comes from: start-up, an app's events, stop, idle,
+    memory, and the programs and kernels by engine (the JIT's numbers move more than the VM's
+    and the walker's, and would otherwise widen theirs)."""
     arch, rest = ("aarch64/", k[len("aarch64/"):]) if k.startswith("aarch64/") else ("", k)
     parts = rest.split("/")
-    g = arch + ("/".join(parts[:2]) if parts[0] == "events" else parts[0]) + "/"
-    xs = [v["spread_pct"] for kk, v in noise.items() if kk.startswith(g)] or [r["noise"] for kk, r in rows.items() if kk.startswith(g)]
+    if parts[0] == "events":
+        return arch + "/".join(parts[:2])
+    if parts[0] in ("vm", "kernel"):
+        return arch + parts[0] + "/*/" + parts[-1]
+    return arch + parts[0]
+
+
+def group_noise(k, noise, rows, own):
+    """A number fails at 3x its group's spread, so one quiet run of a noisy group cannot set
+    a threshold below what that group does."""
+    g = group_of(k)
+    xs = [v["spread_pct"] for kk, v in noise.items() if group_of(kk) == g] or \
+         [r["noise"] for kk, r in rows.items() if group_of(kk) == g]
     return max(xs + [own])
 
 
