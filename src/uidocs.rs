@@ -91,7 +91,7 @@ fn split_params(s: &str) -> Vec<String> {
 
 /// Every `export fn` of the embedded `std/ui.helix`, in the order the library defines them.
 pub fn functions() -> Vec<UiFn> {
-    let src = crate::module::EMBEDDED.iter().find(|(k, _)| *k == "std/ui.helix").map(|(_, s)| *s).unwrap_or("");
+    let src = crate::module::embedded_index("std/ui.helix").and_then(|i| crate::module::embedded_text(i).ok()).unwrap_or("");
     let lines: Vec<&str> = src.lines().collect();
     let mut out = Vec::new();
     for (i, line) in lines.iter().enumerate() {

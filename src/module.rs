@@ -27,7 +27,7 @@ use crate::pathshow::ShowPath;
 /// whose line range contains the error, with the line mapped back to a local number.
 pub struct Span {
     pub start_line: usize,
-    pub source: String,
+    pub source: Source,
     pub filename: String,
     /// This module's path relative to the project root, `/`-separated -- the name it
     /// answers to inside a built program's archive (`helix build`).
@@ -75,7 +75,7 @@ pub fn locate(spans: &[Span], line: usize) -> (&str, &str, usize) {
     // a host panic under overflow checks, a garbage location in release. Report it at
     // the first line rather than aborting.
     let local = line.saturating_sub(span.start_line).saturating_add(1).max(1);
-    (&span.source, &span.filename, local)
+    (span.source.as_str(), &span.filename, local)
 }
 
 /// `(start_line, filename)` for every loaded file, ascending — the minimum needed to
@@ -526,7 +526,7 @@ fn assemble(loader: Loader) -> Result<Loaded, Diag> {
             e.into_diag(&loader.modules[idx].source, &loader.modules[idx].filename)
         })?;
         out.extend(stmts);
-        offset += loader.modules[idx].source.lines().count();
+        offset += loader.modules[idx].source.line_count();
     }
     // Post-order: dependencies first, ENTRY LAST — the same ordering the loop above
     // relies on for define-before-use.
@@ -546,7 +546,7 @@ struct Module {
     exports: HashSet<String>,
     /// This module's own source and filename, for rendering errors against the file
     /// the erroring code actually came from (not the entry file).
-    source: String,
+    source: Source,
     filename: String,
     /// See [`Span::key`].
     key: String,
@@ -612,21 +612,201 @@ pub const EMBED_ROOT: &str = "<helix>";
 
 /// The embedded standard library, keyed by its path under [`EMBED_ROOT`].
 ///
-/// A `static`, not a `const`: each use of a `const` may get its own copy of the text in the
-/// binary, and this one was in every build twice (300 KB of std.ui each).
-pub static EMBEDDED: &[(&str, &str)] = &[
+/// A `static`, not a `const`: each use of a `const` may get its own copy of the data in the
+/// binary.
+///
+/// Each module's text is in the binary DEFLATED (`src/stdimage/*.helix.z`, made with its parse
+/// image: `UPDATE_STD_IMAGE=1 cargo test --lib stdimage`), and inflated only when something
+/// reads it — an error inside std, `helix doc`, a recording's program hash, a built program's
+/// archive (see [`Source`]). A start reads std's parse from its image and its line count from
+/// here, so it never does: std.ui's text was 303 KB of every binary and two copies in every
+/// start. The text's length, hash and line count are computed from `std/*.helix` itself when
+/// Helix is compiled; a `.z` made from another text is not used, and the text is compiled in
+/// plain instead (an edited std still runs at once; the image test then fails until both
+/// are made again).
+pub static EMBEDDED: &[Embedded] = &[
     // The app runtime and component library (ADR 0055): `import std.ui`.
-    ("std/ui.helix", include_str!("../std/ui.helix")),
+    embed!("std/ui.helix", "../std/ui.helix", "stdimage/ui.helix.z"),
     // Exhaustive checking of rules (ADR 0065): `import std.model`.
-    ("std/model.helix", include_str!("../std/model.helix")),
+    embed!("std/model.helix", "../std/model.helix", "stdimage/model.helix.z"),
 ];
 
-/// The embedded source at `p`, when `p` is under [`EMBED_ROOT`].
-fn embedded(p: &Path) -> Option<&'static str> {
+/// One compiled-in std module (see [`EMBEDDED`]).
+pub struct Embedded {
+    /// Its path under [`EMBED_ROOT`].
+    pub key: &'static str,
+    /// Its text, deflated, behind a header (`HXTZ`, the text's length and hash); empty when
+    /// the `.z` was made from another text and `plain` holds the text instead.
+    z: &'static [u8],
+    plain: &'static str,
+    /// The text's length in bytes and [`crate::stdimage::text_hash`], from the text itself.
+    pub len: usize,
+    pub hash: u64,
+    /// `text.lines().count()`, which the loader needs for every module and a start must not
+    /// inflate the text for.
+    lines: usize,
+}
+
+/// An [`Embedded`] for the text at `$text` and its deflated copy at `$z`, both paths
+/// relative to this file. Everything is computed while Helix is compiled; only `z` (or, when
+/// it is stale, the text) is in the binary.
+macro_rules! embed {
+    ($key:literal, $text:literal, $z:literal) => {{
+        const TEXT: &[u8] = include_bytes!($text);
+        const Z: &[u8] = include_bytes!($z);
+        const LEN: usize = TEXT.len();
+        const HASH: u64 = crate::stdimage::const_text_hash(TEXT);
+        const FRESH: bool = z_header_is(Z, LEN, HASH);
+        Embedded {
+            key: $key,
+            z: if FRESH { Z } else { &[] },
+            plain: if FRESH { "" } else { include_str!($text) },
+            len: LEN,
+            hash: HASH,
+            lines: line_count(TEXT),
+        }
+    }};
+}
+use embed;
+
+/// The `.z` header: magic, then the text's length and hash, little-endian.
+pub(crate) const Z_MAGIC: &[u8; 4] = b"HXTZ";
+
+/// Whether `z`'s header names a text of length `len` and hash `hash`.
+const fn z_header_is(z: &[u8], len: usize, hash: u64) -> bool {
+    if z.len() < 20 || z[0] != Z_MAGIC[0] || z[1] != Z_MAGIC[1] || z[2] != Z_MAGIC[2] || z[3] != Z_MAGIC[3] {
+        return false;
+    }
+    let mut l = 0u64;
+    let mut h = 0u64;
+    let mut i = 0;
+    while i < 8 {
+        l |= (z[4 + i] as u64) << (8 * i);
+        h |= (z[12 + i] as u64) << (8 * i);
+        i += 1;
+    }
+    l == len as u64 && h == hash
+}
+
+/// `str::lines().count()` of `text`: a line per `\n`, and one more for a last line without one.
+const fn line_count(text: &[u8]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == b'\n' {
+            n += 1;
+        }
+        i += 1;
+    }
+    if !text.is_empty() && text[text.len() - 1] != b'\n' {
+        n += 1;
+    }
+    n
+}
+
+/// The text of compiled-in module `i`, inflated on first use and kept for the process. `Err`
+/// for bytes that do not inflate to the text they were made from (which a test rules out
+/// for the bytes compiled in); never a panic.
+pub fn embedded_text(i: usize) -> Result<&'static str, String> {
+    use std::sync::OnceLock;
+    const _: () = assert!(EMBEDDED.len() <= 8, "one text per compiled-in module: make TEXT longer");
+    static TEXT: [OnceLock<Result<String, String>>; 8] = [const { OnceLock::new() }; 8];
+    let e = EMBEDDED.get(i).ok_or_else(|| format!("no compiled-in module {i}"))?;
+    if e.z.is_empty() {
+        return Ok(e.plain);
+    }
+    let cell = TEXT.get(i).ok_or_else(|| format!("no compiled-in module {i}"))?;
+    cell.get_or_init(|| inflate_text(e.z, e.len, e.hash)).as_deref().map_err(Clone::clone)
+}
+
+/// The text a `.z` holds, checked against the length and hash it must have.
+pub(crate) fn inflate_text(z: &[u8], len: usize, hash: u64) -> Result<String, String> {
+    use std::io::Read;
+    let data = z
+        .strip_prefix(Z_MAGIC.as_slice())
+        .and_then(|r| r.get(16..))
+        .ok_or("a compiled-in std text is damaged: no header")?;
+    let mut out = Vec::with_capacity(len);
+    flate2::read::DeflateDecoder::new(data)
+        .take(len as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("a compiled-in std text is damaged: {e}"))?;
+    if out.len() != len || crate::stdimage::text_hash_bytes(&out) != hash {
+        return Err("a compiled-in std text is damaged: it does not inflate to its text".to_string());
+    }
+    String::from_utf8(out).map_err(|_| "a compiled-in std text is damaged: not UTF-8".to_string())
+}
+
+/// The compiled-in module whose key is `key`.
+pub fn embedded_index(key: &str) -> Option<usize> {
+    EMBEDDED.iter().position(|e| e.key == key)
+}
+
+/// The index in [`EMBEDDED`] of the module at `p`, when `p` is under [`EMBED_ROOT`].
+fn embedded(p: &Path) -> Option<usize> {
     let rel = normalize(p);
     let rel = rel.strip_prefix(EMBED_ROOT).ok()?;
     let key = rel.to_string_lossy().replace('\\', "/");
-    EMBEDDED.iter().find(|(k, _)| *k == key).map(|(_, src)| *src)
+    embedded_index(&key)
+}
+
+/// A module's source text: read and owned, or a compiled-in std module's, inflated only when
+/// it is read (see [`EMBEDDED`]). It reads as a `&str` wherever a text is wanted; a
+/// compiled-in text that would not inflate reads as empty, which a test rules out.
+#[derive(Clone)]
+pub enum Source {
+    Text(String),
+    Std(usize),
+}
+
+impl Embedded {
+    /// Whether the text is held deflated (its `.z` was made from it), not plain.
+    #[cfg(test)]
+    pub(crate) fn is_deflated(&self) -> bool {
+        !self.z.is_empty()
+    }
+}
+
+impl Source {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Source::Text(s) => s,
+            Source::Std(i) => embedded_text(*i).unwrap_or(""),
+        }
+    }
+
+    /// `as_str().lines().count()`, without inflating a compiled-in text.
+    pub fn line_count(&self) -> usize {
+        match self {
+            Source::Text(s) => s.lines().count(),
+            Source::Std(i) => EMBEDDED.get(*i).map_or(0, |e| e.lines),
+        }
+    }
+}
+
+impl std::ops::Deref for Source {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<String> for Source {
+    fn from(s: String) -> Source {
+        Source::Text(s)
+    }
+}
+
+impl From<&str> for Source {
+    fn from(s: &str) -> Source {
+        Source::Text(s.to_string())
+    }
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_str().fmt(f)
+    }
 }
 
 impl Store {
@@ -650,12 +830,24 @@ impl Store {
         }
     }
 
+    /// The source at `p`: a compiled-in std module's as a reference to it, not its text.
+    fn read_source(&self, p: &Path) -> std::io::Result<Source> {
+        match self {
+            Store::Overlay(at, _) | Store::Alone(at, _) if normalize(p) == *at => self.read_to_string(p).map(Source::Text),
+            Store::Fs | Store::Overlay(..) | Store::Alone(..) if p.starts_with(EMBED_ROOT) => embedded(p)
+                .map(Source::Std)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not in Helix's built-in standard library")),
+            _ => self.read_to_string(p).map(Source::Text),
+        }
+    }
+
     fn read_to_string(&self, p: &Path) -> std::io::Result<String> {
         match self {
             Store::Overlay(at, src) | Store::Alone(at, src) if normalize(p) == *at => Ok(src.clone()),
-            Store::Fs | Store::Overlay(..) | Store::Alone(..) if p.starts_with(EMBED_ROOT) => embedded(p).map(str::to_string).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "not in Helix's built-in standard library")
-            }),
+            Store::Fs | Store::Overlay(..) | Store::Alone(..) if p.starts_with(EMBED_ROOT) => embedded(p)
+                .and_then(|i| embedded_text(i).ok())
+                .map(str::to_string)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not in Helix's built-in standard library")),
             Store::Fs | Store::Overlay(..) => std::fs::read_to_string(p),
             Store::Alone(..) => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "a program handed over as text reads no file")),
             Store::Archive(m) => m.get(&normalize(p)).cloned().ok_or_else(|| {
@@ -704,14 +896,18 @@ impl Loader {
 
         let src = self
             .store
-            .read_to_string(&canon)
+            .read_source(&canon)
             .map_err(|e| format!("error: cannot read `{}`: {}\n", canon.shown(), e))?;
         let fname = canon.to_string_lossy().into_owned();
         // The text of a standard-library module compiled in is not parsed again: its parse was
         // made when Helix was built, and is read back from its image — the same tree, by
         // construction, and a quarter of a small app's start (ADR 0070, src/stdimage.rs). Any
         // other text, a std module edited since its image was made included, is parsed.
-        let mut stmts = match crate::stdimage::parse_of(&src) {
+        let image = match &src {
+            Source::Std(i) => crate::stdimage::parse_embedded(*i),
+            Source::Text(text) => crate::stdimage::parse_of(text),
+        };
+        let mut stmts = match image {
             Some(stmts) => stmts,
             None => {
                 let toks = crate::lexer::lex(&src).map_err(|e| e.into_diag(&src, &fname))?;

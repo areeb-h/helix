@@ -34,7 +34,7 @@ pub(crate) fn run_source(code: &str, filename: &str) -> ExitCode {
     };
     let spans = vec![module::Span {
         start_line: 1,
-        source: code.to_string(),
+        source: code.to_string().into(),
         filename: filename.to_string(),
         // `helix eval` has no file and no project, so it has no place in an archive
         // either -- this program is never bundled. The name is what a bundle WOULD call
@@ -305,6 +305,10 @@ pub(crate) fn run_program_then(
 /// error shows the right file and caret. Module-namespacing prefixes are stripped for
 /// multi-file programs so users never see the internal `m<N>$` names.
 pub(crate) fn render_err(mut e: HelixError, spans: &[module::Span], multi: bool) -> String {
+    // A host's stop lands in std's `ui.app` loop; nothing reads past its first line.
+    if crate::localnet::is_host_stop(&e) {
+        return format!("error: {}\n", e.message);
+    }
     let (src, filename, local_line) = module::locate(spans, e.line);
     e.line = local_line;
     // Every engine's error, and the checker's, passes through here, so naming a shadow in a
