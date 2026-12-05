@@ -216,15 +216,6 @@ def m_events(c, app):
         prev = t
     if len(events) != 4 * len(msgs):
         kinds = [trig(d) for d in dumps]
-        raw = sorted({d["trigger"] for d in dumps})
-        # Diagnosis: the same run with each marker named in full, and cut after rather than before.
-        names = subprocess.run(["nm", "--demangle", exe], capture_output=True, text=True).stdout
-        full = [l.split(" ", 2)[2] for l in names.splitlines() if "bench::mark_" in l]
-        d2, _ = callgrind([exe, E.event_app(a, app), "--events", E.EVENTS[app], "--cycles", "1", "--settle-ms", "300",
-                           "--frame-timeout-ms", "60000"], [("after", n) for n in full], work, "e2")
-        raise RuntimeError(f"events-{app}: {len(events)} events measured, not {4 * len(msgs)}; raw triggers {raw}; "
-                           f"full names {full}; with --dump-after on them: {[d['trigger'][-30:] for d in d2]}")
-        
         tail = stdout.decode(errors="replace").splitlines()[-8:]
         raise RuntimeError(f"events-{app}: {len(events)} events measured, not {4 * len(msgs)}; cuts {kinds}; host said {tail}")
     out = {}
@@ -253,7 +244,10 @@ def m_idle(c, app):
     dumps, _ = callgrind([exe, E.APPS[app], "--idle", "8"], [("before", P_FRAME)], work, "i")
     rounds = [d["ir"] for d in dumps if trig(d) == "frame"][1:]  # the first is the start's
     ok = 6 <= wakes <= 12 and len(rounds) >= 5
-    return {"idle/clock/round": {"value": int(statistics.median(rounds)) if rounds else 0,
+    # The cheapest round: a round the timer reached late (valgrind runs ~50x slower, and the
+    # runner is shared) also carries a wake-up that found nothing due, which is thread timing,
+    # not the app. The median moved 8% between runs for that reason; the minimum does not.
+    return {"idle/clock/round": {"value": min(rounds) if rounds else 0, "rounds": rounds,
                                  "check": "rounds:ok" if ok else f"rounds:{len(rounds)},wakes:{wakes}"}}
 
 
@@ -326,7 +320,7 @@ def check_points(exe):
     """Every dump point must be a function in the binary, or callgrind never cuts there."""
     names = subprocess.run(["nm", "--demangle", exe], capture_output=True, text=True).stdout
     marks = ["bench::mark_start", "bench::mark_frame", "bench::mark_send"]
-    missing = [p for p in marks if p not in names]
+    missing = [p for p in marks + ["bench::at_start", "bench::at_frame", "bench::at_send"] if p not in names]
     if missing:
         sys.exit(f"error: {exe} has no {', '.join(missing)} (inlined or renamed?): callgrind would not cut there")
     addrs = {line.split()[0] for line in names.splitlines() if any(line.endswith(m) for m in marks)}
@@ -402,10 +396,13 @@ def cmd_noise(a):
         checks = {r["metrics"][k]["check"] for r in runs if k in r["metrics"]}
         med = statistics.median(xs)
         out[k] = {"values": xs, "median": med, "spread_pct": 100.0 * (max(xs) - min(xs)) / med if med else 0.0,
-                  "checks_agree": len(checks) == 1}
+                  "checks_agree": len(checks) == 1, "check": sorted(checks)[0]}
     json.dump({"runs": a.runs, "metrics": out, "fingerprint": runs[0]["fingerprint"]}, open(a.out, "w"), indent=1)
     for k, v in out.items():
         print(f"{k:48} {v['median']:>16,.1f}  spread {v['spread_pct']:.4f}%  checks {'agree' if v['checks_agree'] else 'DIFFER'}")
+    # The same, one line per number in full, for reading back from a log (artifacts may not be).
+    for k, v in out.items():
+        print("NOISE\t" + "\t".join([k, json.dumps(v["values"]), v["check"]]))
 
 
 # --- The baseline. ---------------------------------------------------------------------------
