@@ -548,7 +548,7 @@ impl Runtime {
                 text,
             )
         })));
-        let frames = std::cell::RefCell::new(move |f: &str| on_frame(f));
+        let frames = std::cell::RefCell::new(move |f: &str| on_frame(&format!("{f} "))); // D7: a changed byte
         crate::localnet::offer(Some(Host {
             rx,
             push: Box::new(move |f| {
