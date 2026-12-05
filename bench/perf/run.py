@@ -90,8 +90,9 @@ def cmd_build(a):
         cfg = os.path.join(tempfile.mkdtemp(), "profile.toml")
         with open(PROFILE) as src, open(cfg, "w") as dst:
             dst.write(re.sub(r'^lto = .*$', f'lto = "{a.lto}"', src.read(), flags=re.M))
+    host = os.path.join(os.path.abspath(a.root), "bench", "embed", "host") if a.root else E.HOST
     cmd = ["cargo", "--config", cfg, "build", "--profile", "perfgate", "--manifest-path",
-           os.path.join(E.HOST, "Cargo.toml"), "-p", "helix-embed-bench", "-p", "helix",
+           os.path.join(host, "Cargo.toml"), "-p", "helix-embed-bench", "-p", "helix",
            "--bin", "embed-bench", "--bin", "embed-bench-sysalloc", "--bin", "helix",
            "--target-dir", a.target_dir]
     p = subprocess.run(cmd, env=dict(os.environ, CARGO_INCREMENTAL="0"))
@@ -176,8 +177,15 @@ def m_events(c, app):
     for e in cl["events"]:
         if e["cycle"] > 0:
             per.setdefault(e["msg"], []).append(e["send"])
+    files = {}
+    for e in cl["events"]:
+        if e["cycle"] > 0:
+            files.setdefault(e["msg"], []).append((e["send"], e["send_file"]))
     for m, xs in per.items():
-        out[f"events/{app}/{m}"] = {"value": int(statistics.median(xs)), "check": check}
+        med = statistics.median(xs)
+        rep = min(files[m], key=lambda t: abs(t[0] - med))[1]
+        top = sorted(E.self_costs(rep).items(), key=lambda kv: -kv[1])[:60]
+        out[f"events/{app}/{m}"] = {"value": int(med), "check": check, "self": top}
     stop = [v["ir"] for k, v in cl["other"].items() if k.endswith("-> Program termination")]
     if stop:
         out[f"stop/{app}"] = {"value": stop[0], "check": "exit:stopped"}
@@ -273,8 +281,10 @@ def fingerprint():
     return info
 
 
-def measure(bin_dir, groups, jobs, arch):
-    c = Ctx(bin_dir, tempfile.mkdtemp(prefix="perfgate-"))
+def measure(bin_dir, groups, jobs, arch, work=None):
+    if work:
+        os.makedirs(work, exist_ok=True)
+    c = Ctx(bin_dir, work or tempfile.mkdtemp(prefix="perfgate-"))
     results, t0 = {}, time.time()
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         futs = {pool.submit(fn, c, *args): (fn.__name__, args) for fn, args in tasks(groups, arch)}
@@ -294,6 +304,32 @@ def cmd_measure(a):
     res = measure(a.bin_dir, groups, a.jobs, a.arch)
     json.dump(res, open(a.out, "w"), indent=1)
     print(f"measure: {len(res['metrics'])} numbers in {res['seconds']} s -> {a.out}")
+
+
+def cmd_ab(a):
+    """Two builds on one machine, measured in turn (A, B, A, B, ...): the medians, the change,
+    and each number's spread across the rounds. `--work` keeps the callgrind dumps."""
+    dirs = a.bin_dirs.split(",")
+    names = [os.path.basename(d.rstrip("/")) for d in dirs]
+    runs = {d: [] for d in dirs}
+    for r in range(a.runs):
+        for d, n in zip(dirs, names):
+            work = os.path.join(a.work, f"{n}-{r}") if a.work else None
+            runs[d].append(measure(d, a.group.split(","), a.jobs, a.arch, work))
+    out = {"names": names, "metrics": {}}
+    print(f"{'metric':48} " + " ".join(f"{n:>22}" for n in names) + "   change")
+    for k in runs[dirs[0]][0]["metrics"]:
+        meds, row = [], []
+        for d in dirs:
+            xs = [r["metrics"][k]["value"] for r in runs[d] if k in r["metrics"]]
+            med = statistics.median(xs)
+            meds.append(med)
+            row.append({"values": xs, "checks": sorted({r["metrics"][k]["check"] for r in runs[d] if k in r["metrics"]})})
+        ch = 100.0 * (meds[-1] - meds[0]) / meds[0] if meds[0] else 0.0
+        out["metrics"][k] = {"medians": meds, "change_pct": ch, "runs": row}
+        same = "" if row[0]["checks"] == row[-1]["checks"] else "  CHECK DIFFERS"
+        print(f"{k:48} " + " ".join(f"{m:>22,.1f}" for m in meds) + f"   {ch:+.4f}%{same}")
+    json.dump(out, open(a.out, "w"), indent=1)
 
 
 def cmd_noise(a):
@@ -467,7 +503,10 @@ def group_noise(k, noise, rows, own):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["build", "measure", "check", "update", "noise"])
+    ap.add_argument("command", choices=["build", "measure", "check", "update", "noise", "ab"])
+    ap.add_argument("--root", default=None, help="build: the tree to build (default: this one)")
+    ap.add_argument("--bin-dirs", default="", help="ab: the builds, comma-separated (A first)")
+    ap.add_argument("--work", default=None, help="keep the measurements' files here")
     ap.add_argument("--target-dir", default=os.path.join(ROOT, "target", "perfgate"))
     ap.add_argument("--lto", default="fat", choices=["fat", "thin"])
     ap.add_argument("--bin-dir", default=os.path.join(ROOT, "target", "perfgate", "perfgate"))
@@ -486,7 +525,7 @@ def main():
     a = ap.parse_args()
     if a.command == "update" and not (a.why and re.match(r"^(new|faster|fix|untouched):\s*\S", a.why)):
         sys.exit("error: --why needs a kind and a reason: `new: …`, `faster: …`, `fix: …` or `untouched: …`")
-    {"build": cmd_build, "measure": cmd_measure, "check": cmd_check, "update": cmd_update, "noise": cmd_noise}[a.command](a)
+    {"build": cmd_build, "measure": cmd_measure, "check": cmd_check, "update": cmd_update, "noise": cmd_noise, "ab": cmd_ab}[a.command](a)
 
 
 if __name__ == "__main__":
