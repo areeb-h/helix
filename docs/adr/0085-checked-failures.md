@@ -1,8 +1,8 @@
 # ADR 0085 — Checked failures: what a function can fail with is part of its type
 
 - **Status:** Accepted (design). Decided on the user's delegation, 2026-12-05. Building it is
-  gated on the comparison in section 10, measured on the invoice app; the open questions at the
-  end are the user's.
+  gated on the comparison in section 10, measured on the invoice app; its open questions were
+  decided as recorded at the end; nothing it adds may make an existing program slower.
 - **Date:** 2026-12-05
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -331,9 +331,9 @@ lowering). The plan's comparison C (alongside its measure 2) counts both.
 - `Tried[T]` becomes `Tried[T, F]`, with `F` defaulting to nothing checked (`error: String`), so
   ADR 0080's examples are unchanged.
 
-## Open questions for the user
+## Decisions taken (2026-12-05)
 
-1. **The mandatory `?` mark** (section 2). Recommended: required, for the reason ADR 0004 gave. The
-   alternative (Koka's) infers propagation silently and shows failing calls only in the editor.
-2. **The build gate of section 10.** Recommended as written: the comparison is cheap (three
-   workflows, both styles, as documents), and the user made it the condition.
+1. **The `?` mark is required** wherever a failure can leave (section 2), for the reason ADR 0004
+   gave: a reader sees every point where control can leave without an editor.
+2. **The build gate of section 10 stands**: checked failures are built only if the invoice app,
+   written both ways, shows them no longer than `Result` values and shorter at `map` sites.

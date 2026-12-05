@@ -1,7 +1,7 @@
 # ADR 0083 — Strict typing as the destination: every expression typed, types written at the edges
 
-- **Status:** Accepted (design). Decided on the user's delegation, 2026-12-05; the open questions
-  at the end are the user's.
+- **Status:** Accepted (design). Decided on the user's delegation, 2026-12-05; its open questions were
+  decided as recorded at the end; nothing it adds may make an existing program slower.
 - **Date:** 2026-12-05
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -215,8 +215,8 @@ designed again, as `Type.Variant` qualification or an import form, not a leading
 
 | | Budget | How it is measured |
 |---|---|---|
-| **Run time** | **Zero.** Strictness only refuses programs; it adds no operation, no tag and no check to one that runs. Bounds are erased; a generic body is compiled once. | ADR 0080's test (bytecode identical with and without annotations) extended to strict modules: `helix fix --strict` on each example must leave its bytecode byte-identical. |
-| **Check time, source mode** | Today checking is 19% of a small app's start-up (ADR 0080 §5; stopwatch 156 M instructions). Strict checking of a module may cost at most **1.5× that module's milestone-3 check** (≤ +10% of the stopwatch's start-up if it were strict), because it checks bodies the permissive checker skipped. | A `check` group in ADR 0079's gates: instructions for `helix check` on the gallery, the typed starter, and the invoice app (strict), each with the diagnostics' hash as its correctness check; report at 0.3%, fail at 1%. |
+| **Run time** | **Zero, and a route to faster.** Strictness only refuses programs; it adds no operation, no tag and no check to one that runs. A strict module also tells the compiler what each value is everywhere, which today it knows only where it infers it; using that to emit typed operations (no type dispatch on `+`, field reads by slot) is a separate change with its own measurement, not a promise of this ADR. Bounds are erased; a generic body is compiled once. | ADR 0080's test (bytecode identical with and without annotations) extended to strict modules: `helix fix --strict` on each example must leave its bytecode byte-identical. |
+| **Check time, source mode** | **No program gets slower.** Loose modules are checked exactly as today (their check is unchanged, by the same gate). A strict module checks bodies the permissive checker skipped, so strict mode may not ship until a strict module's whole front end (check, fold, resolve, compile) costs no more than today's permissive front end for the same module, on every gate app. The room comes from milestone 5's front-end work, measured before this lands: the checker without `core::fmt` on its hot path (28-38% of check today) and the cheaper fold (41% of start-up). Edition 2 makes strict the default only once that holds for every example. | A `check` group in ADR 0079's gates: instructions for the whole front end on the gallery, the typed starter and the invoice app, loose and strict, each with the diagnostics' hash as its correctness check; strict must be at or below the loose baseline recorded before this ADR is built; report at 0.3%, fail at 1%. |
 | **Check time, built apps** | **Zero at launch.** Milestone 5's verified bundles carry the compiled program, so checking happens at `helix build`, not at start. The budget above then applies to build time and to `helix run` on source. | The start-up gate measures bundles separately from source once they exist. |
 | **Binary size** | The bounds and the strict pass are checker code: budgeted at 150 KB on the Android library (11.5 MB of a 12.7 MB budget today). | `binary-size.md`'s measurement on the mobile profile. |
 
@@ -246,11 +246,11 @@ designed again, as `Type.Variant` qualification or an import form, not a leading
 - `helix fix --strict` and `--edition 2` are tools to build: inferred types written back as
   annotations, in the style the formatter uses.
 
-## Open questions for the user
+## Decisions taken (2026-12-05)
 
-1. **One-file scripts in edition 2.** Strict by default everywhere (recommended: a script that
-   reads a CSV gets its schema written once by `helix fix`, and `## loose` is one line), or loose
-   by default for a file run without a `helix.toml` (ADR 0037's scripting surface stays shortest)?
-2. **The `check`-time budget of 1.5×** (section "Costs"). Recommended as stated; a tighter budget
-   would forbid checking generic bodies per call, a looser one would let source-mode start-up
-   grow past what `helix run` users notice (+10% of 30 ms).
+1. **One-file scripts are strict by default in edition 2**, like every module; `## loose` is the
+   one-line opt-out, and `helix fix --strict` writes a script's types (a CSV's schema included)
+   once.
+2. **No check-time allowance.** A strict module's front end may cost no more than today's
+   permissive one for the same module (section "Costs"); strict mode waits for the front-end
+   savings that make that true, rather than spending start-up on it.

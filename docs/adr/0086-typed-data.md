@@ -1,7 +1,7 @@
 # ADR 0086 — Typed data: query plans over declared schemas, transactions, and a durable outbox
 
-- **Status:** Accepted (design). Decided on the user's delegation, 2026-12-05; the open questions
-  at the end are the user's.
+- **Status:** Accepted (design). Decided on the user's delegation, 2026-12-05; its open questions were
+  decided as recorded at the end; nothing it adds may make an existing program slower.
 - **Date:** 2026-12-05
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -158,13 +158,20 @@ help: a query can use columns only in column expressions (comparisons, arithmeti
 | `missing` sorts first ascending (frames) | `ORDER BY … ASC NULLS FIRST`, `DESC NULLS LAST` |
 | `/` is IEEE division (ADR 0048: `7 / 2` is 3.5) | `CAST(a AS double precision) / b` |
 | `//` floors | `floor(a / b)` (PostgreSQL `div` truncates) |
-| strings compare by code point | `COLLATE "C"` on string comparisons and `ORDER BY` |
+| strings compare by code point | nothing per query: the columns are byte-ordered (below) |
 | `==` with `missing` is `missing`, and `where` drops it | `=`, whose `NULL` `WHERE` drops |
 | `s.contains(x)`, `starts_with` | `LIKE` with `%` and `_` in the parameter escaped |
 | `x in xs` | `= ANY($n)` (PostgreSQL), an expanded list (SQLite) |
 
-`COLLATE "C"` can stop an index built with another collation from being used; `helix query
-explain` (section 8) shows the plan the database chose and says when this is why.
+Code-point order is kept without writing `COLLATE` into queries, which would stop an index built
+with the column's own collation from being used. UTF-8 bytes sort in code-point order, so a
+byte-ordered column already sorts as Helix does: SQLite's default collation (`BINARY`) is that,
+and on PostgreSQL the column is declared `COLLATE "C"`, which `helix db diff` writes. The schema
+check when `database()` opens (section 1) reads each text column's collation from the catalogue;
+a column that is compared or ordered in a plan and is not byte-ordered is an error naming the
+`ALTER TABLE … ALTER COLUMN … TYPE text COLLATE "C"` that fixes it, or the schema declares the
+column `Text[collate: "<name>"]`, and plans on it then sort as the database does, which the type
+says. Queries use the indexes the database has.
 
 ### 3. Transactions
 
@@ -231,8 +238,10 @@ fn main() = outbox.run(db, deliver, batch: 50, max_attempts: 10)?
   row delivered in its own short transaction **after** `handle` returns. A failure records
   `last_error`, increments `attempts` and sets `available_at` by exponential backoff with
   jitter; after `max_attempts` the row is dead (`dead_at`), and `outbox.dead(db)` lists dead rows
-  for a person to retry or drop. It waits on PostgreSQL's `LISTEN`/`NOTIFY` (an `append` sends a
-  `NOTIFY` at commit) and polls otherwise.
+  for a person to retry or drop. It never polls: on PostgreSQL it waits on `LISTEN`/`NOTIFY` (an `append`
+  sends a `NOTIFY` at commit); in one process (SQLite), the commit that appended wakes it
+  directly; and its only timer is set to the earliest `available_at` among rows waiting for a
+  retry. With nothing to deliver it has no wake-ups.
 - **Delivery is at least once.** A worker that stops after `handle` returned and before the mark
   committed delivers the event again. That is stated in the type: `handle` receives a
   `Delivery[E] = {key: Uuid, event: E, attempt: Int}`, and `key` is the same on every attempt.
@@ -300,7 +309,7 @@ Each command maps onto what exists, and only the difference is new:
 | Command | Exists | New |
 |---|---|---|
 | `helix explain issue_invoice` | `helix effects issue_invoice` gives the authority closure (does and carries, `unknown` where it cannot see), `src/effects.rs`. | One report adding: the declared and inferred failure set (ADR 0085); the tables read and written, from the plans in the closure; external calls, and whether any is inside a transaction; outbox events appended. `helix explain H0412` (ADR 0068's diagnostic codes) keeps working: a code is recognised by its form. |
-| `helix query explain pending` | `q.sql()`, a pure method giving `{text, params}`. | The command evaluates the named plan with no authority (building a plan is pure), prints the SQL, the parameters (named after the bindings they came from), the result type, and with `--connect` the database's `EXPLAIN`, noting when `COLLATE "C"` or a cast prevents an index. |
+| `helix query explain pending` | `q.sql()`, a pure method giving `{text, params}`. | The command evaluates the named plan with no authority (building a plan is pure), prints the SQL, the parameters (named after the bindings they came from), the result type, and with `--connect` the database's `EXPLAIN`, noting when a cast prevents an index. |
 | `helix contract diff` | `helix review`'s two-revision comparison (ADR 0068 Part 5). | ADR 0084 §8. |
 | `helix replay failed-session.json` | `src/tape.rs`: every impure builtin's result is taped and returned on replay, a different call stops the replay and is named, and an unwritable value is taped as `{"opaque": "<type>"}`. | Query results are written as rows (they are arrays of records, so no longer opaque) with the plan's SQL fingerprint, so a replay that builds a different query stops and names it. Each run ends with a list of **uncaptured effects**: every opaque value the replay needed, every effect a non-recording build made, and every outbox event the session appended (delivered later, outside the session). Failures are taped as results (ADR 0085 §7). |
 
@@ -308,9 +317,9 @@ Each command maps onto what exists, and only the difference is new:
 
 | | Budget | How it is measured |
 |---|---|---|
-| **Run time: building and translating a plan** | Plans are small records; translation walks one. The SQL text is cached per plan *shape* (the plan with its parameters removed), so a query run in a loop translates once. Budget: building and translating `pending` costs at most 50 k instructions the first time and 5 k when cached, against a database round trip of about 1–5 ms. | `bench/general/query`: build and translate the invoice app's 12 plans 10⁴ times, no database, gated by ADR 0079 on three engines; correctness: the SQL texts' hash. |
+| **Run time: building and translating a plan** | **No slower than the same query written by hand.** A plan whose shape is fixed in the source (the usual case: every `where`, `order_by` and `select` is a direct call) is translated when the program is compiled, so at run time it is a constant SQL text plus its parameters, which is what `sql"…"` already costs. A plan whose shape depends on run-time values (a `where` added in an `if`) is translated once per shape and cached; budget for that first translation: 50 k instructions, against a database round trip of 1–5 ms. | `bench/general/query`: the invoice app's 12 plans run 10⁴ times with no database, against the same queries written as `sql"…"`, gated by ADR 0079 on three engines; fixed-shape plans must be at or below the hand-written cost; correctness: the SQL texts' hash. |
 | **Run time: schema check** | One catalogue query when `database()` opens. | Timed in the invoice app's integration test. |
-| **Run time: outbox** | One extra `INSERT` per event, inside a transaction that was being made anyway; the worker idles on `LISTEN` with no wake-ups, or polls once a second without it. | The invoice app's benchmark (writes per second with and without an event) and ADR 0079's idle measurement on the worker. |
+| **Run time: outbox** | One extra `INSERT` per event, inside a transaction that was being made anyway; the worker has no wake-ups when nothing is due (it never polls). | The invoice app's benchmark (writes per second with and without an event) and ADR 0079's idle measurement on the worker. |
 | **Run time: programs that use none of this** | Zero: the old verbs are unchanged and plans exist only where written. | ADR 0079's existing gates. |
 | **Check time** | Column expressions are checked against the row type as record field reads are. Within ADR 0083's budget. | ADR 0083's `check` gate on the invoice app. |
 | **Binary size** | The translator, the outbox and the schema check are behind the existing `db` and `postgres` features; budget 150 KB with both. | `binary-size.md`'s measurement. |
@@ -344,13 +353,15 @@ Each command maps onto what exists, and only the difference is new:
   translator; `helix` gains `db diff`, `query explain`, `explain`, and uncaptured-effect reports
   on replay.
 
-## Open questions for the user
+## Decisions taken (2026-12-05)
 
-1. **Column expressions (`@status == Draft`) rather than the lambda of the sketch** (section 2).
-   Recommended, for the reasons given; the cost is that `@` must be learned, which frames already
-   ask.
-2. **External calls in a transaction refused unless `allow:`ed** (section 3). Recommended; the
-   alternative is a `--lint` note.
-3. **`COLLATE "C"` by default** for string comparison and order, so that the database sorts as
-   Helix does (section 2). Recommended; the alternative is the database's collation, which
-   differs between servers and from local arrays.
+1. **Queries use column expressions (`@status == Draft`)** rather than lambdas (section 2): they
+   are already restricted, already values and already compiled by the frame engine, and anything
+   that cannot become SQL is a check error, never a run-time "could not be translated".
+2. **External calls in a transaction are refused unless `allow:`ed** (section 3).
+3. **No `COLLATE` in queries.** Code-point order comes from byte-ordered columns, checked against
+   the catalogue when the database opens (section 2), so plans keep the database's indexes; a
+   column declared `Text[collate: …]` sorts as the database does, and its type says so.
+4. **Fixed-shape plans are translated when the program is compiled** and cost no more at run
+   time than the same query written as `sql"…"`; the outbox worker never polls (section
+   "Costs").

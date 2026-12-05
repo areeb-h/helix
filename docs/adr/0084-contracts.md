@@ -1,7 +1,7 @@
 # ADR 0084 — Contracts: refinements and brands checked once at the boundary, and everything one declaration derives
 
-- **Status:** Accepted (design). Decided on the user's delegation, 2026-12-05; the open questions
-  at the end are the user's.
+- **Status:** Accepted (design). Decided on the user's delegation, 2026-12-05; its open questions were
+  decided as recorded at the end; nothing it adds may make an existing program slower.
 - **Date:** 2026-12-05
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -272,7 +272,7 @@ NetworkFailure]` in its model and renders it with an exhaustive `match`: no new 
 | | Budget | How it is measured |
 |---|---|---|
 | **Run time: brands, refinements statically** | **Zero.** | ADR 0080's bytecode-identity test, with brands and refinements stripped. |
-| **Run time: `decode`** | One walk per decoded value, plus each refinement's predicate once per value. Budget: decoding a 10-field `CreateInvoice` costs at most 3× parsing its JSON. A program that does not decode runs nothing new. | A `bench/general/decode` program (10,000 bodies, valid and invalid), instructions gated by ADR 0079 on three engines, with the problems' hash as its correctness check. |
+| **Run time: `decode`** | **No slower than reading the data untyped today.** Where `decode` is applied to data as it is read (`decode(read_json(f))`, a request body, a form, a table row), the checker rewrites the pair into one schema-directed parse: the descriptor says which keys to expect, field names are interned once per type rather than per value, and the target records are built directly, so no intermediate `Json` value is made and thrown away. Budget: a fused decode of a 10-field `CreateInvoice`, refinements included, costs at most what `read_json` of the same text costs today (and is expected to cost less, since it builds by slot and stops at the first malformed byte). `decode` of a value already in memory is one walk, paid only where written. A program that does not decode runs nothing new. | A `bench/general/decode` program (10,000 bodies, valid and invalid), fused and unfused, instructions gated by ADR 0079 on three engines against today's `read_json` of the same bodies, with the problems' hash as its correctness check. If the fused path misses the budget, `decode` does not land. |
 | **Run time: forms** | `rm.limits` is a constant folded once. | The gallery's start-up gate. |
 | **Check time** | Refinements are named types (a name and arguments compared); folding a predicate on a literal is bounded by the folder's existing budget. Budget: within ADR 0083's check budget. | ADR 0083's `check` gate on the invoice app. |
 | **Build time** | `helix web openapi`, `helix contract diff`: tools, never at launch. | Not gated; timed in CI. |
@@ -315,13 +315,13 @@ NetworkFailure]` in its model and renders it with an exhaustive `match`: no new 
   0027's file-scoped shadowing keeps that file working, and its function should be renamed when
   the file is next edited.
 
-## Open questions for the user
+## Decisions taken (2026-12-05)
 
-1. **Response types decoded leniently at clients** (section 8), so that adding an optional
-   response field does not break Helix clients. Recommended. The alternative keeps every record
-   closed and makes every response addition a coordinated release.
-2. **`Id[T](raw)` allowed anywhere** (section 2), listed by `helix review`, rather than only in
-   the module that declares `T`. Recommended: tests and fixtures need ids, and a brand protects
-   against mistakes, not against the program's author.
-3. **The currency list**: all of ISO 4217 in `std.money` (about 180 literals; recommended, so
-   any remittance corridor type-checks), or the ones the invoice app uses.
+1. **Clients decode response types leniently** (section 8): an unknown field in a response is
+   ignored, so adding an optional response field breaks no Helix client. Requests stay closed.
+2. **`Id[T](raw)` is allowed anywhere** (section 2) and `helix review` lists each one: tests and
+   fixtures need ids, and a brand protects against mistakes, not against the program's author.
+3. **`std.money` declares all of ISO 4217** (about 180 literals), so any remittance corridor
+   type-checks. They are names in a type, loaded only by a program that imports `std.money`.
+4. **A fused `decode` costs no more than an untyped read today** (section "Costs"), or `decode`
+   does not land.

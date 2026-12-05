@@ -119,11 +119,11 @@ cases and client scenarios written once, run against each):
 | **B0** | **Today's Helix**: `listen` with hand routing (as `examples/api/event_server.helix`), `postgres_query`/`postgres_execute` with SQL text, `begin`/`commit` transactions, records, `raise` and `try`, validation by hand, an outbox table written by hand. | Yes: first (section 4). It is also the acceptance suite's first target. |
 | **H** | **Helix with ADRs 0080–0086** | Yes, as the features land. |
 | **C1** | **Laravel 11** (PHP): Eloquent models, migrations, FormRequest validation, API Resources, policies, queued jobs on the database queue dispatched `afterCommit` (which is a transactional outbox when the queue is the same database), Scribe or L5-Swagger for OpenAPI. | Described: a written reference design (files, classes, definitions per workflow) following the framework's documented conventions. |
-| **C2** | **Axum + sqlx** (Rust): serde and `validator` for bodies, `sqlx::query_as!` checked against a live database at compile time, `thiserror` enums per module, `utoipa` for OpenAPI, `tokio::try_join!` for the dashboard, a hand-written outbox table and worker. | Described, as C1. |
+| **C2** | **Axum + sqlx** (Rust): serde and `validator` for bodies, `sqlx::query_as!` checked against a live database at compile time, `thiserror` enums per module, `utoipa` for OpenAPI, `tokio::try_join!` for the dashboard, a hand-written outbox table and worker. | Built, to the same specification and acceptance suite as H, for measure 6; also counted on measures 1–5. |
 
 Measures 1–3 are counted on all four (on C1 and C2 from their reference designs); measures 4 and
-5 need running code and compare B0 and H. If measured comparators are wanted, C2 is the one to
-build (open question 1).
+5 need running code and compare B0 and H. C2 is built for real for the performance
+measure (decision 1).
 
 ### Measure 1: how many definitions change when a field changes
 
@@ -235,6 +235,18 @@ runs per task and implementation) as a repeatable stand-in.
 until then; defects left, found by a hidden extension of the acceptance suite and a review
 checklist; for the agent, tool calls and tokens.
 
+### Measure 6: speed and resources
+
+**Workloads**, on the same machine and the same PostgreSQL, each implementation built as it ships
+(H from a milestone 5 bundle, C2 in release): `POST /invoices` (decode, transaction, outbox
+append), `GET /invoices?status=draft` (a page of 25), and the dashboard's three parallel reads.
+
+**Counted:** requests per second at saturation; p50 and p99 latency at half of that; allocations
+per request and peak memory; cold start to the first answered request; idle wake-ups of the API
+and the outbox worker over 60 s; and for H, instructions per request under callgrind, gated by
+ADR 0079 like every other benchmark. B0 runs the same workloads, so the effect of the new
+features on Helix's own speed is measured separately from the gap to Rust.
+
 ### What counts as success
 
 Set before building, so the result cannot move the bar:
@@ -247,6 +259,7 @@ Set before building, so the result cannot move the bar:
 | 3 | need at most half of B0's lines with `helix explain`, and no more than C2's without it |
 | 4 | hold every invariant in 100 of 100 runs of each scenario |
 | 5 | take no longer than B0 for the median participant, with no defects left |
+| 6 | be no slower than B0 on every workload and use no more memory, with zero idle wake-ups; the gap to C2 is reported as measured |
 
 A miss is reported as a miss, with the ADR it implicates.
 
@@ -259,17 +272,21 @@ A miss is reported as a miss, with the ADR it implicates.
 | 2 | Comparison C, written as documents | ADR 0085's design |
 | 3 | H's server and worker: contracts, checked failures, typed queries, transactions, outbox | milestone 3b (road-to-1.0) |
 | 4 | The dashboard's parallel load | milestone 1's background tasks |
-| 5 | Measures 1–5 | all of the above |
+| 5 | **C2**, built to the same acceptance suite | nothing new |
+| 6 | Measures 1–6 | all of the above |
 
 Phase 0 can start now; it costs nothing the roadmap does not already have, and it gives every
 later phase its baseline and its tests.
 
-## 5. Open questions for the user
+## 5. Decisions taken (2026-12-05)
 
-1. **Build C2 (Axum + sqlx) for real**, or keep the comparators as reference designs?
-   Recommended: describe them, and build C2 only if H's results on measures 1–3 are close to its
-   reference design's, where a written design could be argued with. Estimated cost of building
-   it: about the size of B0.
-2. **The partner integration**: a fake partner in the test harness (recommended), or a real
-   remittance partner's sandbox API, which would make the app a real demonstration and make CI
-   depend on that sandbox.
+1. **C2 (Axum + sqlx) is built for real**, not only described. Without it there is no measured
+   evidence on speed, and the web plan already requires every server phase to land with a
+   benchmark row against Axum. It is built to the same specification as H, against the same
+   PostgreSQL, and adds a sixth measure: requests per second, p50 and p99 latency, allocations per
+   request and peak memory for the three workflows, plus cold start-up and idle wake-ups of the
+   API and the outbox worker. H's budget on that measure is the one every ADR here states: no
+   slower than today's Helix doing the same work by hand, and the gap to C2 reported as measured,
+   never hidden. C1 (Laravel) stays a reference design.
+2. **The partner is a fake** in the test harness, so CI depends on nothing outside it; a real
+   sandbox can be added as a manual demonstration later.
