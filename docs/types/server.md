@@ -1,7 +1,7 @@
 # Worked example: a server's requests and responses
 
-In the syntax of [ADR 0080](../adr/0080-declared-types.md) and [0081](../adr/0081-exhaustive-match.md),
-not built yet, so not run. A notes API for the loop in `examples/api/event_server.helix`: the raw request is read
+In the syntax of [ADR 0080](../adr/0080-declared-types.md), [0081](../adr/0081-exhaustive-match.md),
+[0085](../adr/0085-checked-failures.md) and [0087](../adr/0087-breaking-now.md), not built yet, so not run. A notes API for the loop in `examples/api/event_server.helix`: the raw request is read
 once into a `Request` (a body through `decode`), `answer` decides every `Request`, and `reply`
 gives every `Response` its status. Below it, a client of the API and a webhook from another
 service whose events are told apart by a `type` field, not `msg`: the same facility, with a
@@ -9,7 +9,7 @@ different discriminant.
 
 ```helix
 
-## A small notes API (ADR 0080-0081, syntax not yet built). A raw HTTP request is read once into a
+## A small notes API (ADR 0080-0087, syntax not yet built). A raw HTTP request is read once into a
 ## Request; every Request gets an answer; every answer has a status. Run with event_server's loop.
 
 type Note = {id: Int, text: String, pinned: Bool = false}
@@ -33,7 +33,7 @@ type Reply = {status: Int, text: String}
 
 fn parse(req: Http) -> Request = do {
   parts = req.path.split("/").filter((p) => p != "")
-  id = if parts.count() == 2 then (try to_int(parts[1])).value else missing
+  id = if parts.count() == 2 then (to_int(parts[1]) catch { Invalid(..) => missing }) else missing
   match (req.method, parts.first() ?? "", id) {
     ("GET", "notes", missing) => List,
     ("GET", "notes", n) => Get(n),
@@ -44,19 +44,16 @@ fn parse(req: Http) -> Request = do {
   }
 }
 
+## A body that does not fit is a failure, Invalid, listing every problem; it becomes a Request too.
 fn create(body: String) -> Request = do {
-  r: Tried[NewNote] = try decode(body.parse_json())
-  match r {
-    {ok: true, value: v} if v.text.trim() == "" => Malformed("text is empty"),
-    {ok: true, value: v} => Create(text: v.text.trim(), pinned: v.pinned),
-    {ok: false, error: why} => Malformed(why),
-  }
-}
+  v: NewNote = decode(body.parse_json())
+  if v.text.trim() == "" then Malformed("text is empty") else Create(text: v.text.trim(), pinned: v.pinned)
+} catch { Invalid(problems: ps) => Malformed(ps.map((p) => p.message).join("; ")) }
 
 fn change(id: Int, body: String) -> Request = do {
-  r: Tried[Change] = try decode(body.parse_json())
-  if r.ok then Pin(id: id, pinned: r.value.pinned) else Malformed(r.error)
-}
+  c: Change = decode(body.parse_json())
+  Pin(id: id, pinned: c.pinned)
+} catch { Invalid(problems: ps) => Malformed(ps.map((p) => p.message).join("; ")) }
 
 fn find(s: Store, id: Int) -> Note? = s.notes.filter((n) => n.id == id).first()
 
@@ -99,8 +96,9 @@ fn handle(s: Store, req: Http) -> (Store, Reply) = do {
 
 # --- The other side: a client, and someone else's webhook ---------------------------------------
 
-## A client of this API reads the body into the declared type, once.
-fn notes(base: String) -> Array[Note] = decode(http_get("{base}/notes").body.parse_json())
+## A client of this API reads the body into the declared type, once. It reaches the network only
+## through the Net it is given (ADR 0087 E), and passes on what can fail (`?`, ADR 0085).
+fn notes(net: Net, base: String) -> Array[Note] = decode(net.get("{base}/notes")?.body.parse_json()?)?
 
 ## Another service's events, with its own discriminant (`type`, not `msg`): a union of records.
 type Hook = {type: "push", ref: String, commits: Int}
@@ -114,9 +112,9 @@ fn describe(h: Hook) -> String = match h.type {
 }
 
 fn on_hook(body: String) -> String = do {
-  r: Tried[Hook] = try decode(body.parse_json())
-  if r.ok then describe(r.value) else "ignored: {r.error}"
-}
+  h: Hook = decode(body.parse_json())
+  describe(h)
+} catch { Invalid(problems: ps) => "ignored: {ps[0].message}" }
 ```
 
 What the declarations buy:
@@ -126,20 +124,22 @@ What the declarations buy:
   response.
 - A body is checked once, where it arrives (`decode` into `NewNote`), with the default for
   `pinned` filled. Past `parse`, nothing re-checks a field: `answer` reads `t` as a `String`.
-- `Tried[NewNote]` is a union of two records told apart by `ok` (ADR 0080 §2), so `create`'s
-  `match r` is checked for both outcomes, and `v` in the `ok: true` arms is a `NewNote`.
+- A body that does not fit is a failure (`Invalid`, ADR 0085), not an error: `create` and
+  `change` must `catch` it, and the checker would refuse them if they did not, because neither
+  declares a failure. Past the `decode`, `v` is a `NewNote`. (`try` is only for containing bugs,
+  ADR 0087 F.)
 - The webhook's `Hook` is a union of records with the discriminant `type`: matching on `h.type`
   narrows `h` (ADR 0081 §4), so `h.commits` is readable only in the `"push"` arm.
 
 ## The mistakes it catches
 
-### A response with no status: the `Deleted` arm of `reply` deleted (line 78)
+### A response with no status: the `Deleted` arm of `reply` deleted (line 75)
 
 ```text
 error: this `match` does not handle every Response: `Deleted` has no arm
-  --> server.helix:74:34
+  --> server.helix:71:34
    |
-74 | fn reply(r: Response) -> Reply = match r {
+71 | fn reply(r: Response) -> Reply = match r {
    |                                  ^^^^^^^
 help: add `Deleted => …`, or `_ => …` if ignoring the rest is what you mean
 ```
@@ -166,36 +166,36 @@ error: `parse` returns a Request, but `NotFound` is a Response
 help: `parse` only reads the request; whether note `n` exists is `answer`'s to decide
 ```
 
-### A note without its default: `note: Note = {id: s.next, text: t}` (line 56)
+### A note without its default: `note: Note = {id: s.next, text: t}` (line 53)
 
 ```text
 error: this Note has no `pinned`
-  --> server.helix:56:18
+  --> server.helix:53:18
    |
-56 |     note: Note = {id: s.next, text: t}
+53 |     note: Note = {id: s.next, text: t}
    |                  ^^^^^^^^^^^^^^^^^^^^^
 help: add `pinned: false`, or build it with `Note(id: s.next, text: t)`, which fills the default
 ```
 
-### A misspelt event type in someone else's webhook: `"psuh"` (line 100)
+### A misspelt event type in someone else's webhook: `"psuh"` (line 98)
 
 ```text
 error: `"psuh"` is not a `type` of Hook
-  --> server.helix:100:3
-    |
-100 |   "psuh" => "{h.commits} commits to {h.ref}",               # h is narrowed: it has `commits`
-    |   ^^^^^^
+  --> server.helix:98:3
+   |
+98 |   "psuh" => "{h.commits} commits to {h.ref}",               # h is narrowed: it has `commits`
+   |   ^^^^^^
 help: did you mean `"push"`? Hook's types: "push", "ping", "release"
 ```
 
 ### A body that does not fit: at run time, as a response
 
-`decode` raises where the data enters, and `create` turns that into a 422; the message names the
-place, so the client is told what to fix:
+`decode` fails `Invalid` where the data enters, with every problem, and `create` catches it and
+turns it into a 422; each message names its place, so the client is told everything to fix at once:
 
 ```text
 $ curl -X POST localhost:8080/notes -d '{"txt": "milk"}'
-{"error": "the value does not fit NewNote: `txt` is not a field of NewNote (did you mean `text`?)"}
+{"error": "`txt` is not a field of NewNote (did you mean `text`?); `text` is required"}
 ```
 
 Today the same server, untyped, stores a note whose `text` is `missing` and fails later, when a

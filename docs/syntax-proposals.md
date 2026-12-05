@@ -16,7 +16,7 @@ Several come from building a real app this month (the rust-mobile calculator).
 | S4 | Nested record update | `{...m, a: {...m.a, b: v}}` noise | parser (desugar) |
 | S5 | `try … else` | load-or-default boilerplate | parser (desugar) |
 | S6 | Trailing blocks for children | bracket-heavy UI code | parser, careful rule |
-| S7 | Exact decimal literals | `rational(1, 10)` for 0.1 | lexer, value |
+| S7 | Exact decimal literals (decided: a `Decimal`, ADR 0087 G) | `rational(1, 10)` for 0.1 | lexer, value |
 | S8 | Message lint — **built, [ADR 0072](adr/0072-the-message-lint.md)** | swallowed misspelt messages | `helix check` only |
 | S9 | `fn f(x) { … }` block bodies | `= do { … }` ceremony | parser (desugar) |
 | S10 | Small gaps: `t.0`, `..=`, `x in xs` — **built, [ADR 0073](adr/0073-positions-inclusive-ranges-membership.md)** | papercuts | parser |
@@ -154,6 +154,12 @@ total = price * 3                           # 59.97, exactly
 The `d` suffix makes a `Rational` (arbitrary precision, already a value type). Printing a
 rational whose denominator is a power of ten as a decimal is part of the proposal (today it
 prints `1999/100`). Mixing with `Float` follows today's rational rules.
+
+**Decided (ADR 0087 G, 2026-12-05): the `d` suffix makes a built-in `Decimal`, not a
+`Rational`.** A Decimal is a 64-bit coefficient and a scale, held in the value itself (no
+allocation, where a Rational allocates per value); `+ - *` are exact and overflow is an error;
+`/` asks for a scale and a rounding mode; it does not mix silently with `Float`. Exact fractions
+stay `rational(a, b)`. Money (`std.money`, ADR 0084 §3) uses it at its edges.
 
 ## S8. The message lint
 

@@ -1,6 +1,9 @@
 # ADR 0072 — The message lint: what the view sends, held against what `update` handles
 
 - **Status:** Accepted — implemented (`src/msglint.rs`, `helix check --lint`)
+  **To be removed by [ADR 0087](0087-breaking-now.md) B (2026-12-05)**: with typed messages in one
+  change and no string messages, the checker reports what the lint inferred; its "never sent"
+  finding becomes the checker's "never constructed" note.
 - **Date:** 2026-12-03
 - **Deciders:** Areeb + Claude
 - **Related:**

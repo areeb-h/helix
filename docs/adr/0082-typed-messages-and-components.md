@@ -1,6 +1,9 @@
 # ADR 0082 — Typed messages and components: `update(m, e: Msg)`, `rm.button("Save", Save)`, and the way there
 
-- **Status:** Accepted (design; built in milestone 3, Types people can declare)
+- **Status:** Accepted (design; built in milestone 3, the typed language). **Revised by
+  [ADR 0087](0087-breaking-now.md) (2026-12-05)**: one change, no string messages, host events
+  as the app's own variants, no message lint; see "Revision" at the end. Sections 2, 3, 4 and 6
+  are written as revised.
 - **Date:** 2026-12-04
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -54,13 +57,13 @@ fn update(m: Model, e: Msg) -> Model = match e {
 ```
 
 A variant is the event the page already sends (`Draft("Buy milk")` is `{msg: "Draft", value:
-"Buy milk"}`, ADR 0080 §2), so the runtime hands a typed `update` exactly what it hands an untyped
-one: no conversion, no new frame field, no renderer change. The `match` is written out as today's
+"Buy milk"}`, ADR 0080 §2), so the runtime hands a typed `update` exactly what it hands an
+`update` today: no conversion, no new frame field, no renderer change. The `match` is written out as today's
 `match e.msg` (ADR 0080 §5), so an event costs what it costs now.
 
 An event no arm matches — a page left open across a reload that renamed a variant — raises in
 `update`, which std.ui already treats as a failed event (the model is kept and the failure
-reported), where an untyped app's `_ => m` swallowed it.
+reported), where today's `_ => m` swallowed it.
 
 ### 2. std.ui declares the view's type, and `ui.app` ties the three together
 
@@ -68,16 +71,18 @@ std.ui exports, as ordinary declarations:
 
 ```helix
 export type Node[M] = {tag: String, props: Props[M], children: Array[Node[M]], text?: String}
-export type Message[M] = M | M.msg                     # a message, or its name (the old spelling)
+export type Message[M] = M                             # a whole message: a constructor, with its payload
 export type Props[M] = {
   class?: String, id?: String, role?: String, key?: String | Int, value?: Any,
   click?: Message[M], dblclick?: Message[M], contextmenu?: Message[M], dismiss?: Message[M],
-  input?: M(String) | M.msg, change?: M(Any) | M.msg, submit?: Message[M] | M(Dict[String, String]),
-  scroll?: M(Float) | M.msg, keydown?: M(String) | M.msg, resize?: M(Float) | M.msg,
-  drag?: M(Any) | M.msg, reorder?: M(Reorder) | M.msg, drop?: M(Any) | M.msg,
+  input?: M(String), change?: M(Any), submit?: Message[M] | M(Dict[String, String]),
+  scroll?: M(Float), keydown?: M(String), resize?: M(Float),
+  drag?: M(Any), reorder?: M(Reorder), drop?: M(Any),
   aria?: Record, style?: Record, attrs?: Record, data?: Record, …               # every prop src/view.rs renders
 }
-export type Sub[M] = {every: Float, msg: M(Float) | M | M.msg, once?: Bool} | {environment: M(Environment) | M.msg}
+export type Sub[M] = {every: Float, msg: M(Float) | M, once?: Bool} | {environment: M(Environment)}
+                   | {lifecycle: M(Phase)}                  # host events reach update only through these
+export type Phase = Foreground | Background
 export type App[Model, M] = {init: Model, update: (Model, M) -> Model, view: (Model) -> Node[M],
   subscriptions?: (Model) -> Array[Sub[M]], theme?: (Model) -> String, title?: String, ..}
 export type Environment = {theme: "light" | "dark", safe_area: Insets, corner_radius: Float, ..}
@@ -104,9 +109,9 @@ nothing solves nothing, and checks exactly as today.
 # rm
 export fn button[M](caption: String, msg: Message[M], variant: Variant = "secondary", size: Size? = missing,
                     icon: String? = missing, value: Any = missing, disabled: Bool = false) -> ui.Node[M] = …
-export fn text_input[M](id: String, label: String, value: String, msg: M(String) | M.msg, …) -> ui.Node[M] = …
-export fn segmented[M, V](label: String, value: V, options: Array[(V, String)], msg: M(V) | M.msg, …) -> ui.Node[M] = …
-export fn toast_timers[M](items: Array[Toast[M]], msg: M(Int) | M.msg, ms: Int = 4000) -> Array[ui.Sub[M]] = …
+export fn text_input[M](id: String, label: String, value: String, msg: M(String), …) -> ui.Node[M] = …
+export fn segmented[M, V](label: String, value: V, options: Array[(V, String)], msg: M(V), …) -> ui.Node[M] = …
+export fn toast_timers[M](items: Array[Toast[M]], msg: M(Int), ms: Int = 4000) -> Array[ui.Sub[M]] = …
 export type Toast[M] = {id: Int, text: String, tone?: "ok" | "bad", action?: {label: String, msg: M}}
 ```
 
@@ -126,23 +131,24 @@ export type Toast[M] = {id: Int, text: String, tone?: "ok" | "bad", action?: {la
   parameter of an unannotated function), it stays the record, which is what an event prop needs;
   calling it then fails with "a constructor waiting for its value is not a function here: write
   `(v) => Open(v)`".
-- **The old spelling still works** (`Message[M]` includes `M.msg`): `rm.button("Save", "save")` is
-  a `Msg.msg`, so in a typed app a string is checked against the names of `Msg` ("`"sve"` is not a
-  message of Msg; did you mean `"save"`?") and in an untyped app `M` is unsolved and nothing
-  changes. A string cannot carry a typed payload, so the string spelling's `value` is unchecked;
-  the constructor spelling is checked fully.
-- **Lowering on the wire, zero cost for strings.** `src/view.rs` writes an event prop's text with
-  `text_of`; a record there is refused today. The new branch is taken only where that refusal was:
-  an event prop holding `{msg: n}` or `{msg: n, value: v}` writes `data-<event>="n"` and, for a
+- **There is no string spelling** (ADR 0087 B): `rm.button("Save", "save")` is a type error,
+  "messages are constructors: `Save`, not `"save"`", and so is a hand-written `{msg: "save"}`.
+- **Lowering on the wire.** `src/view.rs` writes an event prop from its record: an event prop
+  holding `{msg: n}` or `{msg: n, value: v}` writes `data-<event>="n"` and, for a
   `value`, `data-value` (with its `data-value-type`), refusing a `value` prop beside a message that
   carries one, and a variant with fields other than `value` ("a view sends one value; give
   `Rect` a record payload: `Rect({w, h})`"). The frame protocol does not change: the page sends
   back `{msg, value}`, as now.
 - **Timers carry payloads.** `ui.every`/`ui.after` accept a whole message (`ui.after(4000,
-  Expire(t.id))`) as well as a name or a `M(Float)`; a whole message fires as itself, so a toast's
-  id no longer has to ride inside its timer's name, and the starter's catch-all goes. std.ui
-  normalises the timer when it is created, so the per-tick path an untyped app runs is unchanged
-  (the stopwatch's per-tick count in `bench/embed` is the check).
+  Expire(t.id))`) or a `M(Float)`; a whole message fires as itself, so a toast's id no longer
+  has to ride inside its timer's name, and the starter's catch-all goes. std.ui normalises the
+  timer when it is created, so the per-tick path is unchanged (the stopwatch's per-tick count in
+  `bench/embed` is the check).
+- **Host events are the app's own variants** (ADR 0087 B). The environment, the lifecycle and a
+  request's answer (ADR 0087 D) reach `update` only through a constructor the app handed over
+  (`ui.environment(Env)`, `ui.lifecycle(Life)`, `fs.read(path, Got)`); std.ui declares their
+  payload types (`Environment`, `Phase`, `Answer[T, F]`). No host chooses a name, so the
+  exhaustive `match` on `Msg` is everything that can happen to the app.
 
 **Known limit.** Inside a component, `{click: msg, value: o[0]}` pairs a constructor with the value
 the component supplies; the checker types `msg` (`M(V)`) and `o[0]` (`V`) separately, and does not
@@ -150,7 +156,7 @@ relate the `value` prop to the `click` prop. The component's signature is the pr
 checked against; keeping it is the component author's job, as the doc comment's "sends `msg` with
 its value" is today. Checking the pairing would need either a rule special to props (refused: a
 UI-only type rule) or a helper call per message-bearing node per render (`ui.send(msg, v)`, about
-30 instructions each, paid by untyped apps too). Decided: the signature carries it (see "Decisions taken").
+30 instructions each, paid by every app). Decided: the signature carries it (see "Decisions taken").
 
 ### 4. The message lint, subsumed
 
@@ -160,8 +166,8 @@ UI-only type rule) or a helper call per message-bearing node per render (`ui.sen
 | "`update` handles `clear`, but nothing sends it" | A `--lint` note from the resolution map: "`Msg.Clear` is never constructed (handled at line 40)". It stays a note: a host can send a message the program never builds (`ui.lifecycle`). |
 | Silence when a message is computed, prefixed or from data | No silence: a message from the model is typed by the model's field (`next: Msg`), a menu item's by `{label: String, msg: M}`. A prefix (`"menu:{id}"`) becomes a payload (`Menu(String)`). |
 
-The lint keeps running, unchanged, for apps with string messages; its flow analysis is not
-extended. When an app declares `update(m, e: Msg)`, the lint skips it and the checker answers.
+With no string messages left, the lint (`src/msglint.rs`) is removed in the same change (ADR 0087
+B); the "never constructed" note is the checker's.
 
 The rust-mobile starter with all of this applied, and each planted mistake with its error, is
 the [starter worked example](../types/starter.md).
@@ -172,31 +178,28 @@ the [starter worked example](../types/starter.md).
 any other value, and is the same list of records `ui.replay` replays today. `assert_eq(update(m,
 Done("1")).items[0].done, true)` likewise.
 
-### 6. Migration, staged so that nothing breaks
+### 6. One change (ADR 0087)
 
-Each stage ships on its own, with every existing program checking and running unchanged at every
-step. rust-mobile pins a Helix release, so it moves when it chooses.
+There are no stages. Everything below lands together, with the language core of ADRs 0080–0081
+and after ADR 0087's step P (std's half of the front end done when the binary is built), and
+rust-mobile moves its Helix pin in the paired commit:
 
-| Stage | What changes | What holds it |
+| Part | What changes | What holds it |
 |---|---|---|
-| **0. Language** | ADR 0080 and 0081 land: declarations, constructors, patterns, exhaustiveness, `decode`. std.ui untouched. | Byte-identical bytecode for every program in `examples/`, `tests/corpus/`, `bench/`; `bench/embed` counts unmoved; all corpus goldens on three engines. |
-| **1. std.ui declares** | The types of §2 exported; `ui.app`, `el` and the message-taking components annotated generically; record messages lowered in `src/view.rs`; timers accept whole messages; the stepper and the toast send their numbers as numbers (the gallery's `to_int(e.value)` still works on an Int). | Every example app and corpus program checks and replays unchanged (untyped: `M` unsolved). Start-up instructions of the stopwatch measured before and after: the check of std.ui's annotations is paid by every app, so it must stay inside the gate's 0.1%, or the declarations move to a module only typed apps import. |
-| **2a. Apps declare their strings** | An app writes `type Msg = {msg: "start"} \| {msg: "tick", value: Float} \| …` with its existing names and annotates `update(m: Model, e: Msg)`. Nothing else changes: same strings, same tapes. | Exhaustiveness, misspelt arms, payload types inside arms, and (through `Message[M]`) misspelt sent strings, now errors. |
-| **2b. Apps use constructors** | `ui.button("Lap", Lap)`, `match e { Tick(t) => … }`, `SESSION` as constructors. The names on the wire change from `"lap"` to `"Lap"`. | Payloads checked at every send. Recorded sessions are rewritten by `helix migrate messages app.helix <tapes>`, which reads the name map from 2a's declaration (`"lap"` → `Lap`); the mobile shell's replay corpus in CI is re-accepted in the same commit. |
-| **3. Examples** | stopwatch (5 messages), explorer (3), orbit (25), files (30), design-lab (32), gallery (54), in that order, each 2a then 2b. | `helix check` and each app's `--replay`; the agent benchmark on the typed gallery. |
-| **4. rm and the starter** | `rm` annotates its components as in §3 and declares `Toast[M]`, `Row[M]`, `Screen[M]`, `TabItem[V]`, `Variant`, `Size`; `rm.toast_timers(items, Expire)` with `Expire(Int)`; the toast passes its action's message whole (the dropped `value` cannot recur). The starter adopts typed messages; `AGENTS.md` teaches `type Msg`, constructors and `decode`; `mobile new` writes the typed starter. | `mobile test` on the starter and the gallery; the planted mistakes of the corpus study each fail `mobile test` with the error ADR 0080 §8 shows. |
-| **5. Rules** | `examples/rules/` declare `type Guess = Accepted \| Rejected(Int) \| Refused(Int)`, `type Step = Wait \| Download \| …`; `emit rust` reads them; `## rust: pub enum` lines are removed. | The generated Rust is byte-identical (the enum is the same); `emit rust --check` in CI. |
-
-Untyped apps are never asked to move. The message lint covers them as it does today.
+| std.ui | The types of §2 exported; `ui.app`, `el`, the components and the subscriptions annotated generically; record messages lowered in `src/view.rs`; timers take whole messages; the stepper and the toast send numbers as numbers; string messages refused. | `bench/embed` events at or below baseline in instructions and allocations (ADR 0087 B's budget, paid from the one-pass props read); std's declarations are in std's half, so no start pays for them. |
+| The example apps | stopwatch (5 messages), explorer (3), orbit (25), files (30), design-lab (32), gallery (54): `Model` and `Msg` declared, constructors in the views, `match e`, `SESSION` as constructors. | `helix check`; each app's replay. |
+| rm and the starter | `rm` annotates its components (§3) and declares `Toast[M]`, `Row[M]`, `Screen[M]`, `TabItem[V]`, `Variant`, `Size`; `rm.toast_timers(items, Expire)`; the toast passes its action's message whole. The starter, the rm gallery, the test and spike apps are typed; `AGENTS.md` teaches only `type Msg`, constructors and `decode`; `mobile new` writes the typed starter. | `mobile test` on the starter and the gallery; each planted mistake of the corpus study fails with the error ADR 0080 §8 shows. |
+| Recordings | The 90 `SESSION` events and the 416 recorded events (12 files, both repositories) rewritten by a throwaway script with one name map per app. | Every rewritten tape replays to the screen hashes it recorded; a device recording the map cannot place is recorded again. |
+| Rules | `examples/rules/` declare `type Guess = Accepted \| Rejected(Int) \| Refused(Int)`, `type Step = Wait \| Download \| …`; `emit rust` reads them; `## rust: pub enum` lines are removed. | The generated Rust is byte-identical; `emit rust --check` in CI. |
+| The lint | `src/msglint.rs` and `check --lint`'s message findings removed; the "never constructed" note moves into the checker. | Its tests become checker tests of the same mistakes. |
 
 ## Rationale
 
 - Declaring `Node[M]` and `App[Model, M]` in std.ui, with ordinary generics, is Elm's `Html msg`
   without a special case: the checker knows nothing about UI, and `rm`, an app's own wrappers and a
   third-party library declare their events the same way.
-- The variant encoding is the event shape, so typed and untyped apps are the same program at run
-  time: no frame field, no renderer change, no conversion per event, and the recorded corpus stays
-  valid until an app chooses to rename its messages.
+- The variant encoding is the event shape, so a typed app's events are today's records: no frame
+  field, no renderer change, no conversion per event; only the names on the wire change.
 - Payload in the message, not beside it, removes a class of bug (the dropped toast value, ids
   stringified into names) rather than checking it.
 
@@ -220,20 +223,21 @@ Untyped apps are never asked to move. The message lint covers them as it does to
   and `mobile test` fails on each of the planted mistakes.
 - std.ui's components gain signatures that `helix doc ui.button` and the language server show
   (`msg: Message[M]`), and `helix describe events` can be generated from `Props[M]`.
-- The message lint becomes the path for untyped programs only, and its second finding moves into
-  the checker's resolution map for typed ones.
-- `helix migrate messages` is a small tool to write: a name map applied to tapes and `SESSION`
-  literals.
+- The message lint is removed; its second finding moves into the checker's resolution map.
+- No migration tool is written: the recordings are rewritten once, in the change, and checked by
+  replay.
 
 ## Decisions taken (2026-12-05)
 
-1. **Stage 1's cost.** std.ui's type declarations stay in std.ui only if annotating it keeps every
+1. *(Superseded by ADR 0087: after its step P, std's declarations cost nothing at start, so they
+   stay in std.ui.)* **Stage 1's cost.** std.ui's type declarations stay in std.ui only if annotating it keeps every
    app's start-up within the CI gate's threshold (ADR 0079); otherwise they go in a module only
    typed apps import. Untyped apps do not pay for types they do not use, and the gate does not
    move to make room.
 2. **Pairing inside components** is the component's signature's promise (the known limit of
    section 3). No `ui.send(msg, v)`: its cost would fall on every app that uses the component.
-3. **Renaming on the wire** in stage 2b is done by `helix migrate messages`, which rewrites tapes
+3. *(Superseded by ADR 0087: no stages and no `helix migrate messages`; the recordings are
+   rewritten once, by a script in the change, and checked by replay.)* **Renaming on the wire** in stage 2b is done by `helix migrate messages`, which rewrites tapes
    and `SESSION` literals. An app may still stay at 2a, with its old names, for as long as it likes.
 4. **An event no arm matches** in a typed app raises; there is no `unknown` handler.
 5. **Incoming events are checked in development**: `mobile test`, `mobile run` and
@@ -269,3 +273,19 @@ Two additions from the connected-design ADRs, using only the facilities above:
 - **Forms read contracts** ([ADR 0084](0084-contracts.md) §4–§6): a form submits a `Form`,
   `decode` turns it into the contract's type or fails `Invalid(problems)`, `rm.limits(T.f)` gives
   a field its constraints and `problems.at("f")` its error. Labels and layout stay the app's.
+
+## Revision (2026-12-05, ADR 0087)
+
+There is no compatibility to keep ([ADR 0087](0087-breaking-now.md)), so:
+
+- **One change, not six stages** (section 6 as rewritten). Every app moves; none stays on strings.
+- **`Message[M]` is `M`.** The string spelling, `M.msg` in props and subscriptions, and
+  hand-written `{msg: …}` messages are gone (sections 2 and 3).
+- **Host events are the app's own variants**: the environment, the lifecycle and request answers
+  arrive through constructors the app hands over; std.ui declares `Phase` and `Answer[T, F]`.
+- **The message lint is removed** (section 4).
+- **No `helix migrate messages`**: a script in the change and a replay check (decision 3
+  superseded). std.ui's declarations stay in std.ui (decision 1 superseded), because ADR 0087's
+  step P makes them free at start.
+- **Costs** are ADR 0087 B's: `update` unchanged; in the view, one field read per event prop and
+  one record per payload-carrying node, paid from reading props in one pass.
