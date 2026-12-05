@@ -8,9 +8,6 @@
     "text_scale": 1.0,
     "theme": "light"
   },
-  "xfail": {
-    "web": "the page script does not keep the focused field in view when the keyboard shrinks the viewport (ADR 0077 finding 4)"
-  },
   "steps": [
     {
       "tap": {
