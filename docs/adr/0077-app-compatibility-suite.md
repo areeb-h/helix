@@ -47,25 +47,29 @@ on Helix main `12132fe`:
    `replace`s every sibling after it — the field among them. The page script restores focus by
    `data-key` or `id`, and this field has neither: focus went to `<body>` and **all 137 typed
    characters were lost** (0 of 137 arrived). *Where:* Helix (the diff); the page script cannot
-   recover a node it cannot name.
+   recover a node it cannot name. *Fixed* by D5.1 (notes-1 passes headless and on the web).
 2. **Focus blinks.** The same with std.ui's `ui.text_input`/`ui.textarea`, which carry an `id`:
    a hint appearing above them (`{if m.body != "" then <p>Unsaved</p>}`) replaced them, the page
    script found the new node by `id` and focused it again. The text arrived, but each such frame
    fired `focusout`/`focusin`: on a phone the soft keyboard closes and reopens, and an IME's
-   composition (the word being typed) is cut. *Where:* Helix (the diff).
+   composition (the word being typed) is cut. *Where:* Helix (the diff). *Fixed* by D5.1
+   (notes-3).
 3. **The native renderer cannot restore at all.** `crates/native` keys every Android view by its
    Blitz node id, and a `replace` makes new nodes: the `EditText` is destroyed and a new one made,
    with the keyboard and the caret gone, whatever the node's `key` or `id`. *Where:* rust-mobile
-   (the renderer), made constant by 1-2.
+   (the renderer), made constant by 1-2. A hand-over by `key` or `id` is written on rust-mobile's
+   branch, held until the emulator reproduces the loss (D4).
 4. **The keyboard can hide the field.** With a field focused near the bottom, the viewport
    shrunk as a soft keyboard shrinks it (360×640 → 360×340): the field stayed below the visible
    area, before and after typing. A phone's browser scrolls it into view itself; the page script
    and the native renderer do not, and the app is never told the keyboard is there (the
    environment report has no keyboard inset). *Where:* the renderers; Helix (the environment).
+   *Fixed* in the page script (D5.3; notes-2 passes on the web); the report's inset is planned.
 5. **The component gallery is wider than a phone.** Every button of its first screen, pressed
    in Chromium at 412×915: its header's actions row (`.actions`, 564 px in a 364 px header)
    does not wrap, the page grows to 588 px, and the Actions menu sits past the right edge where
    a tap cannot reach it. *Where:* the example's layout (std.ui's toolbar does not wrap it).
+   *Fixed*: the row wraps.
 6. **The rm starter does not load on Helix main.** It uses `ui.request` and `ui.simulate` (host
    requests, ADR 0071), which main reverted after `34c9929`; rust-mobile pins `34c9929`.
    *Where:* the pin; a repin now costs rust-mobile its share sheet (see Consequences).
