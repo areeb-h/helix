@@ -1,6 +1,6 @@
 # ADR 0078 — The language server: the editor asks the checker
 
-- **Status:** Accepted — implementing
+- **Status:** Accepted — implemented (`src/lsp/`, `helix lsp`, `editors/vscode/`)
 - **Date:** 2026-12-04
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -13,8 +13,8 @@
     environment but through `launch`.
   - [ADR 0070](0070-std-compiled-in-parse.md): std's parse is compiled in.
   - [ADR 0072](0072-the-message-lint.md): lint findings are notes, never errors.
-  - [road-to-1.0.md](../road-to-1.0.md), v0.21 Tooling: "the language server answers in under
-    50 ms on the gallery".
+  - [road-to-1.0.md](../road-to-1.0.md), milestone 4, Editor support: "It answers in under
+    50 ms on the gallery."
 
 ## Context
 
@@ -200,4 +200,92 @@ name per fact is the addition they need.
 
 ## As implemented
 
-(Filled in with the measurements when the work landed — see below.)
+`src/lsp/` (`mod.rs` the loop and the documents, `rpc.rs` the framing, `text.rs` the positions,
+`analysis.rs` loading, checking and recovery, `features.rs` hover, completion and definition);
+in the checker, the probe and `EditorBase`; in the loader, `EditorModules` and `load_editor`;
+`tests/lsp.rs` drives the real binary over pipes (the gallery, a file with errors in UTF-16
+columns, a file importing another, the protocol's edges); `editors/vscode/`.
+
+**Latency on the gallery** (`examples/apps/gallery.helix`, 300 lines importing std.ui's 4,500;
+gate profile; wall time, median of 15 on a shared 4-core machine, through the pipes):
+
+| Request | Median | Max |
+|---|---|---|
+| hover, unchanged document | 0.0 ms | 0.1 ms |
+| definition (into std's source) | 0.6 ms | 0.9 ms |
+| completion after `ui.` | 0.4 ms | 0.9 ms |
+| completion after `x.` (an `Array<Float>`) | 10.7 ms | 28.2 ms |
+| completion of a name | 11.6 ms | 12.9 ms |
+| hover right after an edit (the file re-checked first) | 11.8 ms | 15.9 ms |
+| completion right after an edit | 12.1 ms | 18.9 ms |
+| diagnostics, after the 150 ms debounce (whole program checked and folded) | 43 ms | 45 ms |
+| opening the gallery (std loaded and checked for the first time) | 160 ms | |
+
+In instructions (callgrind): a completion is ~76M, nearly all of it checking the gallery's
+own 300 lines (std is not re-checked: that is the kept `EditorBase`); a hover on an unchanged
+document ~50K. Before the kept modules a completion was ~140M, and the first answers were
+37–64 ms.
+
+**Cost to a run: none measured.** `bench/embed/run.py startup` and `events` (callgrind, the
+`mobile` build) on main, on main plus the memo fix below, and on this branch:
+
+| App: start → first frame | main | + memo key | this branch |
+|---|---|---|---|
+| stopwatch | 156,570,908 | 152,037,132 | 151,856,619 |
+| gallery | 456,321,238 | 435,666,698 | 435,728,265 |
+| clock | 150,999,250 | 147,042,002 | 146,884,199 |
+
+The probe and the rest of the branch move start-up by −0.12% to +0.01% (code layout); every
+event's `send → on_frame` moves by under 0.3% (the gallery's tab switch: 33,022,388 →
+33,098,357). The whole difference from main is the memo fix, a 3–4.5% saving.
+
+**Size:** the stripped gate-profile `helix` is 24,184,408 bytes with `lsp` and 23,814,424
+without: +370 KB (1.6%), for the server, `serde_json`'s generic code over its messages, and the
+`url` conversions. The `mobile` build has no `lsp`: its `helix` (the embed benchmark's profile) is 5 KB smaller than main's.
+
+**What building it found** in the interfaces it reads:
+
+Fixed, each its own commit:
+
+1. `helix check` reported the first of a duplicate `fn` at a line of the flattened program
+   ("first at line 4469") in any file that imports a module: only a run published which file a
+   line is in before checking. `check` publishes it too, and so does the server.
+2. The specialization memo was keyed by the `Debug` text of the argument types, made on every
+   lookup; on the gallery two thirds of the check was formatting. Keyed by the types now.
+3. The source lint returned rendered strings with the file name inside; `cli::lint_notes` returns
+   `(line, note)` and `lint_source` renders them.
+4. A loaded program did not say which alias of the entry names which module; the editor's load
+   does (`EditorLoad::entry_imports`, `entry_selected`).
+
+Open:
+
+5. **The AST positions starts only.** No node has an end; bindings (`let`/`do` names, lambda and
+   `fn` parameters, pattern variables), record keys and literals have no position at all; a
+   field read or a method call is positioned at its `.`, not its name; and every expression in an
+   interpolation hole is relocated to the string's start, so nothing inside `"{m.count}"` can be
+   hovered. D4 works round the first two from tokens; the last is a gap.
+6. **The checker stops at the first error** (`types::check`); the editor's driver checks every
+   top-level statement, but inside one function the first error still ends it.
+7. **Only receiver types were recorded** (the `TypeMap`, by node address, for the compiler). An
+   expression's type, a call's callee type and the scope at a point needed the probe.
+8. **Registry types the checker cannot name:** `Bytes`, `Net`, `Connection`, `Cursor` and
+   `Headers` have method tables but no `Type`, so a value of one is `Unknown` and completion
+   offers none of its methods.
+9. **Unannotated parameters are `Unknown`**, so `m.` inside `fn view(m)` offers no fields (the
+   server falls back to the names this file reads off `m`); declared types (ADR 0080 onward)
+   close this.
+10. **Lints know lines, not columns** (`lint_notes`, `msglint::Finding`): a note underlines a
+    whole line.
+11. **A qualified call is rewritten before the checker sees it** (`ui.button(…)` becomes a call
+    of `m0$button` with its defaults filled in): the alias and the member are positions in the
+    token stream, not nodes.
+12. **The checker copies types deeply.** `Type` holds records by value, and every name lookup
+    clones its type: on the gallery most of a re-check is cloning and dropping the model's
+    record type. An `Rc` inside `Type` would make a re-check several times cheaper (and a run's
+    check with it).
+13. **`uidocs` reads std.ui's text from `EMBEDDED` directly**, beside the new
+    `module::embedded_text` seam; lazy std must change both.
+14. A few load errors (an import cycle) have no position (`module::Diag::err` is `None`); the
+    server shows them on the first `import` line.
+15. `cli::render_type` and `Type`'s `Display` both print a function as `Function`, with no
+    parameters; the server has its own `show_type` (D5) that prints `Function(Int) -> String`.
