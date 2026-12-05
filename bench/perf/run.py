@@ -341,9 +341,15 @@ CHECK_APPS = {
 # Where callgrind cuts: entering the checker, and leaving the checker, the fold and the
 # compile. The parts between are the stages: the check; the fold (and the few instructions
 # between the two calls); the receiver-directed rewrite and the bytecode compile. Each is a
-# function of its own in the shipped layout (`run.py` refuses a binary where one is not).
-CHECK_FNS = ["helix::types::check", "helix::fold::fold_program", "helix::bytecode::compile_with_types"]
-CHECK_POINTS = [("before", "*" + CHECK_FNS[0])] + [("after", "*" + f) for f in CHECK_FNS]
+# function of its own in the shipped layout (`run.py` refuses a binary where one is not). The
+# checker's entry is `check_prefixed` since ADR 0089 (std's half read from its image), and
+# `check` in a binary from before it, so `ab` can still measure one.
+CHECK_ENTRIES = ["helix::types::check_prefixed", "helix::types::check"]
+CHECK_FNS = ["helix::fold::fold_program", "helix::bytecode::compile_with_types"]
+
+
+def check_cuts(entry):
+    return [("before", "*" + entry)] + [("after", "*" + f) for f in [entry] + CHECK_FNS]
 
 
 def m_check(c, app):
@@ -353,11 +359,12 @@ def m_check(c, app):
     fails the check whatever its numbers say."""
     cwd, path = CHECK_APPS[app]
     work = os.path.join(c.out, f"check-{app}")
-    dumps, stdout = callgrind([c.bin("helix"), "jit-explain", path], CHECK_POINTS, work, "c",
+    points = check_cuts(c.check_entry)
+    dumps, stdout = callgrind([c.bin("helix"), "jit-explain", path], points, work, "c",
                               env=env_with({"HELIX_NOJIT": "1"}), cwd=cwd)
     # The dumps in order: up to the check (the load), the check, the fold, the compile, the rest.
     cuts = [d["trigger"] for d in dumps]
-    want = [f"--dump-{k}={f.lstrip('*')}" for k, f in CHECK_POINTS] + ["Program termination"]
+    want = [f"--dump-{k}={f.lstrip('*')}" for k, f in points] + ["Program termination"]
     if cuts != want:
         raise RuntimeError(f"check-{app}: cut at {cuts}, not {want}")
     diag = subprocess.run([c.bin("helix"), "check", "--json", path], capture_output=True, env=env_with(), cwd=cwd)
@@ -436,24 +443,27 @@ def check_jit(exe):
 
 def check_stages(exe):
     """The `check` group cuts at the front end's three functions: each must be a function of
-    its own in the binary, or callgrind would cut nowhere (or, inlined, somewhere else)."""
+    its own in the binary, or callgrind would cut nowhere (or, inlined, somewhere else).
+    Returns the checker's entry (`CHECK_ENTRIES`' first that the binary has)."""
     names = subprocess.run(["nm", "--demangle", exe], capture_output=True, text=True).stdout
     found = {line.split(" ", 2)[-1] for line in names.splitlines()}
-    missing = [f for f in CHECK_FNS if f not in found]
+    entry = next((f for f in CHECK_ENTRIES if f in found), None)
+    missing = [f for f in CHECK_FNS if f not in found] + ([] if entry else [" or ".join(CHECK_ENTRIES)])
     if missing:
         sys.exit(f"error: {exe} has no {', '.join(missing)} (inlined or renamed?): the `check` group cuts there")
+    return entry
 
 
 def measure(bin_dir, groups, jobs, arch, work=None):
     if set(groups) & {"startup", "events", "idle"}:
         check_points(os.path.join(bin_dir, "embed-bench"))
-    if "check" in groups:
-        check_stages(os.path.join(bin_dir, "helix"))
+    entry = check_stages(os.path.join(bin_dir, "helix")) if "check" in groups else None
     if set(groups) & {"vm", "kernels", "parallel"}:
         check_jit(os.path.join(bin_dir, "helix"))
     if work:
         os.makedirs(work, exist_ok=True)
     c = Ctx(bin_dir, work or tempfile.mkdtemp(prefix="perfgate-"))
+    c.check_entry = entry
     results, t0 = {}, time.time()
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         futs = {pool.submit(fn, c, *args): (fn.__name__, args) for fn, args in tasks(groups, arch)}
