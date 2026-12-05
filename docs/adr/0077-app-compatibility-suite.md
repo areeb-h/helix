@@ -1,8 +1,10 @@
 # ADR 0077 — The app compatibility suite: one set of scenarios, the runtime and every renderer
 
 - **Status:** Accepted — the format and the headless and web runners are implemented, with the
-  six scenarios; each fix lands with the scenario that failed without it (D4). The Android
-  runner is rust-mobile's. D5 items 3-5 are planned
+  six scenarios; each fix lands with the scenario that failed without it (D4). D5.1 is done,
+  and D5.3's page half (the focused field kept in view). The Android runner is rust-mobile's
+  (`spike/scenario.py`, run in its device workflow: there is no KVM where this was written).
+  D5.3's report fields, D5.4's additions and D5.5 are planned
 - **Date:** 2026-12-04
 - **Deciders:** Areeb + Claude (Helix and rust-mobile sessions)
 - **Related:**
@@ -135,8 +137,8 @@ a step or an assertion it does not know, naming it.
 | Runner | Where | What it is | What it can check |
 |---|---|---|---|
 | **headless** | Helix, `tests/scenarios.rs` | The app through `helix::embed`, with a mirror of the screen that gives every node an identity as a renderer does (a node keeps its identity through `attrs`, `text` and `move`; `replace` and `insert` make new ones) and plays the page script's part: it resolves targets, sends the events the page would send (with `seq`s, honouring `acks`), and holds the focused field's text and caret as the page does | model, focused (by identity: a rebuilt field is a lost focus), value, selection, shows/hides, theme, screen after `recreate` (`App::resend`) and `restart` (`App::model` + `Config::restore`), diagnostics. Not `visible` (no layout) |
-| **web** | Helix, `tests/scenarios/web.cjs` (rust-mobile vendors it) | `helix run` in Chromium with Playwright (`require('playwright')`, already installed where it runs; no other browser) | everything, `visible` included; `keyboard` shrinks the viewport by the keyboard's height, as Android's `adjustResize` does; `text_scale` scales the root font size; `recreate` reloads the page; `restart` restarts `helix run` (the model is kept by `--watch`'s handover, D5.4) |
-| **android** | rust-mobile, `spike/scenario.py` | The packaged app on the emulator (adb, `uiautomator dump`, `input text`), in the `device` job | focused, value, selection (from the dump), visible (bounds against the window less the IME), shows/hides, theme, `recreate` (`am` config change), `restart` (`am kill` in the background, relaunch); `model` through the session recording pulled after the run |
+| **web** | Helix, `tests/scenarios/web.cjs` (rust-mobile vendors it) | `helix run` in Chromium with Playwright (`require('playwright')`, already installed where it runs; no other browser) | everything, `visible` included; `keyboard` shrinks the viewport by the keyboard's height, as Android's `adjustResize` does; `text_scale` scales the root font size; `recreate` reloads the page; `restart` restarts `helix run` (the model is kept by `--watch`'s handover, D5.4); `back` does what rust-mobile's Android shell does to a page (Escape to the topmost thing that dismisses, else the top screen's back button), and is skipped on a page with neither |
+| **android** | rust-mobile, `spike/scenario.py` | The packaged app on the emulator (adb, `uiautomator dump`, `input text`), in the `device` job | focused, value, visible (bounds against the window less the IME, from `dumpsys`), shows/hides, `back` (the key), `recreate` ("don't keep activities", Home, relaunch), `restart` (`am kill` in the background, relaunch), `device` and `rotate` (`wm size`, font scale, night mode, rotation); `model` through a developer build's `dump-model` intent, which writes the live model to the app's files. Skipped: selection and theme (not in the accessibility dump), changed, diagnostics |
 
 The headless runner is the reference: a scenario that fails there fails on every renderer, so
 it runs in Helix's gate on every change; the web runner runs in Helix's CI and rust-mobile's
@@ -179,7 +181,9 @@ states its measured cost (`bench/embed/run.py startup` and `events`, callgrind, 
    or `id`, as the page script does; rust-mobile's renderer does the same for its `EditText`.
    The runtime does not carry focus in frames: focus is the person's, held by the renderer
    (ADR 0055 D6), and identity is what lets the renderer hold it.
-3. **Insets and the keyboard (planned).** The environment report gains `keyboard` (the soft
+3. **Insets and the keyboard (the page's half done).** The page script scrolls the focused
+   field into view, as far as it takes, when the window or the visual viewport gets shorter
+   (notes-2: a field under a 300 px keyboard). Planned: the environment report gains `keyboard` (the soft
    keyboard's height in CSS px, `0` when closed) and `text_scale` (the platform's font scale), so
    an app can lay out around the keyboard and the suite can assert on large text; renderers keep
    the focused field visible when the keyboard opens (`visible: "focused"`). Additive fields of
@@ -209,6 +213,11 @@ states its measured cost (`bench/embed/run.py startup` and `events`, callgrind, 
   `ui.simulate`: the starter's share button and `checks()` would not load. So rust-mobile takes
   the runners now (they need nothing new from Helix) and the runtime fixes when host requests are
   back on main, or with a cherry-pick of D5.1 onto its pin.
+- "Every button" with `results` holds an app's controls to what each must do, not only to doing
+  something: in rust-mobile it reproduced a toast action that lost its value (Undo got
+  `missing`) and a Retry that sent Undo's message, both fixed there with the scenario that
+  failed. A check that depended on the files of an earlier run is caught by `mobile test`
+  replaying a second time in the same folder, since no scenario sees a test's own disk.
 
 ## Rejected
 
