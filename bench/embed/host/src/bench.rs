@@ -23,6 +23,48 @@ embed-bench <app.helix> [options]   run an app through helix::embed and measure 
                           callgrind and DHAT; with --repeat 2, the second start in a process)
 ";
 
+// Where the performance gate's callgrind cuts its dumps (bench/perf/run.py): a start, a frame
+// handed to the host, an event sent. The host's own functions, never inlined, so they exist in a
+// build laid out as the release profile lays it out (fat LTO, one codegen unit), where the
+// library's own `App::start` or `on_frame` closure may be inlined into their callers. Each
+// counts into a static of its own, so no two can be folded into one address (`run.py` checks).
+static MARKS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+#[inline(never)]
+pub fn mark_start() {
+    MARKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+#[inline(never)]
+pub fn mark_frame() {
+    MARKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+#[inline(never)]
+pub fn mark_send() {
+    MARKS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+// Each marker is reached through a function with a stack frame of its own. callgrind cuts only
+// when a function is entered with no call of it still open (`--dump-before` fires at depth 1).
+// On arm64 it sometimes leaves a leaf marker open when the marker returns to a caller at the
+// same stack pointer, and in a loop that never returns every later cut is then lost: measured,
+// 1 of 16 sends, and reproduced in a small program, where it came and went with how the loop
+// was laid out. When `at_*` returns, the stack pointer rises above the marker's, and callgrind
+// closes every call below it, so the marker is closed whatever it made of the marker's return.
+#[inline(never)]
+fn at_start() {
+    mark_start();
+    std::hint::black_box(1u8);
+}
+#[inline(never)]
+fn at_frame() {
+    mark_frame();
+    std::hint::black_box(2u8);
+}
+#[inline(never)]
+fn at_send() {
+    mark_send();
+    std::hint::black_box(3u8);
+}
+
 pub fn run() {
     let args = Args::parse(USAGE);
     let t_read = Instant::now();
@@ -44,6 +86,7 @@ pub fn run() {
         let mut seen = 0u64;
         let exit_at_first = exit_at_first && rep + 1 == repeat;
         let on_frame = move |frame: &str| {
+            at_frame();
             // On the runtime's thread, at the moment the frame is handed over.
             let at = Instant::now();
             if seen == 0 && exit_at_first {
@@ -54,6 +97,7 @@ pub fn run() {
             let _ = tx.send((frame.to_string(), at));
         };
         let t0 = Instant::now();
+        at_start();
         let app = match App::start(Config { ..Config::new(Program::source(name.clone(), text.clone()), on_frame) }) {
             Ok(app) => app,
             Err(e) => die(&format!("the app did not start: {e}")),
@@ -81,6 +125,7 @@ pub fn run() {
                 }
                 let event = Event::from_json(ev).unwrap_or_else(|e| die(&format!("bad event {ev}: {e}")));
                 let t = Instant::now();
+                at_send();
                 if app.send(event).is_err() {
                     die("the app ended while events were being sent");
                 }

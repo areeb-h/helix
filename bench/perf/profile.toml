@@ -1,0 +1,15 @@
+# The performance gate's build (ADR 0079): the release profile's code layout (opt-level 3, fat
+# LTO, one codegen unit, panic = "abort"), with symbols kept so callgrind names functions and
+# its dump points exist. What ships is laid out like this, so a number moves only when code it
+# runs changes, not when the partition into codegen units does.
+[profile.perfgate]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false
+debug = false
+incremental = false
+debug-assertions = false
+overflow-checks = false
