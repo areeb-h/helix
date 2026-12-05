@@ -227,6 +227,7 @@ impl super::Interp {
             "read_fasta" => return bio::a_read_fasta(name, args, line, col),
             "read_fastq" => return bio::a_read_fastq(name, args, line, col),
             "align" => return bio::a_align(args, line, col),
+            "within" => return self.a_within(args, line, col),
             _ => {}
         }
         let _ = args;
@@ -236,6 +237,45 @@ impl super::Interp {
             Some(h) => err.hint(h),
             None => err,
         })
+    }
+}
+
+impl super::Interp {
+    /// `within(limits, f)` (ADR 0074): call `f` with a scope of limits of its own, and answer
+    /// as `try` does. The limits are checked before the scope opens, so a bad record is the
+    /// caller's error; everything `f` does, its own call included, is inside it.
+    fn a_within(&mut self, args: Vec<Value>, line: usize, col: usize) -> Result<Value, HelixError> {
+        // Never at load time: what a scope answers depends on the clock.
+        if self.fold_mode {
+            return Err(crate::fold::abort_err(line, col));
+        }
+        let [limits, f] = <[Value; 2]>::try_from(args).map_err(|a| crate::limits::within_arity(a.len(), line, col))?;
+        let (steps, ms) = crate::limits::parse_within(&limits, line, col)?;
+        let Value::Function(f) = f else {
+            return Err(crate::limits::within_not_function(&f, line, col));
+        };
+        // The first `within` of a run with no limits of its own gives it a budget: steps
+        // are counted from here, which is all a scope needs (its limits are relative).
+        let b = match self.budget.clone() {
+            Some(b) => b,
+            None => {
+                let b = crate::limits::budget_for_within();
+                crate::limits::set_active(Some(b.clone()));
+                self.set_budget(Some(b.clone()));
+                b
+            }
+        };
+        let scope = b.push_scope(steps, ms);
+        let r = self.call_function("within", &f, Vec::new(), line, col);
+        // A trip of an enclosing limit passes through: it is not this scope's to answer. Nor is
+        // the runtime's wire.
+        let outer = b.tripped_scope().is_some_and(|s| s < scope) || self.wire_tripped();
+        b.truncate_scopes(scope);
+        match r {
+            Ok(v) => Ok(try_ok(v)),
+            Err(e) if outer => Err(e),
+            Err(e) => Ok(try_err(e.message, e.hint)),
+        }
     }
 }
 
@@ -425,24 +465,36 @@ fn gcd_i64(a: i64, b: i64) -> i64 {
 /// All primes below `n` (empty for `n <= 2`) via a byte-array Sieve of Eratosthenes —
 /// strikes start at `p*p` (no usize overflow: `p < n <= 1e8` keeps `p*p < 1e16`).
 /// O(n log log n) time, O(n) bytes for the composite flags.
-fn sieve_primes(n: i64) -> Vec<i64> {
+///
+/// `None` when `looks` says to stop (ADR 0074): it is asked every 2^16 marks of one prime and
+/// every 2^20 numbers.
+fn sieve_primes(n: i64, looks: &crate::limits::Looks) -> Option<Vec<i64>> {
     if n <= 2 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let n = n as usize;
     let mut composite = vec![false; n];
     let mut out = Vec::new();
     for p in 2..n {
+        if p & 0xF_FFFF == 0 && !looks.go() {
+            return None;
+        }
         if !composite[p] {
             out.push(p as i64);
             let mut m = p * p;
             while m < n {
-                composite[m] = true;
-                m += p;
+                let end = n.min(m.saturating_add(p.saturating_mul(1 << 16)));
+                while m < end {
+                    composite[m] = true;
+                    m += p;
+                }
+                if m < n && !looks.go() {
+                    return None;
+                }
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// Integer square root: the largest `x >= 0` with `x*x <= n`. Caller guarantees `n >= 0`.

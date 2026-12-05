@@ -1,0 +1,57 @@
+# `within(limits, f)` (ADR 0074): a step budget and a deadline for one evaluation, the same on
+# the three engines. A step is one entry into a function's body, or one element entering a
+# `map`, `filter`, `reduce` and the like; builtins take none.
+
+fn spin(n) = spin(n + 1)                      # a tail loop that never ends
+fn fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2)
+fn tri(n) = if n == 0 then 0 else n + tri(n - 1)   # recursion that is not a tail call
+
+# A limit is an ordinary error, handed back as `try`'s record.
+r1 = within({steps: 500}, () => spin(0))
+print(r1.ok, r1.error)
+r2 = within({ms: 50}, () => spin(0))
+print(r2.ok, r2.error)
+r3 = within({steps: 2000}, () => tri(100000))
+print(r3.ok, r3.error)
+
+# Work that ends inside the limit gives its value.
+print(within({steps: 100000}, () => fib(15)))
+print(within({}, () => fib(10)).value)
+
+# The step count is exact: the work's own function is one step and fib(5) is 15 calls, so
+# 16 steps are enough and 15 are not.
+print(within({steps: 16}, () => fib(5)).ok, within({steps: 15}, () => fib(5)).ok)
+print(range(30).map((i) => within({steps: i}, () => fib(5)).ok).filter((ok) => ok).count())
+
+# Each element entering a stage is one step, its lambda included: 10 elements through map,
+# 10 through filter, the 5 it keeps through reduce, and `work` itself: 26.
+work = () => range(10).map((x) => x * 2).filter((x) => x % 4 == 0).reduce(0, (a, x) => a + x)
+print(within({steps: 26}, work).value, within({steps: 25}, work).ok)
+
+# `try` inside the limited work cannot catch the limit: it is the limit's own scope's.
+r4 = within({steps: 1000}, () => try spin(0))
+print(r4.ok, r4.error)
+r5 = within({steps: 1000}, () => do {
+  inner = try spin(0)
+  "caught {inner}"
+})
+print(r5.ok, r5.error)
+
+# Nested scopes: the inner limit trips and the outer one goes on; an outer limit that trips
+# inside an inner scope is the outer scope's, never the inner one's.
+r6 = within({steps: 100000}, () => do {
+  inner = within({steps: 100}, () => spin(0))
+  "inner said: {inner.error}"
+})
+print(r6.ok, r6.value)
+r7 = within({steps: 100}, () => within({steps: 100000}, () => spin(0)))
+print(r7.ok, r7.error)
+
+# An error raised by the work is caught as `try` would catch it.
+r8 = within({steps: 100}, () => to_int("x") + 1)
+print(r8.ok, r8.error)
+
+# Bad limits are errors of the call (a field that is not `steps` or `ms`, or limits that are
+# not a record, are type errors before the program runs).
+print((try within({steps: -1}, () => 1)).error)
+print((try within({steps: 10, ms: -5}, () => 1)).error)

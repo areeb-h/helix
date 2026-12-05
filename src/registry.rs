@@ -51,6 +51,8 @@ pub fn category_of(name: &str) -> &'static str {
         "type_of" | "has_feature" => "inspect",
         // Time / pacing.
         "sleep" | "clock_monotonic" => "time",
+        // A deadline and a step budget on one call (ADR 0074).
+        "within" => "time",
         // Constructors — make a value of a given type.
         "dna" | "headers" | "range" | "tensor" | "zeros" | "ones" | "eye" | "to_array" | "to_dataframe"
         | "to_tensor" | "dataframe" | "dict" | "rational" | "linspace" => "constructor",
@@ -163,6 +165,9 @@ pub static BUILTINS: &[BuiltinDef] = &[
     BuiltinDef { path: "write", pure: false },
     BuiltinDef { path: "elog", pure: false },
     BuiltinDef { path: "sleep", pure: false },
+    // Scoped limits (ADR 0074): what it answers depends on the clock, so it is never folded
+    // and never memoised.
+    BuiltinDef { path: "within", pure: false },
     BuiltinDef { path: "listen", pure: false },
     BuiltinDef { path: "read_csv", pure: false },
     BuiltinDef { path: "sqlite_query", pure: false },
@@ -689,9 +694,10 @@ mod tests {
         // `session_tape` (the black box, ADR 0063), plain std in every build. 173 as of
         // `built_app` (ADR 0063 D4), a flag read, in every build. 174 as of `host_link` (ADR 0069
         // D3), plain std in every build: an embedded app's link to its host, `missing` elsewhere.
+        // 175 as of `within` (ADR 0074), plain Rust in every build: limits are not a feature.
             assert_eq!(
             BUILTINS.len(),
-            174,
+            175,
             "a builtin was added or removed — decide whether it needs a Cargo feature, add it \
              to `feature_of` if it does, and update this count in the same change"
         );

@@ -20,6 +20,23 @@
 
 ### Added
 
+- **A program can be stopped, given a deadline and given a budget** (ADR 0074), with the same
+  answer on the tree-walker, the VM and the JIT. `App::stop` now ends an app wherever it is,
+  in the middle of an `update` or a `view` that would never end included (it used to wait for
+  the event in hand). `helix run --timeout 2s` ends a run at its deadline, `--steps 1000000`
+  after that many steps, and `--count-steps` says how many a run took. `within({steps, ms}, f)`
+  runs `f` under limits of its own and answers like `try`. A step is one call of a function
+  (a tail call's hop included) or one element entering a comprehension stage — never an
+  instruction, so every engine counts the same and a limit trips at the same place on each. A
+  limit is an ordinary error, and no `try` (nor an inner `within`) catches a limit that is not
+  its own. Builtins that wait (`sleep`, `read_int`, `http_*` and stream reads, `run`, a
+  server's `wait`) wait on the evaluation's thread and wake for a stop or a deadline within
+  10 ms, starting no thread; `primes` and `lll` look as they go, and large matrix calls run on
+  one reused worker. With no limit set a stop and a deadline cost nothing per call: they drop
+  the call-depth ceiling every engine already compared with, so nothing is counted and no clock
+  is read. Every command-line benchmark is equal or faster; per event and start-up are within
+  0.1% but for one app's timer tick (+0.12%); the phone build is 172 KB larger (ADR 0074 states
+  each cost).
 - **`helix check --lint` holds the view's messages against `update`** (ADR 0072). "the view
   sends `lpa`, but `update` has no arm for it — `update`'s `_ => m` drops it without a word"
   (with "did you mean `lap`?" when an arm is close), and "`update` handles `clear`, but nothing

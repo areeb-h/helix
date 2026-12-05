@@ -256,6 +256,7 @@ KEY_FNS = [
     "helix::fold::fold_program",
     "helix::ufcs::resolve_by_type",
     "helix::bytecode::compile_with_types",
+    "helix::bytecode::compile_for",
     "helix::view::view_diff",
     "helix::view::view_classes",
     "helix::view::utility_css",
@@ -284,18 +285,29 @@ def short_trigger(t):
     if not m:
         return t or "end"
     kind, fn = m.groups()
+    fn = RENAMED.get(fn, fn)
     short = {START: "App>::start", SEND: "App>::send", FRAME: "FRAME", WAIT: "Link>::wait"}
     return f"{kind} {short.get(fn) or fn.split('::')[-1]}"
 
 
+# A phase function a later build reaches by another name, and the name its phase keeps, so
+# builds before and after the rename measure the same segment: the bytecode compile of a run
+# is `compile_for` since ADR 0074 (limited runs compile without fused kernels).
+RENAMED = {"helix::bytecode::compile_for": "helix::bytecode::compile_with_types"}
+
+
 def check_symbols(exe, points):
     """Every dump point must still name a function in the binary, or callgrind silently never
-    cuts there (a renamed function, a closure renumbered, an inlined one)."""
+    cuts there (a renamed function, a closure renumbered, an inlined one). Returns the points
+    with each renamed phase function under the name this binary has."""
     names = set(subprocess.run(["nm", "--demangle", exe], capture_output=True, text=True).stdout.split("\n"))
     have = {n.split(" ", 2)[2] for n in names if n.count(" ") >= 2}
+    newer = {old: new for new, old in RENAMED.items() if new in have}
+    points = [(kind, newer.get(fn, fn)) for kind, fn in points]
     missing = [fn for _, fn in points if not fn.startswith("*") and fn not in have]
     if missing:
         sys.exit("error: these dump points are not functions in " + exe + " (renamed, renumbered or inlined?):\n  " + "\n  ".join(missing))
+    return points
 
 
 # --- startup. -------------------------------------------------------------------------------
@@ -388,8 +400,8 @@ def cmd_startup(a):
     res = {}
     for app in a.apps:
         print(f"startup: {app}", flush=True)
-        check_symbols(binary(a, "embed-bench"), START_POINTS)
-        dumps, _ = run_callgrind([binary(a, "embed-bench"), APPS[app], "--exit-at-first-frame"], START_POINTS, os.path.join(a.out, "cg"), f"start-{app}")
+        points = check_symbols(binary(a, "embed-bench"), START_POINTS)
+        dumps, _ = run_callgrind([binary(a, "embed-bench"), APPS[app], "--exit-at-first-frame"], points, os.path.join(a.out, "cg"), f"start-{app}")
         rows = first_frame_cut(name_start_segments(dumps))
         start_at = next(i for i, r in enumerate(rows) if r["segment"].endswith("before App>::start#1"))
         body = rows[start_at + 1:]

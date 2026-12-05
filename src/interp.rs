@@ -76,6 +76,14 @@ pub struct Interp {
     /// running. Read on the call, builtin and comprehension paths only — one predictable
     /// branch, false for every engine run.
     fold_mode: bool,
+    /// `fold_mode`, or a [`crate::limits::Budget`] in `budget`: the one flag the call and
+    /// comprehension paths test, so an engine run with no limits pays the same single
+    /// predictable branch it paid for `fold_mode` alone (ADR 0074).
+    metered: bool,
+    /// The evaluation's step budget (ADR 0074), when it counts.
+    budget: Option<Rc<crate::limits::Budget>>,
+    /// The runtime's trip wire (ADR 0074): its ceiling is what the call depth is compared with.
+    wire: std::sync::Arc<crate::limits::Wire>,
     /// The current body's `(local, field)` pairs whose read may TAKE the field — the
     /// tree-walker's twin of the compiler's `take_heads` (ADR 0029, record-field
     /// amendment). Set per frame by `call_function` and per fold by `reduce`; saved and
@@ -333,6 +341,9 @@ impl Interp {
             hoisted: std::collections::HashSet::new(),
             depth: 0,
             fold_mode: false,
+            metered: false,
+            budget: None,
+            wire: crate::limits::wire_here(),
             take_heads: Rc::new(Vec::new()),
             take_cache: FxHashMap::default(),
             fold_mut_names: std::collections::HashSet::new(),
@@ -345,7 +356,90 @@ impl Interp {
     pub(crate) fn sandbox() -> Self {
         let mut i = Self::new();
         i.fold_mode = true;
+        i.metered = true;
         i
+    }
+
+    /// Run within `budget` (ADR 0074): every call, tail hop and comprehension element takes a
+    /// step from it.
+    pub(crate) fn set_budget(&mut self, budget: Option<Rc<crate::limits::Budget>>) {
+        self.metered = self.fold_mode || budget.is_some();
+        self.budget = budget;
+    }
+
+    /// A call's step under a budget (ADR 0074). Out of line: an unmetered run tests `metered`
+    /// and goes on, and the fold charges its fuel inline, as it always did.
+    #[cold]
+    #[inline(never)]
+    fn meter_call(&self) -> Result<(), HelixError> {
+        if let Some(b) = &self.budget {
+            b.step()?;
+        }
+        Ok(())
+    }
+
+    /// A tail hop's step under a budget. The step is taken AFTER the hop's arity is settled, which is
+    /// where the VM's `TailCallFn` takes it, so a hop that is both short of arguments and
+    /// over budget reports the same error on both engines.
+    #[cold]
+    #[inline(never)]
+    fn meter_hop(
+        &self,
+        name: &str,
+        f: &crate::value::FuncVal,
+        args: &mut Vec<Value>,
+        line: usize,
+        col: usize,
+    ) -> Result<(), HelixError> {
+        if let Some(b) = &self.budget {
+            *args = settle_args(name, f.params.len(), &f.defaults, std::mem::take(args), line, col)?;
+            b.step()?;
+        }
+        Ok(())
+    }
+
+    /// The evaluation's budget, if it has one (a `within` may have given it one).
+    pub(crate) fn budget(&self) -> Option<Rc<crate::limits::Budget>> {
+        self.budget.clone()
+    }
+
+    /// Whether a limit has tripped (ADR 0074): then nothing catches the error but the
+    /// `within` whose limit it was (none, for the wire's).
+    pub(crate) fn limit_tripped(&self) -> bool {
+        self.wire.stopped() || self.budget.as_ref().is_some_and(|b| b.tripped())
+    }
+
+    /// The runtime's trip wire, for the VM this interpreter hosts the builtins of.
+    pub(crate) fn wire(&self) -> std::sync::Arc<crate::limits::Wire> {
+        self.wire.clone()
+    }
+
+    /// Whether the runtime's wire has tripped: its error passes every `within` too.
+    pub(crate) fn wire_tripped(&self) -> bool {
+        self.wire.stopped()
+    }
+
+    /// How often a comprehension's loop looks (ADR 0074), as a mask of the element's index:
+    /// every 4096 elements at the wire, or at every element when a budget takes its step.
+    #[inline]
+    pub(super) fn look_every(&self) -> usize {
+        if self.budget.is_some() { 0 } else { 4095 }
+    }
+
+    /// A comprehension's look: the element's step under a budget, else the wire.
+    #[inline(never)]
+    pub(super) fn look(&self, line: usize, col: usize) -> Result<(), HelixError> {
+        match &self.budget {
+            Some(b) => b.step(),
+            None => self.wire_check(line, col),
+        }
+    }
+
+    pub(super) fn wire_check(&self, line: usize, col: usize) -> Result<(), HelixError> {
+        if self.wire.ceiling().load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return Err(crate::limits::past_ceiling_of(&self.wire, line, col));
+        }
+        Ok(())
     }
 
     /// The top-level `mut` names a sandbox refuses to write.
@@ -1034,11 +1128,15 @@ impl Interp {
                         // the method error with its did-you-mean intact. A function-valued
                         // FIELD was answered before the comprehension route, above — the
                         // one place the rule lives now.
-                        if crate::registry::is_builtin_name(name) {
+                        // Every builtin but `within`, which runs its function under a scope of limits
+                        // (ADR 0074) and is called only as itself.
+                        if crate::registry::is_builtin_name(name) && name != "within" {
                             let mut bargs = Vec::with_capacity(vals.len() + 1);
                             bargs.push(recv_v);
                             bargs.extend(vals);
                             self.call_builtin(name, bargs, *line, *col)
+                        } else if name == "within" {
+                            Err(crate::limits::within_not_method(*line, *col))
                         } else {
                             Err(e)
                         }
@@ -1177,6 +1275,8 @@ impl Interp {
             // `try EXPR` — evaluate `EXPR`, catching any runtime error into a record.
             Expr::Try { expr, .. } => Ok(match self.eval(expr) {
                 Ok(v) => try_ok(v),
+                // A tripped limit is not the program's error to handle (ADR 0074).
+                Err(e) if self.limit_tripped() => return Err(e),
                 Err(e) => try_err(e.message, e.hint),
             }),
             Expr::Match { scrutinee, arms, line, col } => {
@@ -1424,17 +1524,27 @@ impl Interp {
         // call op, so a wrong-arity call sitting exactly at the depth boundary
         // must report the arity error on both engines.
         let args = settle_args(name, f.params.len(), &f.defaults, args, line, col)?;
-        if self.fold_mode && !crate::fold::charge(1) {
-            return Err(crate::fold::abort_err(line, col));
+        if self.metered {
+            if self.fold_mode {
+                if !crate::fold::charge(1) {
+                    return Err(crate::fold::abort_err(line, col));
+                }
+            } else {
+                self.meter_call()?;
+            }
         }
         self.depth += 1;
-        if self.depth > MAX_CALL_DEPTH || (self.fold_mode && self.depth > crate::fold::MAX_DEPTH) {
+        // The ceiling is `MAX_CALL_DEPTH` until the runtime's wire trips it to 0 (ADR 0074):
+        // a stop or a deadline then fails this comparison, and `past_ceiling` says which.
+        if self.depth > self.wire.ceiling().load(std::sync::atomic::Ordering::Relaxed)
+            || (self.fold_mode && self.depth > crate::fold::MAX_DEPTH)
+        {
             self.depth -= 1;
             // In the sandbox the depth is a budget, not the program's error: abandon.
             if self.fold_mode {
                 return Err(crate::fold::abort_err(line, col));
             }
-            return Err(crate::error::recursion_depth_err(MAX_CALL_DEPTH, line, col));
+            return Err(crate::limits::past_ceiling_of(&self.wire, line, col));
         }
         // THE FRAME BOUNDARY: swap the caller's locals out wholesale, so the
         // callee resolves names against ITS OWN params/captured, then globals —
@@ -1477,9 +1587,20 @@ impl Interp {
             self.take_heads = self.take_heads_of(&body, &cur_f.params);
             match self.eval_tail(&body) {
                 Ok(TailFlow::Value(v)) => break Ok(v),
-                Ok(TailFlow::Call { name: n, func, args: a, line: l, col: c }) => {
-                    if self.fold_mode && !crate::fold::charge(1) {
-                        break Err(crate::fold::abort_err(l, c));
+                Ok(TailFlow::Call { name: n, func, args: mut a, line: l, col: c }) => {
+                    // A hop enters no new depth, so it compares the depth it is at with the
+                    // ceiling: true only once the wire has dropped it to 0 (ADR 0074).
+                    if self.depth > self.wire.ceiling().load(std::sync::atomic::Ordering::Relaxed) {
+                        break Err(crate::limits::past_ceiling_of(&self.wire, l, c));
+                    }
+                    if self.metered {
+                        if self.fold_mode {
+                            if !crate::fold::charge(1) {
+                                break Err(crate::fold::abort_err(l, c));
+                            }
+                        } else if let Err(e) = self.meter_hop(&n, &func, &mut a, l, c) {
+                            break Err(e);
+                        }
                     }
                     hop_name = Some(n);
                     cur_f = func;

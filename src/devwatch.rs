@@ -157,8 +157,9 @@ fn ask(link: &Link, method: &str, path: &str, body: &str) -> Option<(u16, String
 }
 
 /// `helix run --watch <script> [args…]`. `check` is `helix check` for one path; it is passed
-/// in so this module does not reach into the command-line front end.
-pub fn run_watch(script: &Path, argv: &[String], check: &dyn Fn(&Path) -> Check) -> ExitCode {
+/// in so this module does not reach into the command-line front end. `flags` are `helix
+/// run`'s limit flags (`--timeout`, `--steps`), given to every run of the app.
+pub fn run_watch(script: &Path, flags: &[String], argv: &[String], check: &dyn Fn(&Path) -> Check) -> ExitCode {
     let exe = match crate::launch::current_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -173,6 +174,7 @@ pub fn run_watch(script: &Path, argv: &[String], check: &dyn Fn(&Path) -> Check)
     let spawn = |generation: u32| -> Option<Running> {
         let started = Command::new(&exe)
             .arg("run")
+            .args(flags)
             .arg(script)
             .args(argv)
             .stdin(Stdio::piped())

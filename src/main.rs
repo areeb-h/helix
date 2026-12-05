@@ -28,8 +28,8 @@ use std::process::ExitCode;
 use helix::cli::{
     Process, check_engine_selection, cli_describe, cli_doc, cli_jit_explain, cli_search, cli_test,
     enter, install_authority_from_env, repl, run_add, run_build, run_built_program, run_check,
-    run_effects, run_emit_hbc, run_emit_rust, run_eval, run_file_with_args, run_fmt, run_new,
-    run_on_big_stack, run_python_cli, run_replay, run_sync, run_verify, run_watch,
+    run_command, run_effects, run_emit_hbc, run_emit_rust, run_eval, run_file_with_args, run_fmt, run_new,
+    run_on_big_stack, run_python_cli, run_replay, run_sync, run_verify,
 };
 
 use std::io::IsTerminal;
@@ -271,20 +271,8 @@ fn run() -> ExitCode {
         }
         // `helix run <script>` — the explicit form.
         // `helix run --watch <script>` — rerun on save, keeping an app's state (ADR 0055).
-        Some("run") if args.get(2).map(String::as_str) == Some("--watch") => match args.get(3) {
-            Some(path) => run_watch(path, &args[4..]),
-            None => {
-                eprintln!("error: `helix run --watch` needs a script path, e.g. `helix run --watch app.helix`");
-                ExitCode::FAILURE
-            }
-        },
-        Some("run") => match args.get(2) {
-            Some(path) => run_file_with_args(path, &args[3..]),
-            None => {
-                eprintln!("error: `helix run` needs a script path, e.g. `helix run main.helix`");
-                ExitCode::FAILURE
-            }
-        },
+        // `helix run --timeout <dur> --steps <n> <script>` — within limits (ADR 0074).
+        Some("run") => run_command(&args[2..]),
         // `helix eval "<code>"` — run a one-liner.
         Some("eval") | Some("-e") => match args.get(2) {
             Some(code) => run_eval(code),
@@ -348,6 +336,8 @@ fn print_help() {
          helix <script>           run a script (shorthand; `.helix` optional)\n    \
          helix run <script>       run a script (`.helix` optional: `helix run main`)\n    \
          helix run --watch <app>  rerun on save, keeping an app's state (hot reload)\n    \
+         helix run --timeout 5s --steps 1000000 <script>\n                             \
+         stop a run past a deadline or a step budget (`--count-steps` counts)\n    \
          helix eval \"<code>\"       run a one-liner\n    \
          helix check <script>…    type-check without running (`--json` for tools)\n    \
          helix effects <script>   what each function reaches (authority + reproducibility)\n    \

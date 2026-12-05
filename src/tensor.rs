@@ -657,7 +657,9 @@ pub fn method(
                     if a2.ncols() != b2.nrows() {
                         return Err(misaligned(a2.shape(), b2.shape()));
                     }
-                    let out = faer_matmul(&a2, &b2);
+                    // n³ work on n² numbers: a deadline or a stop ends the wait for it (ADR 0074).
+                    let work = a2.nrows() as u128 * a2.ncols() as u128 * b2.ncols() as u128;
+                    let out = crate::limits::heavy(work, move || faer_matmul(&a2, &b2))?;
                     Ok(Value::Tensor(Rc::new(out.into_dyn())))
                 }
                 // matrix · vector -> vector
@@ -701,13 +703,16 @@ pub fn method(
         }
         "det" => {
             no_args(name)?;
-            Ok(Value::Float(determinant(as_2d_square(t, "det", line, col)?)))
+            let a = as_2d_square(t, "det", line, col)?;
+            let n = a.nrows() as u128;
+            Ok(Value::Float(crate::limits::heavy(n * n * n, move || determinant(a))?))
         }
         "inv" => {
             no_args(name)?;
             let a = as_2d_square(t, "inv", line, col)?;
             let id = Array2::<f64>::eye(a.nrows());
-            match solve_system(&a, &id) {
+            let n = a.nrows() as u128;
+            match crate::limits::heavy(n * n * n, move || solve_system(&a, &id))? {
                 Some(x) => Ok(Value::Tensor(Rc::new(x.into_dyn()))),
                 None => Err(HelixError::new(
                     "matrix is singular (not invertible)",
@@ -757,7 +762,8 @@ pub fn method(
                     col,
                 ));
             }
-            match solve_system(&a, &b2) {
+            let work = a.nrows() as u128 * a.nrows() as u128 * (a.nrows() + b2.ncols()) as u128;
+            match crate::limits::heavy(work, move || solve_system(&a, &b2))? {
                 Some(x) => {
                     let out = if was_1d {
                         x.column(0).to_owned().into_dyn()

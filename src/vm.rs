@@ -15,6 +15,7 @@
 //! functions the tree-walker uses, so the VM is observationally identical.
 
 use rustc_hash::FxHashMap;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crate::ast::BinOp;
 use crate::bytecode::{Op, Program};
@@ -94,10 +95,6 @@ fn binary(op: &BinOp, a: Value, b: Value, line: usize, col: usize) -> Result<Val
     eval_binary(op, a, b, line, col)
 }
 
-/// Heap-frame recursion guard. Far higher than the tree-walker's stack-bound
-/// limit (frames are small heap allocations), yet still catches infinite
-/// recursion long before it can exhaust memory.
-const VM_MAX_DEPTH: usize = crate::interp::MAX_CALL_DEPTH;
 
 /// Upper bound on the memoization table, so a pathological program can't grow it
 /// without limit; beyond this we simply stop caching (results stay correct, just
@@ -237,8 +234,53 @@ fn memo_key_for(idx: usize, args: &[Value]) -> Option<MemoKey> {
 /// What a comprehension iterates: a materialized array, or — for a fused
 /// `range(...)` — a lazy integer counter (no array allocated at all).
 enum CompSource {
-    Array { arr: std::rc::Rc<crate::value::ArrayData>, idx: usize },
-    Range { cur: i64, end: i64 },
+    /// `lim`: the end of the current chunk of [`STAGE_CHUNK`] elements (ADR 0074).
+    Array { arr: std::rc::Rc<crate::value::ArrayData>, idx: usize, lim: usize },
+    Range { cur: i64, end: i64, lim: i64 },
+}
+
+/// How many elements a comprehension stage runs between two looks at the runtime's wire.
+const STAGE_CHUNK: usize = 4096;
+
+/// A stage past its chunk with elements left (ADR 0074): look at the wire, then start the next
+/// chunk with the next element. Out of the loop: it runs once per `STAGE_CHUNK` elements.
+#[cold]
+#[inline(never)]
+fn next_chunk_array(
+    arr: &crate::value::ArrayData,
+    idx: &mut usize,
+    lim: &mut usize,
+    ceiling: &std::sync::atomic::AtomicUsize,
+    line: usize,
+    col: usize,
+) -> Result<Option<Value>, HelixError> {
+    if ceiling.load(Relaxed) == 0 {
+        return Err(crate::limits::past_ceiling(line, col));
+    }
+    *lim = arr.len().min(*idx + STAGE_CHUNK);
+    let el = arr.get(*idx);
+    *idx += 1;
+    Ok(Some(el))
+}
+
+/// [`next_chunk_array`] for a range.
+#[cold]
+#[inline(never)]
+fn next_chunk_range(
+    cur: &mut i64,
+    end: i64,
+    lim: &mut i64,
+    ceiling: &std::sync::atomic::AtomicUsize,
+    line: usize,
+    col: usize,
+) -> Result<Option<Value>, HelixError> {
+    if ceiling.load(Relaxed) == 0 {
+        return Err(crate::limits::past_ceiling(line, col));
+    }
+    *lim = end.min(cur.saturating_add(STAGE_CHUNK as i64));
+    let el = Value::Int(*cur);
+    *cur += 1;
+    Ok(Some(el))
 }
 
 /// Materialize a lazy `range` value (`ArrayData::Range`) on the top of the stack into a packed
@@ -807,13 +849,41 @@ fn rebuild_acc_f64(template: &Value, buf: Vec<i64>) -> Value {
 /// Execute a compiled program, printing output and returning the first runtime
 /// error (if any) for the caller to render. `jit`, when present, supplies native
 /// code for eligible integer functions.
-pub fn run(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<(), HelixError> {
-    exec(program, jit).map(|_| ())
+pub fn run(
+    program: &Program,
+    jit: Option<&crate::jit::Jit>,
+    budget: Option<&crate::limits::Budget>,
+) -> Result<(), HelixError> {
+    // Two instances of the loop (ADR 0074): a run with limits takes its steps in its own, and
+    // a run with none runs the loop it always ran, with no step, no check and no branch.
+    //
+    // A third for native code compiled to stop at the runtime's wire (`--timeout`, no budget):
+    // it returns early with what it has, so the loop looks at the wire after each native call.
+    // Without native code that can, the unlimited loop needs no such look (an embedding has no
+    // JIT, and a run with nothing asked compiles none).
+    match (budget, jit.is_some_and(|j| j.stops_on_wire())) {
+        (Some(_), _) => exec_in::<true, false>(program, jit, budget),
+        (None, true) => exec_in::<false, true>(program, jit, None),
+        (None, false) => exec_in::<false, false>(program, jit, None),
+    }
+    .map(|_| ())
 }
 
-/// The execution core. Returns the final operand stack so tests can inspect the
-/// last computed value; [`run`] discards it.
+/// The execution core without limits. Returns the final operand stack so tests can inspect
+/// the last computed value; [`run`] discards it.
+#[cfg(test)]
 fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, HelixError> {
+    exec_in::<false, false>(program, jit, None)
+}
+
+/// The execution core. `L` is whether the run counts steps (ADR 0074): every step point,
+/// check and scope below is `if L`, so the `false` instance is the unlimited loop exactly.
+/// `N` is whether native code may stop early at the runtime's wire.
+fn exec_in<const L: bool, const N: bool>(
+    program: &Program,
+    jit: Option<&crate::jit::Jit>,
+    budget: Option<&crate::limits::Budget>,
+) -> Result<Vec<Value>, HelixError> {
     // Resolve each user function index to its native entry points once (if
     // JIT'd), so the hot `CallFn` path is a single array lookup.
     let jit_for_idx: Vec<Option<crate::jit::NativeFn>> = program
@@ -840,6 +910,11 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
     // A throwaway interpreter purely as the host for builtin dispatch (`print`,
     // math fns, `read_csv`, …) — builtins are pure functions of their args.
     let mut host = Interp::new();
+    // The runtime's trip wire (ADR 0074). Its ceiling is the depth limit every frame push
+    // compares with — `MAX_CALL_DEPTH` until a stop or a deadline drops it to 0, when the push
+    // fails the comparison it always made and `past_ceiling` says why.
+    let wire = host.wire();
+    let ceiling: &std::sync::atomic::AtomicUsize = wire.ceiling();
 
     let mut globals: Vec<Value> = program.global_init.clone();
     let mut stack: Vec<Value> = Vec::with_capacity(256);
@@ -856,6 +931,23 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
     // Shared empty upvalue list for every non-closure frame — cloning is a refcount
     // bump, so a plain call allocates nothing for upvalues.
     let no_upvalues: std::rc::Rc<Vec<Value>> = std::rc::Rc::new(Vec::new());
+
+    // ADR 0074, limited runs only. The recorded cost of each memoised result (a hit charges
+    // what computing it took, so the count is the tree-walker's, which has no memo), and where
+    // each memoised call began: `(frame depth, steps used)`, popped by its `Return` (a frame a
+    // tail call reused, or an unwind discarded, leaves an entry deeper than any live one,
+    // dropped by the next `Return` above it). Open `within` scopes: `(handler index, scope)`.
+    let mut memo_cost: FxHashMap<MemoKey, u64> = FxHashMap::default();
+    let mut memo_marks: Vec<(usize, u64)> = Vec::new();
+    let mut withins: Vec<(usize, usize)> = Vec::new();
+    // A limited run is always handed its budget. Said once, here, so that no step point tests
+    // for it again (the limited instance knows it is there), and the unlimited instance knows
+    // it is not.
+    let budget = match (L, budget) {
+        (true, Some(b)) => Some(b),
+        (true, None) => return Err(HelixError::new("internal: a limited run was not given its limits", 0, 0)),
+        (false, _) => None,
+    };
 
     let main = &program.funcs[0];
     locals.resize(main.n_locals as usize, Value::Unit);
@@ -879,6 +971,33 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
         // after its unwind. An arm that is done with its op says `continue 'ops`; the end
         // of the program is the closure's `Ok`.
         let step: Result<(), HelixError> = (|| {
+        // One step (ADR 0074): a call's entry, a tail call's hop, a comprehension's element.
+        // Nothing at all in the unlimited instance.
+        macro_rules! take_step {
+            () => {
+                if L && let Some(b) = budget {
+                    b.step()?;
+                }
+            };
+        }
+        // After native code: it stops at a tripped limit and returns what it had, which is
+        // never used — the limit is raised here, before anything sees it.
+        // Without a budget, native code compiled to stop at the wire (`N`) stops when it trips,
+        // the same way: the wire is looked at here.
+        macro_rules! native_done {
+            () => {
+                if L {
+                    if let Some(b) = budget
+                        && b.tripped()
+                    {
+                        return Err(b.trip_error());
+                    }
+                } else if N && ceiling.load(Relaxed) == 0 {
+                    // A dropped ceiling is always a tripped wire: its error has no position.
+                    return Err(crate::limits::past_ceiling(0, 0));
+                }
+            };
+        }
         // THE RUNNING FRAME'S STATE LIVES IN LOCALS, reloaded only when the frame changes.
         // `ip`, the code and position tables and the locals base used to be read back out
         // of `frames` for every instruction — index the frame, bounds-check the function,
@@ -938,6 +1057,9 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                     }
                 };
                 let start = stack.len() - nargs;
+                // The call's step is taken where the call is decided: before a memo lookup
+                // (a hit then charges what the body cost), or as the frame is pushed. A
+                // native specialization counts its own entry, so it is not stepped here.
 
                 // Memoization fast path (preferred over the JIT for the pure,
                 // overlapping-recursive functions the analysis flagged): a cache
@@ -948,15 +1070,26 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 if program.memoizable[idx]
                     && let Some(key) = memo_key_for(idx, &stack[start..])
                 {
-                    if let Some(cached) = memo.get(&key) {
+                    take_step!();
+                    if let Some(cached) = memo.get(&key)
+                        // Under limits a hit costs what the call cost when it ran, and a hit
+                        // the budget cannot afford runs for real, to trip where it would.
+                        && (!L
+                            || budget.is_none_or(|b| {
+                                memo_cost.get(&key).is_some_and(|k| b.try_charge(*k))
+                            }))
+                    {
                         let cached = cached.clone();
                         stack.truncate(start);
                         stack.push(cached);
                         continue 'ops;
                     }
                     let callee = &program.funcs[idx];
-                    if frames.len() > VM_MAX_DEPTH {
-                        return Err(crate::error::recursion_depth_err(VM_MAX_DEPTH, line, col));
+                    if frames.len() > ceiling.load(Relaxed) {
+                        return Err(crate::limits::past_ceiling(line, col));
+                    }
+                    if L && let Some(b) = budget {
+                        memo_marks.push((frames.len() + 1, b.used()));
                     }
                     let base = locals.len();
                     locals.extend(stack.drain(start..));
@@ -1002,6 +1135,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         // for the whole run, so the code stays mapped), and `iargs` holds exactly
                         // `nargs == nf.arity` values, checked above.
                         let r = unsafe { crate::jit::call_i64(ptr, &iargs) };
+                        native_done!();
                         stack.push(Value::Int(r));
                         continue 'ops;
                     }
@@ -1011,6 +1145,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         // SAFETY: `ptr` is `nf.f64_ptr`, the `extern "C" fn(f64 x arity) -> f64`
                         // specialization, and `fargs` holds exactly `nargs == nf.arity` values.
                         let r = unsafe { crate::jit::call_f64(ptr, &fargs) };
+                        native_done!();
                         stack.push(Value::Float(r));
                         continue 'ops;
                     }
@@ -1036,13 +1171,22 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                             .collect();
                         let mut poison: i8 = 0;
                         iargs.push(&raw mut poison as i64);
+                        let mark = if L && let Some(b) = budget { b.mark() } else { 0 };
                         // SAFETY: `m.ptr` is the mixed specialization: `arity` `i64` slots (each
                         // argument's runtime type matched `float_mask` above, Floats passed as
                         // bits) plus the trailing `*mut i8` poison slot (`MixedFn`), so `iargs` has
                         // `arity + 1` entries; the last is the address of the local `poison`, live
                         // and writable for the whole call.
                         let r = unsafe { crate::jit::call_i64(m.ptr, &iargs) };
+                        // A poisoned run is discarded and the bytecode below runs the same
+                        // calls again: what the native code counted is taken back first.
+                        if L && let Some(b) = budget
+                            && poison != 0
+                        {
+                            b.rewind(mark);
+                        }
                         if poison == 0 {
+                            native_done!();
                             stack.truncate(start);
                             stack.push(if m.ret_float {
                                 Value::Float(f64::from_bits(r as u64))
@@ -1088,15 +1232,17 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                             // Int arguments then one Int per slot in that same order (any non-Int
                             // global set `all_int_caps` false and skipped the call).
                             let r = unsafe { crate::jit::call_i64(*ptr, &iargs) };
+                            native_done!();
                             stack.push(Value::Int(r));
                             continue 'ops;
                         }
                     }
                 }
+                take_step!();
                 let callee = &program.funcs[idx];
-                if frames.len() > VM_MAX_DEPTH {
-                    return Err(crate::error::recursion_depth_err(VM_MAX_DEPTH, line, col));
-                }
+                if frames.len() > ceiling.load(Relaxed) {
+                        return Err(crate::limits::past_ceiling(line, col));
+                    }
                 let base = locals.len();
                 // `drain` moves the args straight into the callee's locals with
                 // no intermediate allocation (vs `split_off`'s fresh `Vec`).
@@ -1576,10 +1722,16 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         // call on bytecode and raises the interpreter's exact error.
                         let mut poison: i8 = 0;
                         iargs.push(&raw mut poison as i64);
+                        let mark = if L && let Some(b) = budget { b.mark() } else { 0 };
                         // SAFETY: as in `CallFn`: `m.ptr` is the mixed specialization, `iargs` its
                         // `arity` bit-pattern slots (types matched to `float_mask` above) plus the
                         // address of the live local `poison`.
                         let r = unsafe { crate::jit::call_i64(m.ptr, &iargs) };
+                        if L && let Some(b) = budget
+                            && poison != 0
+                        {
+                            b.rewind(mark);
+                        }
                         if poison == 0 {
                             Some(if m.ret_float {
                                 Value::Float(f64::from_bits(r as u64))
@@ -1593,6 +1745,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         None
                     };
                     if let Some(ret) = native {
+                        native_done!();
                         stack.truncate(start);
                         let frame = frames.pop().unwrap();
                         locals.truncate(frame.base);
@@ -1605,7 +1758,16 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 // already-evaluated args into the callee's parameter slots, and re-point the
                 // frame at the callee from ip 0. `frames`/`locals` never grow, so tail
                 // recursion (an accept loop, a state machine) is constant-space and can't hit
-                // VM_MAX_DEPTH. `ip = 0` overrides the loop's default `ip + 1` advance.
+                // the depth limit. `ip = 0` overrides the loop's default `ip + 1` advance.
+                // A hop enters no new depth, so it compares the frame it reuses with the
+                // ceiling: never above it (a push past it is refused), so this is true only
+                // once the wire has dropped it to 0 (ADR 0074). Never `main`'s frame (`fi` 0):
+                // the peephole puts no `TailCallFn` there.
+                if fi > ceiling.load(Relaxed) {
+                    return Err(crate::limits::past_ceiling(line, col));
+                }
+                // The hop's step is taken here: a native callee counted its own.
+                take_step!();
                 let start = stack.len() - nargs;
                 let base = frame_base;
                 locals.truncate(base);
@@ -1673,9 +1835,10 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                     settle_short(&mut stack, callee.n_params as usize, &callee.defaults, nargs, || &**name, line, col)?
                 };
                 let start = stack.len() - nargs;
-                if frames.len() > VM_MAX_DEPTH {
-                    return Err(crate::error::recursion_depth_err(VM_MAX_DEPTH, line, col));
-                }
+                take_step!();
+                if frames.len() > ceiling.load(Relaxed) {
+                        return Err(crate::limits::past_ceiling(line, col));
+                    }
                 let base = locals.len();
                 locals.extend(stack.drain(start..)); // args → callee locals
                 stack.pop(); // discard the function value (now on top)
@@ -1696,6 +1859,18 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 if let Some(key) = frame.memo_key.map(|k| *k) {
                     if memo.len() >= MEMO_MAX_ENTRIES {
                         memo.clear();
+                        if L {
+                            memo_cost.clear();
+                        }
+                    }
+                    if L && let Some(b) = budget {
+                        let depth = frames.len() + 1;
+                        while memo_marks.last().is_some_and(|m| m.0 > depth) {
+                            memo_marks.pop();
+                        }
+                        if let Some((_, at)) = memo_marks.pop_if(|m| m.0 == depth) {
+                            memo_cost.insert(key.clone(), b.used() - at);
+                        }
                     }
                     memo.insert(key, ret.clone());
                 }
@@ -1919,9 +2094,10 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         stack.pop();
                         let callee = &program.funcs[idx];
                         let args = crate::interp::settle_args(name, callee.n_params as usize, &callee.defaults, args, line, col)?;
-                        if frames.len() > VM_MAX_DEPTH {
-                            return Err(crate::error::recursion_depth_err(VM_MAX_DEPTH, line, col));
-                        }
+                        take_step!();
+                        if frames.len() > ceiling.load(Relaxed) {
+                        return Err(crate::limits::past_ceiling(line, col));
+                    }
                         let base = locals.len();
                         locals.extend(args);
                         locals.resize(base + callee.n_locals as usize, Value::Unit);
@@ -1981,13 +2157,10 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                                 {
                                     let callee = &program.funcs[idx];
                                     let args = crate::interp::settle_args(name, callee.n_params as usize, &callee.defaults, args, line, col)?;
-                                    if frames.len() > VM_MAX_DEPTH {
-                                        return Err(crate::error::recursion_depth_err(
-                                            VM_MAX_DEPTH,
-                                            line,
-                                            col,
-                                        ));
-                                    }
+                                    take_step!();
+                                    if frames.len() > ceiling.load(Relaxed) {
+                        return Err(crate::limits::past_ceiling(line, col));
+                    }
                                     let base = locals.len();
                                     locals.extend(args);
                                     locals.resize(base + callee.n_locals as usize, Value::Unit);
@@ -2005,12 +2178,14 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                                 }
                                 if *d
                                     .ufcs_name
-                                    .get_or_init(|| crate::registry::is_builtin_name(name))
+                                    .get_or_init(|| crate::registry::is_builtin_name(name) && name.as_str() != "within")
                                 {
                                     let mut bargs = Vec::with_capacity(args.len() + 1);
                                     bargs.push(recv);
                                     bargs.extend(args);
                                     host.call_builtin(name, bargs, line, col)
+                                } else if name.as_str() == "within" {
+                                    Err(crate::limits::within_not_method(line, col))
                                 } else {
                                     Err(e)
                                 }
@@ -2194,7 +2369,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 match v {
                     Value::Array(a) => {
                         iters.push(CompIter {
-                            source: CompSource::Array { arr: a, idx: 0 },
+                            source: CompSource::Array { lim: a.len().min(STAGE_CHUNK), arr: a, idx: 0 },
                             cur_val: Value::Unit,
                             builder: crate::value::ColumnBuilder::default(),
                         });
@@ -2220,1250 +2395,1355 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 }
             }
             Op::TryJitReduce { loop_idx, acc_slot, after } => {
-                // Stack top: [.., start, end]; `acc_slot` already holds `init`.
-                // Take the native loop only when start/end/init are all `Int` and
-                // the range is within the materialization cap; anything else falls
-                // through to the identical `CompInitRange` bytecode loop below — so
-                // float accumulators, over-cap ranges (which must error exactly as
-                // `CompInitRange` does), and no-JIT builds all take the same path
-                // the tree-walker oracle matches.
-                // A scalar accumulator has 1 body; a tuple accumulator N (the slot then
-                // holds a `Tuple` of N `Int`s). A scalar body may carry `captures` — their
-                // values sit above `[start, end]`; split them off (taken or not) so the
-                // fall-through `CompInitRange` sees only `[start, end]`.
-                let n_acc = program.reduce_loops[*loop_idx as usize].bodies.len();
-                let n_caps = program.reduce_loops[*loop_idx as usize].captures.len();
-                let cap_vals =
-                    if n_caps > 0 { stack.split_off(stack.len() - n_caps) } else { Vec::new() };
-                let base = frame_base;
-                let len = stack.len();
-                let slot = base + *acc_slot as usize;
-                let bounds = match (jit, &stack[len - 2], &stack[len - 1]) {
-                    (Some(j), Value::Int(s), Value::Int(e))
-                        if ((*e as i128) - (*s as i128)) <= 100_000_000 =>
-                    {
-                        j.reduce_loop(*loop_idx as usize).map(|ptr| (ptr, *s, *e))
-                    }
-                    _ => None,
-                };
-                let took_native = if let Some((ptr, s, e)) = bounds {
-                    if n_acc == 1 && program.reduce_loops[*loop_idx as usize].float {
-                        // A scalar f64 fold over the i64 counter: a `Float` init confirms the
-                        // f64 ABI; anything else falls back to the VM loop. With captures it is
-                        // the float dot-product — every cap is an `ArrayF64` base pointer, taken
-                        // only after the same bounds pre-check as the i64 path (out-of-range or
-                        // a non-`Floats` array falls back to the exact-erroring bytecode loop).
-                        if let Value::Float(init) = locals[slot] {
-                            if n_caps == 0 {
-                                // A body that may POISON — a NaN meeting an ordering comparison,
-                                // a raising callee, a rounder leaving the i64 range (`body_raises`)
-                                // — carries a poison out-param; a set flag means fall back to the
-                                // exact-erroring bytecode loop, while an unset flag guarantees the
-                                // fold is bit-exact to the interpreter. A dividing body no longer
-                                // counts: `/` is IEEE on every engine (ADR 0048), and native
-                                // `fdiv` answers exactly what the walker does, so it takes the
-                                // plain, poison-free kernel.
-                                // The SAME field `define_reduce_loop` built the signature
-                                // from — not a second derivation that has to agree with it.
-                                if program.reduce_loops[*loop_idx as usize].raises {
-                                    let mut poison: i8 = 0;
-                                    // SAFETY: `ptr` is `j.reduce_loop(loop_idx)`, built by
-                                    // `define_reduce_loop` from this same loop: a float scalar
-                                    // (`n_acc == 1`, `float`), no captures and `raises` set, which
-                                    // is exactly when it adds the poison param, so it is `fn(i64,
-                                    // i64, f64, *mut i8) -> f64`. `&mut poison` points to a live
-                                    // local `i8`.
-                                    let r = unsafe {
-                                        crate::jit::call_reduce_f64_div(ptr, s, e, init, &mut poison)
-                                    };
-                                    if poison != 0 {
-                                        false
+                // ADR 0074: native code counts its own steps; a kernel that falls through to the
+                // bytecode below (declined or poisoned) has them taken back, and one that finished
+                // is checked for a limit it stopped at.
+                let jit_mark = if L && let Some(b) = budget { b.mark() } else { 0 };
+                {
+                    // Stack top: [.., start, end]; `acc_slot` already holds `init`.
+                    // Take the native loop only when start/end/init are all `Int` and
+                    // the range is within the materialization cap; anything else falls
+                    // through to the identical `CompInitRange` bytecode loop below — so
+                    // float accumulators, over-cap ranges (which must error exactly as
+                    // `CompInitRange` does), and no-JIT builds all take the same path
+                    // the tree-walker oracle matches.
+                    // A scalar accumulator has 1 body; a tuple accumulator N (the slot then
+                    // holds a `Tuple` of N `Int`s). A scalar body may carry `captures` — their
+                    // values sit above `[start, end]`; split them off (taken or not) so the
+                    // fall-through `CompInitRange` sees only `[start, end]`.
+                    let n_acc = program.reduce_loops[*loop_idx as usize].bodies.len();
+                    let n_caps = program.reduce_loops[*loop_idx as usize].captures.len();
+                    let cap_vals =
+                        if n_caps > 0 { stack.split_off(stack.len() - n_caps) } else { Vec::new() };
+                    let base = frame_base;
+                    let len = stack.len();
+                    let slot = base + *acc_slot as usize;
+                    let bounds = match (jit, &stack[len - 2], &stack[len - 1]) {
+                        (Some(j), Value::Int(s), Value::Int(e))
+                            if ((*e as i128) - (*s as i128)) <= 100_000_000 =>
+                        {
+                            j.reduce_loop(*loop_idx as usize).map(|ptr| (ptr, *s, *e))
+                        }
+                        _ => None,
+                    };
+                    let took_native = if let Some((ptr, s, e)) = bounds {
+                        if n_acc == 1 && program.reduce_loops[*loop_idx as usize].float {
+                            // A scalar f64 fold over the i64 counter: a `Float` init confirms the
+                            // f64 ABI; anything else falls back to the VM loop. With captures it is
+                            // the float dot-product — every cap is an `ArrayF64` base pointer, taken
+                            // only after the same bounds pre-check as the i64 path (out-of-range or
+                            // a non-`Floats` array falls back to the exact-erroring bytecode loop).
+                            if let Value::Float(init) = locals[slot] {
+                                if n_caps == 0 {
+                                    // A body that may POISON — a NaN meeting an ordering comparison,
+                                    // a raising callee, a rounder leaving the i64 range (`body_raises`)
+                                    // — carries a poison out-param; a set flag means fall back to the
+                                    // exact-erroring bytecode loop, while an unset flag guarantees the
+                                    // fold is bit-exact to the interpreter. A dividing body no longer
+                                    // counts: `/` is IEEE on every engine (ADR 0048), and native
+                                    // `fdiv` answers exactly what the walker does, so it takes the
+                                    // plain, poison-free kernel.
+                                    // The SAME field `define_reduce_loop` built the signature
+                                    // from — not a second derivation that has to agree with it.
+                                    if program.reduce_loops[*loop_idx as usize].raises {
+                                        let mut poison: i8 = 0;
+                                        // SAFETY: `ptr` is `j.reduce_loop(loop_idx)`, built by
+                                        // `define_reduce_loop` from this same loop: a float scalar
+                                        // (`n_acc == 1`, `float`), no captures and `raises` set, which
+                                        // is exactly when it adds the poison param, so it is `fn(i64,
+                                        // i64, f64, *mut i8) -> f64`. `&mut poison` points to a live
+                                        // local `i8`.
+                                        let r = unsafe {
+                                            crate::jit::call_reduce_f64_div(ptr, s, e, init, &mut poison)
+                                        };
+                                        if poison != 0 {
+                                            false
+                                        } else {
+                                            locals[slot] = Value::Float(r);
+                                            true
+                                        }
                                     } else {
+                                        // SAFETY: as above, but `raises` is unset, so
+                                        // `define_reduce_loop` built `fn(i64, i64, f64) -> f64` with no
+                                        // poison param.
+                                        let r = unsafe { crate::jit::call_reduce_f64(ptr, s, e, init) };
                                         locals[slot] = Value::Float(r);
                                         true
                                     }
                                 } else {
-                                    // SAFETY: as above, but `raises` is unset, so
-                                    // `define_reduce_loop` built `fn(i64, i64, f64) -> f64` with no
-                                    // poison param.
-                                    let r = unsafe { crate::jit::call_reduce_f64(ptr, s, e, init) };
-                                    locals[slot] = Value::Float(r);
-                                    true
-                                }
-                            } else {
-                                use crate::bytecode::{CaptureKind, IndexBound};
-                                use crate::value::ArrayData;
-                                let rl = &program.reduce_loops[*loop_idx as usize];
-                                let caps_meta = &rl.captures;
-                                let mut caps: Vec<i64> = Vec::with_capacity(n_caps);
-                                let mut lens: Vec<i64> = Vec::with_capacity(n_caps); // array len, 0 for scalars
-                                let mut _keepalive: Vec<Value> = Vec::new();
-                                let mut ok = true;
-                                for (cap, val) in caps_meta.iter().zip(cap_vals.iter()) {
-                                    match (cap.kind, val) {
-                                        (CaptureKind::ArrayF64, Value::Array(a)) => {
-                                            if let ArrayData::Floats(v) = &**a {
-                                                caps.push(v.as_ptr() as i64);
-                                                lens.push(v.len() as i64);
-                                                _keepalive.push(val.clone());
-                                            } else {
+                                    use crate::bytecode::{CaptureKind, IndexBound};
+                                    use crate::value::ArrayData;
+                                    let rl = &program.reduce_loops[*loop_idx as usize];
+                                    let caps_meta = &rl.captures;
+                                    let mut caps: Vec<i64> = Vec::with_capacity(n_caps);
+                                    let mut lens: Vec<i64> = Vec::with_capacity(n_caps); // array len, 0 for scalars
+                                    let mut _keepalive: Vec<Value> = Vec::new();
+                                    let mut ok = true;
+                                    for (cap, val) in caps_meta.iter().zip(cap_vals.iter()) {
+                                        match (cap.kind, val) {
+                                            (CaptureKind::ArrayF64, Value::Array(a)) => {
+                                                if let ArrayData::Floats(v) = &**a {
+                                                    caps.push(v.as_ptr() as i64);
+                                                    lens.push(v.len() as i64);
+                                                    _keepalive.push(val.clone());
+                                                } else {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            // A loop-invariant `i64` an affine index reads (or its
+                                            // pre-computed base/coef). A non-`Int` value means the
+                                            // body's index arithmetic wouldn't be i64 at all → fall
+                                            // back to the bytecode loop rather than guess.
+                                            (CaptureKind::Scalar, Value::Int(i)) => {
+                                                caps.push(*i);
+                                                lens.push(0);
+                                            }
+                                            // A VALUE scalar (the coefficient `c` in `s + c*a[i]`).
+                                            // This kernel is monomorphically `f64`, so the slot rides
+                                            // as `f64` BITS: an `Int` promoted (matching the
+                                            // interpreter's `Int * Float` promotion, which
+                                            // `infer_f64_indexed` only admitted where a genuine float
+                                            // forces it) or a `Float` passed through.
+                                            (CaptureKind::ScalarValue, Value::Int(i)) => {
+                                                caps.push((*i as f64).to_bits() as i64);
+                                                lens.push(0);
+                                            }
+                                            (CaptureKind::ScalarValue, Value::Float(f)) => {
+                                                caps.push(f.to_bits() as i64);
+                                                lens.push(0);
+                                            }
+                                            _ => {
                                                 ok = false;
                                                 break;
                                             }
                                         }
-                                        // A loop-invariant `i64` an affine index reads (or its
-                                        // pre-computed base/coef). A non-`Int` value means the
-                                        // body's index arithmetic wouldn't be i64 at all → fall
-                                        // back to the bytecode loop rather than guess.
-                                        (CaptureKind::Scalar, Value::Int(i)) => {
-                                            caps.push(*i);
-                                            lens.push(0);
-                                        }
-                                        // A VALUE scalar (the coefficient `c` in `s + c*a[i]`).
-                                        // This kernel is monomorphically `f64`, so the slot rides
-                                        // as `f64` BITS: an `Int` promoted (matching the
-                                        // interpreter's `Int * Float` promotion, which
-                                        // `infer_f64_indexed` only admitted where a genuine float
-                                        // forces it) or a `Float` passed through.
-                                        (CaptureKind::ScalarValue, Value::Int(i)) => {
-                                            caps.push((*i as f64).to_bits() as i64);
-                                            lens.push(0);
-                                        }
-                                        (CaptureKind::ScalarValue, Value::Float(f)) => {
-                                            caps.push(f.to_bits() as i64);
-                                            lens.push(0);
-                                        }
-                                        _ => {
-                                            ok = false;
-                                            break;
-                                        }
                                     }
-                                }
-                                // Prove every `arr[…]` access is in bounds BEFORE the kernel's
-                                // unchecked loads — the f64 twin of the i64 path's obligations.
-                                if ok {
-                                    for bnd in &rl.index_bounds {
-                                        match *bnd {
-                                            IndexBound::Counter { array } => {
-                                                if s < 0 || e > lens[array as usize] {
-                                                    ok = false;
-                                                    break;
+                                    // Prove every `arr[…]` access is in bounds BEFORE the kernel's
+                                    // unchecked loads — the f64 twin of the i64 path's obligations.
+                                    if ok {
+                                        for bnd in &rl.index_bounds {
+                                            match *bnd {
+                                                IndexBound::Counter { array } => {
+                                                    if s < 0 || e > lens[array as usize] {
+                                                        ok = false;
+                                                        break;
+                                                    }
                                                 }
-                                            }
-                                            IndexBound::Scalar { array, scalar } => {
-                                                let iv = caps[scalar as usize];
-                                                if iv < 0 || iv >= lens[array as usize] {
-                                                    ok = false;
-                                                    break;
+                                                IndexBound::Scalar { array, scalar } => {
+                                                    let iv = caps[scalar as usize];
+                                                    if iv < 0 || iv >= lens[array as usize] {
+                                                        ok = false;
+                                                        break;
+                                                    }
                                                 }
-                                            }
-                                            // `arr[base + coef*k]` for k in [s,e): the index is
-                                            // monotone in k, so the two ENDPOINTS bracket every
-                                            // access. Evaluated in i128 so the check cannot itself
-                                            // overflow; an empty range accesses nothing.
-                                            IndexBound::Affine { array, base, coef } => {
-                                                if s >= e {
-                                                    continue;
-                                                }
-                                                let bv = caps[base as usize] as i128;
-                                                let cv = caps[coef as usize] as i128;
-                                                let first = bv + cv * (s as i128);
-                                                let last = bv + cv * ((e - 1) as i128);
-                                                let (lo, hi) =
-                                                    if first <= last { (first, last) } else { (last, first) };
-                                                if lo < 0 || hi >= lens[array as usize] as i128 {
-                                                    ok = false;
-                                                    break;
+                                                // `arr[base + coef*k]` for k in [s,e): the index is
+                                                // monotone in k, so the two ENDPOINTS bracket every
+                                                // access. Evaluated in i128 so the check cannot itself
+                                                // overflow; an empty range accesses nothing.
+                                                IndexBound::Affine { array, base, coef } => {
+                                                    if s >= e {
+                                                        continue;
+                                                    }
+                                                    let bv = caps[base as usize] as i128;
+                                                    let cv = caps[coef as usize] as i128;
+                                                    let first = bv + cv * (s as i128);
+                                                    let last = bv + cv * ((e - 1) as i128);
+                                                    let (lo, hi) =
+                                                        if first <= last { (first, last) } else { (last, first) };
+                                                    if lo < 0 || hi >= lens[array as usize] as i128 {
+                                                        ok = false;
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
+                                    if ok {
+                                        // SAFETY: a float scalar loop WITH captures:
+                                        // `define_reduce_loop` built `fn(i64, i64, f64, *const i64) ->
+                                        // f64` (a caps body never takes the poison param). `caps` has
+                                        // one slot per `rl.captures` entry (the loop above pushed one
+                                        // per capture or set `ok` false, and `cap_vals` was split off
+                                        // by that count), and every `index_bounds` obligation was just
+                                        // checked against `[s, e)`, so the kernel's unchecked `f64`
+                                        // loads stay in bounds. `_keepalive` and `cap_vals` hold the
+                                        // arrays' `Rc`s alive across the call.
+                                        let r = unsafe {
+                                            crate::jit::call_reduce_f64_caps(ptr, s, e, init, caps.as_ptr())
+                                        };
+                                        locals[slot] = Value::Float(r);
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 }
-                                if ok {
-                                    // SAFETY: a float scalar loop WITH captures:
-                                    // `define_reduce_loop` built `fn(i64, i64, f64, *const i64) ->
-                                    // f64` (a caps body never takes the poison param). `caps` has
-                                    // one slot per `rl.captures` entry (the loop above pushed one
-                                    // per capture or set `ok` false, and `cap_vals` was split off
-                                    // by that count), and every `index_bounds` obligation was just
-                                    // checked against `[s, e)`, so the kernel's unchecked `f64`
-                                    // loads stay in bounds. `_keepalive` and `cap_vals` hold the
-                                    // arrays' `Rc`s alive across the call.
-                                    let r = unsafe {
-                                        crate::jit::call_reduce_f64_caps(ptr, s, e, init, caps.as_ptr())
-                                    };
-                                    locals[slot] = Value::Float(r);
-                                    true
-                                } else {
-                                    false
-                                }
+                            } else {
+                                false
                             }
-                        } else {
-                            false
-                        }
-                    } else if n_acc == 1 {
-                        if let Value::Int(init) = locals[slot] {
-                            if n_caps == 0 {
-                                // SAFETY: an integer scalar loop without captures:
-                                // `define_reduce_loop` built `fn(i64, i64, i64) -> i64` (the poison
-                                // param is for float scalars only); no memory is passed.
-                                let r = unsafe { crate::jit::call_reduce(ptr, s, e, init) };
-                                locals[slot] = Value::Int(r);
-                                true
-                            } else {
-                                // Marshal captures by kind — the ordered `captures` list drives
-                                // both this fill and the codegen's per-slot read, so neither
-                                // ever infers a kind independently. A `Scalar` cap rides as its
-                                // `i64` value; an `ArrayI64` cap rides as its packed base
-                                // pointer, but ONLY after a bounds pre-check proves the whole
-                                // counter range `[s, e)` is within `[0, len)` — the kernel does
-                                // unchecked loads, so an out-of-range access, a negative start
-                                // (which the interpreter would Python-wrap), or a non-`Int` /
-                                // unpacked array must all fall back to the bytecode loop, which
-                                // re-evaluates `arr[j]` via `Op::Index` and raises the exact OOB
-                                // error. `_keepalive` holds the array `Rc`s alive across the FFI
-                                // call (the base pointers alias into their buffers).
-                                use crate::bytecode::{CaptureKind, IndexBound};
-                                use crate::value::ArrayData;
-                                let rl = &program.reduce_loops[*loop_idx as usize];
-                                let mut caps: Vec<i64> = Vec::with_capacity(n_caps);
-                                let mut lens: Vec<i64> = Vec::with_capacity(n_caps); // array len, 0 for scalars
-                                let mut _keepalive: Vec<Value> = Vec::new();
-                                let mut ok = true;
-                                for (cap, val) in rl.captures.iter().zip(cap_vals.iter()) {
-                                    match (cap.kind, val) {
-                                        (CaptureKind::Scalar, Value::Int(i)) => {
-                                            caps.push(*i);
-                                            lens.push(0);
-                                        }
-                                        (CaptureKind::ArrayI64, Value::Array(a)) => {
-                                            if let ArrayData::Ints(v) = &**a {
-                                                caps.push(v.as_ptr() as i64);
-                                                lens.push(v.len() as i64);
-                                                _keepalive.push(val.clone());
-                                            } else {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                        _ => {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                // Verify every array-index access is in bounds BEFORE the kernel's
-                                // unchecked loads: a counter-indexed array needs the whole range
-                                // `[s,e) ⊆ [0,len)`; a scalar-indexed array needs `0 <= i < len`.
-                                // A negative counter/scalar (which the interpreter Python-wraps) or
-                                // any over-range access → fall through to the exact-erroring loop.
-                                if ok {
-                                    for bnd in &rl.index_bounds {
-                                        match *bnd {
-                                            IndexBound::Counter { array } => {
-                                                if s < 0 || e > lens[array as usize] {
-                                                    ok = false;
-                                                    break;
-                                                }
-                                            }
-                                            IndexBound::Scalar { array, scalar } => {
-                                                let iv = caps[scalar as usize];
-                                                if iv < 0 || iv >= lens[array as usize] {
-                                                    ok = false;
-                                                    break;
-                                                }
-                                            }
-                                            // The i64 collector (`value_eligible_cap_indexed`) only
-                                            // admits `arr[counter]` / `arr[scalar]`, so it never
-                                            // emits an affine obligation. Decline rather than run
-                                            // unchecked loads if that ever changes.
-                                            IndexBound::Affine { .. } => {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                if ok {
-                                    // SAFETY: an integer scalar loop with captures: `fn(i64, i64,
-                                    // i64, *const i64) -> i64`. `caps` has one slot per
-                                    // `rl.captures` entry, every `Counter`/`Scalar` bound was
-                                    // checked above (and an `Affine` one declines), so the kernel's
-                                    // unchecked `i64` loads stay in bounds; `_keepalive` and
-                                    // `cap_vals` keep the arrays alive across the call.
-                                    let r = unsafe {
-                                        crate::jit::call_reduce_caps(ptr, s, e, init, caps.as_ptr())
-                                    };
+                        } else if n_acc == 1 {
+                            if let Value::Int(init) = locals[slot] {
+                                if n_caps == 0 {
+                                    // SAFETY: an integer scalar loop without captures:
+                                    // `define_reduce_loop` built `fn(i64, i64, i64) -> i64` (the poison
+                                    // param is for float scalars only); no memory is passed.
+                                    let r = unsafe { crate::jit::call_reduce(ptr, s, e, init) };
                                     locals[slot] = Value::Int(r);
                                     true
                                 } else {
-                                    false
+                                    // Marshal captures by kind — the ordered `captures` list drives
+                                    // both this fill and the codegen's per-slot read, so neither
+                                    // ever infers a kind independently. A `Scalar` cap rides as its
+                                    // `i64` value; an `ArrayI64` cap rides as its packed base
+                                    // pointer, but ONLY after a bounds pre-check proves the whole
+                                    // counter range `[s, e)` is within `[0, len)` — the kernel does
+                                    // unchecked loads, so an out-of-range access, a negative start
+                                    // (which the interpreter would Python-wrap), or a non-`Int` /
+                                    // unpacked array must all fall back to the bytecode loop, which
+                                    // re-evaluates `arr[j]` via `Op::Index` and raises the exact OOB
+                                    // error. `_keepalive` holds the array `Rc`s alive across the FFI
+                                    // call (the base pointers alias into their buffers).
+                                    use crate::bytecode::{CaptureKind, IndexBound};
+                                    use crate::value::ArrayData;
+                                    let rl = &program.reduce_loops[*loop_idx as usize];
+                                    let mut caps: Vec<i64> = Vec::with_capacity(n_caps);
+                                    let mut lens: Vec<i64> = Vec::with_capacity(n_caps); // array len, 0 for scalars
+                                    let mut _keepalive: Vec<Value> = Vec::new();
+                                    let mut ok = true;
+                                    for (cap, val) in rl.captures.iter().zip(cap_vals.iter()) {
+                                        match (cap.kind, val) {
+                                            (CaptureKind::Scalar, Value::Int(i)) => {
+                                                caps.push(*i);
+                                                lens.push(0);
+                                            }
+                                            (CaptureKind::ArrayI64, Value::Array(a)) => {
+                                                if let ArrayData::Ints(v) = &**a {
+                                                    caps.push(v.as_ptr() as i64);
+                                                    lens.push(v.len() as i64);
+                                                    _keepalive.push(val.clone());
+                                                } else {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            _ => {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    // Verify every array-index access is in bounds BEFORE the kernel's
+                                    // unchecked loads: a counter-indexed array needs the whole range
+                                    // `[s,e) ⊆ [0,len)`; a scalar-indexed array needs `0 <= i < len`.
+                                    // A negative counter/scalar (which the interpreter Python-wraps) or
+                                    // any over-range access → fall through to the exact-erroring loop.
+                                    if ok {
+                                        for bnd in &rl.index_bounds {
+                                            match *bnd {
+                                                IndexBound::Counter { array } => {
+                                                    if s < 0 || e > lens[array as usize] {
+                                                        ok = false;
+                                                        break;
+                                                    }
+                                                }
+                                                IndexBound::Scalar { array, scalar } => {
+                                                    let iv = caps[scalar as usize];
+                                                    if iv < 0 || iv >= lens[array as usize] {
+                                                        ok = false;
+                                                        break;
+                                                    }
+                                                }
+                                                // The i64 collector (`value_eligible_cap_indexed`) only
+                                                // admits `arr[counter]` / `arr[scalar]`, so it never
+                                                // emits an affine obligation. Decline rather than run
+                                                // unchecked loads if that ever changes.
+                                                IndexBound::Affine { .. } => {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if ok {
+                                        // SAFETY: an integer scalar loop with captures: `fn(i64, i64,
+                                        // i64, *const i64) -> i64`. `caps` has one slot per
+                                        // `rl.captures` entry, every `Counter`/`Scalar` bound was
+                                        // checked above (and an `Affine` one declines), so the kernel's
+                                        // unchecked `i64` loads stay in bounds; `_keepalive` and
+                                        // `cap_vals` keep the arrays alive across the call.
+                                        let r = unsafe {
+                                            crate::jit::call_reduce_caps(ptr, s, e, init, caps.as_ptr())
+                                        };
+                                        locals[slot] = Value::Int(r);
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 }
+                            } else {
+                                false
                             }
                         } else {
-                            false
+                            // Marshal the N-slot tuple/record into a buffer, fold natively, rebuild
+                            // the same-shaped accumulator. An f64 accumulator packs each slot's
+                            // bit pattern (the kernel reads/writes them as f64 — same `*mut i64`
+                            // runner); the i64 path takes Int slots. A wrong-typed slot falls back.
+                            // (`tmpl` clone is an Rc bump, freeing the locals borrow.)
+                            let tmpl = locals[slot].clone();
+                            let is_float = program.reduce_loops[*loop_idx as usize].float;
+                            let slots =
+                                if is_float { acc_to_slots_f64(&tmpl, n_acc) } else { acc_to_slots(&tmpl, n_acc) };
+                            match slots {
+                                Some(mut buf) => {
+                                    // SAFETY: `n_acc > 1`, so `define_reduce_loop` built the tuple form
+                                    // `fn(i64, i64, *mut i64)`, which reads and writes `n_acc` 8-byte
+                                    // slots; `buf` comes from `acc_to_slots`/`acc_to_slots_f64`, which
+                                    // return exactly `n_acc` slots or `None`.
+                                    unsafe { crate::jit::call_tuple_reduce(ptr, s, e, buf.as_mut_ptr()) };
+                                    locals[slot] =
+                                        if is_float { rebuild_acc_f64(&tmpl, buf) } else { rebuild_acc(&tmpl, buf) };
+                                    true
+                                }
+                                None => false,
+                            }
                         }
                     } else {
-                        // Marshal the N-slot tuple/record into a buffer, fold natively, rebuild
-                        // the same-shaped accumulator. An f64 accumulator packs each slot's
-                        // bit pattern (the kernel reads/writes them as f64 — same `*mut i64`
-                        // runner); the i64 path takes Int slots. A wrong-typed slot falls back.
-                        // (`tmpl` clone is an Rc bump, freeing the locals borrow.)
-                        let tmpl = locals[slot].clone();
-                        let is_float = program.reduce_loops[*loop_idx as usize].float;
-                        let slots =
-                            if is_float { acc_to_slots_f64(&tmpl, n_acc) } else { acc_to_slots(&tmpl, n_acc) };
-                        match slots {
-                            Some(mut buf) => {
-                                // SAFETY: `n_acc > 1`, so `define_reduce_loop` built the tuple form
-                                // `fn(i64, i64, *mut i64)`, which reads and writes `n_acc` 8-byte
-                                // slots; `buf` comes from `acc_to_slots`/`acc_to_slots_f64`, which
-                                // return exactly `n_acc` slots or `None`.
-                                unsafe { crate::jit::call_tuple_reduce(ptr, s, e, buf.as_mut_ptr()) };
-                                locals[slot] =
-                                    if is_float { rebuild_acc_f64(&tmpl, buf) } else { rebuild_acc(&tmpl, buf) };
-                                true
-                            }
-                            None => false,
-                        }
+                        false
+                    };
+                    if took_native {
+                        stack.pop(); // end
+                        stack.pop(); // start
+                        ip = *after as usize;
+                    }
+                    // else: fall through (ip already advanced) to CompInitRange.
+                }
+                if L && let Some(b) = budget {
+                    if ip == *after as usize {
+                        native_done!();
+                    } else {
+                        b.rewind(jit_mark);
                     }
                 } else {
-                    false
-                };
-                if took_native {
-                    stack.pop(); // end
-                    stack.pop(); // start
-                    ip = *after as usize;
+                    native_done!();
                 }
-                // else: fall through (ip already advanced) to CompInitRange.
             }
             Op::TryJitMap { kernel_idx, after } => {
-                // The captured values (if any) sit on top of the receiver array. Pop them
-                // off (taken or not) so the bytecode fall-through sees only the array, then
-                // dispatch by element type: an `Int` array → the `i64` kernel with `i64`
-                // captures (a non-`Int` capture falls through); a `Float` array → the `f64`
-                // kernel with `f64` captures (Int/Float coerce). Anything else falls
-                // through to the identical `CompInit` bytecode loop (the oracle path).
-                use crate::value::ArrayData;
-                let kidx = *kernel_idx as usize;
-                let n_caps = program.map_kernels[kidx].captures.len();
-                let split = stack.len() - n_caps;
-                let cap_vals = stack.split_off(split);
-                // Read the receiver's range shape BEFORE materializing it. An indexed body's
-                // `Counter` bound is discharged by the range's endpoints, and densifying erases
-                // exactly that: afterwards a range is indistinguishable from any other `Ints`
-                // buffer, and the elements-are-the-counter fact the proof rests on is gone. See
-                // `ArrayKernel::index_bounds`.
-                let src_range: Option<(i64, i64, usize)> = match stack.last() {
-                    Some(Value::Array(a)) => match &**a {
-                        ArrayData::Range { start, step, len } => Some((*start, *step, *len)),
+                // ADR 0074: native code counts its own steps; a kernel that falls through to the
+                // bytecode below (declined or poisoned) has them taken back, and one that finished
+                // is checked for a limit it stopped at.
+                let jit_mark = if L && let Some(b) = budget { b.mark() } else { 0 };
+                {
+                    // The captured values (if any) sit on top of the receiver array. Pop them
+                    // off (taken or not) so the bytecode fall-through sees only the array, then
+                    // dispatch by element type: an `Int` array → the `i64` kernel with `i64`
+                    // captures (a non-`Int` capture falls through); a `Float` array → the `f64`
+                    // kernel with `f64` captures (Int/Float coerce). Anything else falls
+                    // through to the identical `CompInit` bytecode loop (the oracle path).
+                    use crate::value::ArrayData;
+                    let kidx = *kernel_idx as usize;
+                    let n_caps = program.map_kernels[kidx].captures.len();
+                    let split = stack.len() - n_caps;
+                    let cap_vals = stack.split_off(split);
+                    // Read the receiver's range shape BEFORE materializing it. An indexed body's
+                    // `Counter` bound is discharged by the range's endpoints, and densifying erases
+                    // exactly that: afterwards a range is indistinguishable from any other `Ints`
+                    // buffer, and the elements-are-the-counter fact the proof rests on is gone. See
+                    // `ArrayKernel::index_bounds`.
+                    let src_range: Option<(i64, i64, usize)> = match stack.last() {
+                        Some(Value::Array(a)) => match &**a {
+                            ArrayData::Range { start, step, len } => Some((*start, *step, *len)),
+                            _ => None,
+                        },
                         _ => None,
-                    },
-                    _ => None,
-                };
-                // FAST PATH: a lazy range needs no buffer at all — the kernel's inputs are
-                // `start + step*j`, generated a chunk at a time. Tried BEFORE
-                // `densify_range_top`, since that call is precisely what allocates the second
-                // full-size buffer this avoids.
-                let range_out = src_range
-                    .and_then(|r| try_map_range(jit, &program.map_kernels[kidx], kidx, &cap_vals, r));
-                if let Some(v) = range_out {
-                    stack.pop(); // the lazy range receiver
-                    stack.push(v);
-                    ip = *after as usize;
-                } else {
-                    // A lazy `range` source has no buffer for the native map kernel; materialize it so
-                    // the JIT engages (as before ranges were lazy). The receiver is now the stack top.
-                    densify_lazy_top(&mut stack);
-                    enum Pick {
-                        /// An i64-ABI build. The flag says whether it is a MIXED build: codegen
-                        /// gives a mixed build of a raising kernel a trailing poison pointer
-                        /// (`raising = mixed && k.raises`), and the plain build never has one.
-                        I64(*const u8, Vec<i64>, bool),
-                        F64(*const u8, Vec<f64>),
-                        Mixed(*const u8, Vec<i64>),
-                        /// A Floats-source TYPED kernel: `f64` in, and out by the root it
-                        /// carries (`Float` → an `f64` buffer, `Int` → an `i64` one).
-                        Fsrc(*const u8, Vec<i64>, crate::jit::NumKind),
-                        No,
-                    }
-                    let pick = match (jit, stack.last()) {
-                        (Some(j), Some(Value::Array(a))) => match &**a {
-                            ArrayData::Ints(_) => {
-                                // The SAME stored kernel may carry TWO specializations: an i64
-                                // build (array caps marshaled from `Ints`) and a mixed build
-                                // (array caps from `Floats`, f64 result). Try i64 first; for an
-                                // indexed body the marshal's representation check routes to
-                                // whichever matches the runtime captures, and a mismatch with
-                                // BOTH declines to the bytecode loop.
-                                let k = &program.map_kernels[kidx];
-                                let i64_pick = j.map_kernel(kidx).and_then(|p| {
-                                    let caps: Option<Vec<i64>> = if k.index_bounds.is_empty() {
-                                        // plain i64 kernel: every capture must be an `Int`
-                                        int_scalar_caps(&cap_vals)
-                                    } else {
-                                        // A body reading a captured array: every `a[…]` becomes an
-                                        // UNCHECKED native load, so prove them all in bounds first
-                                        // or decline.
-                                        map_index_caps(k, &cap_vals, src_range, false)
-                                    };
-                                    caps.map(|c| Pick::I64(p, c, false))
-                                });
-                                // The fallbacks once the Int-proven marshal declines (some
-                                // capture is a runtime `Float`): the VALUE-SCALAR builds —
-                                // Float root (the mixed ABI), then Int root ("mapmiv", the
-                                // i64 ABI, so `Pick::I64` with its dead-buffer reuse) — the
-                                // Int-ROOTED Int-proven build, then the FLOAT-PROVEN builds
-                                // (every capture a runtime Float, either root). Reached from
-                                // BOTH places that marshal can decline: with no Float-root
-                                // build at all, and — the case that used to answer `No`
-                                // outright — with one whose captures turned out Float,
-                                // `(it * s) / 2.0` with a Float `s`.
-                                let value_fallbacks = |j: &crate::jit::Jit| -> Pick {
-                                    let vs = j
-                                        .map_kernel_mixed_value(kidx)
-                                        .zip(value_scalar_caps(&cap_vals));
-                                    let mi = j
-                                        .map_kernel_mixed_int(kidx)
-                                        .zip(int_scalar_caps(&cap_vals));
-                                    let miv = j
-                                        .map_kernel_mixed_int_value(kidx)
-                                        .zip(value_scalar_caps(&cap_vals));
-                                    match (vs, mi, miv) {
-                                        (Some((p, c)), _, _) => Pick::Mixed(p, c),
-                                        (None, Some((p, c)), _) => Pick::I64(p, c, true),
-                                        (None, None, Some((p, c))) => Pick::I64(p, c, true),
-                                        (None, None, None) => match j
-                                            .map_kernel_mixed_fcaps(kidx)
-                                            .zip(float_scalar_caps(&cap_vals))
-                                        {
-                                            Some(((p, crate::jit::NumKind::Float), c)) => Pick::Mixed(p, c),
-                                            Some(((p, crate::jit::NumKind::Int), c)) => Pick::I64(p, c, true),
-                                            None => Pick::No,
-                                        },
-                                    }
-                                };
-                                match (i64_pick, j.map_kernel_mixed(kidx)) {
-                                    (Some(pk), _) => pk,
-                                    // unindexed mixed (`range.map(j => j*0.001)`), with or
-                                    // without `Int` scalar captures (`range.map(j => c*j*0.5)`).
-                                    (None, Some(p)) if k.index_bounds.is_empty() => {
-                                        match int_scalar_caps(&cap_vals) {
-                                            Some(c) => Pick::Mixed(p, c),
-                                            None => value_fallbacks(j),
-                                        }
-                                    }
-                                    // indexed mixed: f64-array caps, the same bounds discharge.
-                                    (None, Some(p)) if !k.index_bounds.is_empty() => {
-                                        match map_index_caps(k, &cap_vals, src_range, true) {
-                                            Some(c) => Pick::Mixed(p, c),
-                                            None => Pick::No,
-                                        }
-                                    }
-                                    _ if !k.index_bounds.is_empty() => Pick::No,
-                                    _ => value_fallbacks(j),
-                                }
-                            }
-                            ArrayData::Floats(_) => {
-                                let caps: Option<Vec<f64>> = cap_vals.iter().map(|v| v.as_f64()).collect();
-                                match (caps, j.map_kernel_f64(kidx)) {
-                                    (Some(c), Some(p)) => Pick::F64(p, c),
-                                    // No monomorphic `f64` build (the body is outside `+ - *`):
-                                    // the TYPED Floats-source kernels — Int-proven captures
-                                    // first (every capture a `Value::Int`, the mixed family's
-                                    // proof), then the value-scalar build (captures as f64
-                                    // bits) — else the bytecode loop.
-                                    _ => match (j.map_kernel_fsrc(kidx), int_scalar_caps(&cap_vals)) {
-                                        (Some((p, root)), Some(c)) => Pick::Fsrc(p, c, root),
-                                        _ => match (
-                                            j.map_kernel_fsrc_value(kidx),
-                                            value_scalar_caps(&cap_vals),
-                                        ) {
-                                            (Some((p, root)), Some(c)) => Pick::Fsrc(p, c, root),
-                                            // Float-proven captures, the third marshal.
-                                            _ => match j
-                                                .map_kernel_fsrc_fcaps(kidx)
+                    };
+                    // FAST PATH: a lazy range needs no buffer at all — the kernel's inputs are
+                    // `start + step*j`, generated a chunk at a time. Tried BEFORE
+                    // `densify_range_top`, since that call is precisely what allocates the second
+                    // full-size buffer this avoids.
+                    let range_out = src_range
+                        .and_then(|r| try_map_range(jit, &program.map_kernels[kidx], kidx, &cap_vals, r));
+                    if let Some(v) = range_out {
+                        stack.pop(); // the lazy range receiver
+                        stack.push(v);
+                        ip = *after as usize;
+                    } else {
+                        // A lazy `range` source has no buffer for the native map kernel; materialize it so
+                        // the JIT engages (as before ranges were lazy). The receiver is now the stack top.
+                        densify_lazy_top(&mut stack);
+                        enum Pick {
+                            /// An i64-ABI build. The flag says whether it is a MIXED build: codegen
+                            /// gives a mixed build of a raising kernel a trailing poison pointer
+                            /// (`raising = mixed && k.raises`), and the plain build never has one.
+                            I64(*const u8, Vec<i64>, bool),
+                            F64(*const u8, Vec<f64>),
+                            Mixed(*const u8, Vec<i64>),
+                            /// A Floats-source TYPED kernel: `f64` in, and out by the root it
+                            /// carries (`Float` → an `f64` buffer, `Int` → an `i64` one).
+                            Fsrc(*const u8, Vec<i64>, crate::jit::NumKind),
+                            No,
+                        }
+                        let pick = match (jit, stack.last()) {
+                            (Some(j), Some(Value::Array(a))) => match &**a {
+                                ArrayData::Ints(_) => {
+                                    // The SAME stored kernel may carry TWO specializations: an i64
+                                    // build (array caps marshaled from `Ints`) and a mixed build
+                                    // (array caps from `Floats`, f64 result). Try i64 first; for an
+                                    // indexed body the marshal's representation check routes to
+                                    // whichever matches the runtime captures, and a mismatch with
+                                    // BOTH declines to the bytecode loop.
+                                    let k = &program.map_kernels[kidx];
+                                    let i64_pick = j.map_kernel(kidx).and_then(|p| {
+                                        let caps: Option<Vec<i64>> = if k.index_bounds.is_empty() {
+                                            // plain i64 kernel: every capture must be an `Int`
+                                            int_scalar_caps(&cap_vals)
+                                        } else {
+                                            // A body reading a captured array: every `a[…]` becomes an
+                                            // UNCHECKED native load, so prove them all in bounds first
+                                            // or decline.
+                                            map_index_caps(k, &cap_vals, src_range, false)
+                                        };
+                                        caps.map(|c| Pick::I64(p, c, false))
+                                    });
+                                    // The fallbacks once the Int-proven marshal declines (some
+                                    // capture is a runtime `Float`): the VALUE-SCALAR builds —
+                                    // Float root (the mixed ABI), then Int root ("mapmiv", the
+                                    // i64 ABI, so `Pick::I64` with its dead-buffer reuse) — the
+                                    // Int-ROOTED Int-proven build, then the FLOAT-PROVEN builds
+                                    // (every capture a runtime Float, either root). Reached from
+                                    // BOTH places that marshal can decline: with no Float-root
+                                    // build at all, and — the case that used to answer `No`
+                                    // outright — with one whose captures turned out Float,
+                                    // `(it * s) / 2.0` with a Float `s`.
+                                    let value_fallbacks = |j: &crate::jit::Jit| -> Pick {
+                                        let vs = j
+                                            .map_kernel_mixed_value(kidx)
+                                            .zip(value_scalar_caps(&cap_vals));
+                                        let mi = j
+                                            .map_kernel_mixed_int(kidx)
+                                            .zip(int_scalar_caps(&cap_vals));
+                                        let miv = j
+                                            .map_kernel_mixed_int_value(kidx)
+                                            .zip(value_scalar_caps(&cap_vals));
+                                        match (vs, mi, miv) {
+                                            (Some((p, c)), _, _) => Pick::Mixed(p, c),
+                                            (None, Some((p, c)), _) => Pick::I64(p, c, true),
+                                            (None, None, Some((p, c))) => Pick::I64(p, c, true),
+                                            (None, None, None) => match j
+                                                .map_kernel_mixed_fcaps(kidx)
                                                 .zip(float_scalar_caps(&cap_vals))
                                             {
-                                                Some(((p, root), c)) => Pick::Fsrc(p, c, root),
+                                                Some(((p, crate::jit::NumKind::Float), c)) => Pick::Mixed(p, c),
+                                                Some(((p, crate::jit::NumKind::Int), c)) => Pick::I64(p, c, true),
                                                 None => Pick::No,
                                             },
+                                        }
+                                    };
+                                    match (i64_pick, j.map_kernel_mixed(kidx)) {
+                                        (Some(pk), _) => pk,
+                                        // unindexed mixed (`range.map(j => j*0.001)`), with or
+                                        // without `Int` scalar captures (`range.map(j => c*j*0.5)`).
+                                        (None, Some(p)) if k.index_bounds.is_empty() => {
+                                            match int_scalar_caps(&cap_vals) {
+                                                Some(c) => Pick::Mixed(p, c),
+                                                None => value_fallbacks(j),
+                                            }
+                                        }
+                                        // indexed mixed: f64-array caps, the same bounds discharge.
+                                        (None, Some(p)) if !k.index_bounds.is_empty() => {
+                                            match map_index_caps(k, &cap_vals, src_range, true) {
+                                                Some(c) => Pick::Mixed(p, c),
+                                                None => Pick::No,
+                                            }
+                                        }
+                                        _ if !k.index_bounds.is_empty() => Pick::No,
+                                        _ => value_fallbacks(j),
+                                    }
+                                }
+                                ArrayData::Floats(_) => {
+                                    let caps: Option<Vec<f64>> = cap_vals.iter().map(|v| v.as_f64()).collect();
+                                    match (caps, j.map_kernel_f64(kidx)) {
+                                        (Some(c), Some(p)) => Pick::F64(p, c),
+                                        // No monomorphic `f64` build (the body is outside `+ - *`):
+                                        // the TYPED Floats-source kernels — Int-proven captures
+                                        // first (every capture a `Value::Int`, the mixed family's
+                                        // proof), then the value-scalar build (captures as f64
+                                        // bits) — else the bytecode loop.
+                                        _ => match (j.map_kernel_fsrc(kidx), int_scalar_caps(&cap_vals)) {
+                                            (Some((p, root)), Some(c)) => Pick::Fsrc(p, c, root),
+                                            _ => match (
+                                                j.map_kernel_fsrc_value(kidx),
+                                                value_scalar_caps(&cap_vals),
+                                            ) {
+                                                (Some((p, root)), Some(c)) => Pick::Fsrc(p, c, root),
+                                                // Float-proven captures, the third marshal.
+                                                _ => match j
+                                                    .map_kernel_fsrc_fcaps(kidx)
+                                                    .zip(float_scalar_caps(&cap_vals))
+                                                {
+                                                    Some(((p, root), c)) => Pick::Fsrc(p, c, root),
+                                                    None => Pick::No,
+                                                },
+                                            },
                                         },
-                                    },
+                                    }
+                                }
+                                _ => Pick::No,
+                            },
+                            _ => Pick::No,
+                        };
+                        match pick {
+                            // `Rc::get_mut` succeeds only when this handle is the ONLY one, i.e. the
+                            // receiver is a dead temporary (`xs.map(f).map(g)`'s intermediate). Then
+                            // the kernel writes back into it instead of allocating and zeroing a
+                            // second full-size buffer — see `run_map_kernel_inplace` for why
+                            // aliasing src and dst is sound for a map. A named source keeps a second
+                            // `Rc` alive, so it takes the allocating path and is never mutated under
+                            // the program's feet. `index_bounds` must be empty: a body reading a
+                            // captured array is the one shape where an iteration could touch an
+                            // index another iteration writes. (Such bodies are already range-only,
+                            // so this cannot trigger today — but the guard is local, and the
+                            // alternative is a safety argument that lives in another function.)
+                            Pick::I64(ptr, caps, mixed) => {
+                                let mut arr = stack.pop().unwrap();
+                                let unindexed = program.map_kernels[kidx].index_bounds.is_empty();
+                                // A RAISING kernel (rounder body, poison signature) must never
+                                // take the in-place branch: on poison the fall-back re-runs the
+                                // body over the SOURCE, which in-place reuse would have already
+                                // overwritten. It calls the poison wrapper instead, whose `None`
+                                // (some element left i64 range) falls through to the bytecode
+                                // loop for the exact interpreter error.
+                                let raises = program.map_kernels[kidx].raises;
+                                // Only a mixed build of a raising kernel has the poison slot. The
+                                // plain build of a kernel `body_raises` flags (it counts any ordering
+                                // comparison, untyped) is a 4-argument function: calling it through the
+                                // 5-argument poison type was undefined behaviour.
+                                let poison = mixed && raises;
+                                let ran = if unindexed
+                                    && !raises
+                                    && let Value::Array(a) = &mut arr
+                                    && let Some(ArrayData::Ints(v)) = std::rc::Rc::get_mut(a)
+                                {
+                                    // SAFETY: `ptr` came with `Pick::I64`, an i64-ABI build of kernel
+                                    // `kidx` (plain, Int-rooted mixed, or their value-scalar/float-caps
+                                    // twins); `!raises` means none of them has a poison slot, so it is
+                                    // `fn(*const i64, *mut i64, i64, *const i64)`. `caps` has one slot
+                                    // per capture (marshalled from `cap_vals`, alive until this arm
+                                    // ends) and, the body being unindexed, holds only scalars, so
+                                    // nothing in it points into `v`. `Rc::get_mut` proved `v` is the
+                                    // array's only handle; a map reads `src[i]` before writing
+                                    // `dst[i]`, so the in-place aliasing is sound (see
+                                    // `run_map_inplace`).
+                                    unsafe { crate::jit::run_map_kernel_inplace(ptr, v, &caps) };
+                                    true
+                                } else if let Value::Array(a) = &arr
+                                    && let ArrayData::Ints(v) = &**a
+                                {
+                                    if poison {
+                                        // SAFETY: `poison` means this is an Int-rooted MIXED build
+                                        // (`map_kernel_mixed_int`, `_int_value`, or the Int-root
+                                        // float-caps build) of a raising kernel, and codegen gives exactly
+                                        // those the trailing `*mut i64` poison param (`raising = mixed &&
+                                        // k.raises`), so this names their real signature. `caps` has one
+                                        // slot per capture and `v` borrows `arr`, alive across the call.
+                                        match unsafe {
+                                            crate::jit::run_map_kernel_int_poison(ptr, v, &caps)
+                                        } {
+                                            Some(out) => {
+                                                arr = Value::int_array(out);
+                                                true
+                                            }
+                                            None => false,
+                                        }
+                                    } else {
+                                        // SAFETY: `!poison`: either the PLAIN build (never a poison
+                                        // slot) or a mixed build of a kernel that does not raise, so the
+                                        // function is `fn(*const i64, *mut i64, i64, *const i64)`. `caps` has one slot per capture and `v` borrows
+                                        // the receiver `arr`, alive across the call.
+                                        let out =
+                                            unsafe { crate::jit::run_map_kernel(ptr, v, &caps) };
+                                        arr = Value::int_array(out);
+                                        true
+                                    }
+                                } else {
+                                    false
+                                };
+                                stack.push(arr);
+                                if ran {
+                                    ip = *after as usize;
                                 }
                             }
-                            _ => Pick::No,
-                        },
-                        _ => Pick::No,
-                    };
-                    match pick {
-                        // `Rc::get_mut` succeeds only when this handle is the ONLY one, i.e. the
-                        // receiver is a dead temporary (`xs.map(f).map(g)`'s intermediate). Then
-                        // the kernel writes back into it instead of allocating and zeroing a
-                        // second full-size buffer — see `run_map_kernel_inplace` for why
-                        // aliasing src and dst is sound for a map. A named source keeps a second
-                        // `Rc` alive, so it takes the allocating path and is never mutated under
-                        // the program's feet. `index_bounds` must be empty: a body reading a
-                        // captured array is the one shape where an iteration could touch an
-                        // index another iteration writes. (Such bodies are already range-only,
-                        // so this cannot trigger today — but the guard is local, and the
-                        // alternative is a safety argument that lives in another function.)
-                        Pick::I64(ptr, caps, mixed) => {
-                            let mut arr = stack.pop().unwrap();
-                            let unindexed = program.map_kernels[kidx].index_bounds.is_empty();
-                            // A RAISING kernel (rounder body, poison signature) must never
-                            // take the in-place branch: on poison the fall-back re-runs the
-                            // body over the SOURCE, which in-place reuse would have already
-                            // overwritten. It calls the poison wrapper instead, whose `None`
-                            // (some element left i64 range) falls through to the bytecode
-                            // loop for the exact interpreter error.
-                            let raises = program.map_kernels[kidx].raises;
-                            // Only a mixed build of a raising kernel has the poison slot. The
-                            // plain build of a kernel `body_raises` flags (it counts any ordering
-                            // comparison, untyped) is a 4-argument function: calling it through the
-                            // 5-argument poison type was undefined behaviour.
-                            let poison = mixed && raises;
-                            let ran = if unindexed
-                                && !raises
-                                && let Value::Array(a) = &mut arr
-                                && let Some(ArrayData::Ints(v)) = std::rc::Rc::get_mut(a)
-                            {
-                                // SAFETY: `ptr` came with `Pick::I64`, an i64-ABI build of kernel
-                                // `kidx` (plain, Int-rooted mixed, or their value-scalar/float-caps
-                                // twins); `!raises` means none of them has a poison slot, so it is
-                                // `fn(*const i64, *mut i64, i64, *const i64)`. `caps` has one slot
-                                // per capture (marshalled from `cap_vals`, alive until this arm
-                                // ends) and, the body being unindexed, holds only scalars, so
-                                // nothing in it points into `v`. `Rc::get_mut` proved `v` is the
-                                // array's only handle; a map reads `src[i]` before writing
-                                // `dst[i]`, so the in-place aliasing is sound (see
-                                // `run_map_inplace`).
-                                unsafe { crate::jit::run_map_kernel_inplace(ptr, v, &caps) };
-                                true
-                            } else if let Value::Array(a) = &arr
-                                && let ArrayData::Ints(v) = &**a
-                            {
-                                if poison {
-                                    // SAFETY: `poison` means this is an Int-rooted MIXED build
-                                    // (`map_kernel_mixed_int`, `_int_value`, or the Int-root
-                                    // float-caps build) of a raising kernel, and codegen gives exactly
-                                    // those the trailing `*mut i64` poison param (`raising = mixed &&
-                                    // k.raises`), so this names their real signature. `caps` has one
-                                    // slot per capture and `v` borrows `arr`, alive across the call.
-                                    match unsafe {
-                                        crate::jit::run_map_kernel_int_poison(ptr, v, &caps)
-                                    } {
-                                        Some(out) => {
+                            Pick::F64(ptr, caps) => {
+                                let mut arr = stack.pop().unwrap();
+                                let unindexed = program.map_kernels[kidx].index_bounds.is_empty();
+                                let ran = if unindexed
+                                    && let Value::Array(a) = &mut arr
+                                    && let Some(ArrayData::Floats(v)) = std::rc::Rc::get_mut(a)
+                                {
+                                    // SAFETY: `ptr` is `j.map_kernel_f64(kidx)`, the plain f64 build
+                                    // `fn(*const f64, *mut f64, i64, *const f64)` (no poison slot: not
+                                    // a mixed root). `caps` holds `as_f64` of each capture, one per
+                                    // capture, scalars only (the f64 build declines indexed bodies).
+                                    // `Rc::get_mut` proved `v` unique, and the map shape makes in-place
+                                    // sound.
+                                    unsafe { crate::jit::run_map_kernel_f64_inplace(ptr, v, &caps) };
+                                    true
+                                } else if let Value::Array(a) = &arr
+                                    && let ArrayData::Floats(v) = &**a
+                                {
+                                    // SAFETY: as above, over the shared buffer `v` (borrowed from
+                                    // `arr`) into a fresh output.
+                                    let out = unsafe { crate::jit::run_map_kernel_f64(ptr, v, &caps) };
+                                    arr = Value::float_array(out);
+                                    true
+                                } else {
+                                    false
+                                };
+                                stack.push(arr);
+                                if ran {
+                                    ip = *after as usize;
+                                }
+                            }
+                            Pick::Mixed(ptr, caps) => {
+                                let arr = stack.pop().unwrap();
+                                if let Value::Array(a) = &arr
+                                    && let ArrayData::Ints(v) = &**a
+                                {
+                                    // `cap_vals` (holding the Rcs behind any base pointers in `caps`)
+                                    // is still in scope — dropped only when this arm ends.
+                                    // A RAISING body takes the poison wrapper; its `None` (a
+                                    // rounder left i64 range) falls through to the bytecode loop.
+                                    if program.map_kernels[kidx].raises {
+                                        // SAFETY: `Pick::Mixed` carries a Float-root mixed build
+                                        // (plain, indexed, value-scalar or float-caps), each given the
+                                        // poison param exactly when `k.raises`, so with `raises` set it
+                                        // is `fn(*const i64, *mut f64, i64, *const i64, *mut i64)`.
+                                        // `caps` has one slot per capture; an indexed body's array
+                                        // bases were bounds-checked by `map_index_caps` and are kept
+                                        // alive by `cap_vals`, still in scope.
+                                        match unsafe {
+                                            crate::jit::run_map_kernel_mixed_poison(ptr, v, &caps)
+                                        } {
+                                            Some(out) => {
+                                                stack.push(Value::float_array(out));
+                                                ip = *after as usize;
+                                            }
+                                            None => stack.push(arr),
+                                        }
+                                    } else {
+                                        // SAFETY: as above with `raises` unset: the 4-param mixed ABI,
+                                        // same caps.
+                                        let out =
+                                            unsafe { crate::jit::run_map_kernel_mixed(ptr, v, &caps) };
+                                        stack.push(Value::float_array(out));
+                                        ip = *after as usize;
+                                    }
+                                } else {
+                                    stack.push(arr);
+                                }
+                            }
+                            Pick::Fsrc(ptr, caps, root) => {
+                                use crate::jit::NumKind;
+                                // The receiver was matched on the stack top to pick this arm, so
+                                // the pop cannot fail; ADR 0024 still forbids a host abort on any
+                                // path a program reaches, so an impossible empty stack is an error.
+                                let Some(mut arr) = stack.pop() else {
+                                    return Err(HelixError::new(
+                                        "internal: the map receiver left the stack before its kernel ran",
+                                        line,
+                                        col,
+                                    ));
+                                };
+                                let raises = program.map_kernels[kidx].raises;
+                                // A dead temporary with a Float root and a non-raising body is
+                                // written back in place, exactly as `Pick::F64` does; a raising
+                                // body never is (the fall-back needs the source intact).
+                                let ran = if root == NumKind::Float
+                                    && !raises
+                                    && let Value::Array(a) = &mut arr
+                                    && let Some(ArrayData::Floats(v)) = std::rc::Rc::get_mut(a)
+                                {
+                                    // SAFETY: `Pick::Fsrc` carries a Floats-source typed build
+                                    // (unindexed), whose ABI is `fn(*const f64, *mut D, i64, *const
+                                    // i64)` with `D` set by `root` and a poison param exactly when
+                                    // `k.raises`. Here `root` is Float and `!raises`, so `D = f64` with
+                                    // no poison: the in-place runner's `fn(*const f64, *mut f64, i64,
+                                    // *const i64)`. `caps` holds one scalar slot per capture,
+                                    // `Rc::get_mut` proved `v` unique, and the map shape makes in-place
+                                    // sound.
+                                    unsafe { crate::jit::run_map_kernel_fsrc_inplace(ptr, v, &caps) };
+                                    true
+                                } else if let Value::Array(a) = &arr
+                                    && let ArrayData::Floats(v) = &**a
+                                {
+                                    match (root, raises) {
+                                        (NumKind::Float, false) => {
+                                            // SAFETY: Float root, no poison: `fn(*const f64, *mut f64,
+                                            // i64, *const i64)`; `v` borrows `arr` and `caps` has one
+                                            // scalar slot per capture.
+                                            let out =
+                                                unsafe { crate::jit::run_map_kernel_fsrc_f64(ptr, v, &caps) };
+                                            arr = Value::float_array(out);
+                                            true
+                                        }
+                                        // SAFETY: Float root with `raises`: the poison param is
+                                        // present, so `fn(*const f64, *mut f64, i64, *const i64, *mut
+                                        // i64)`; same caps.
+                                        (NumKind::Float, true) => match unsafe {
+                                            crate::jit::run_map_kernel_fsrc_f64_poison(ptr, v, &caps)
+                                        } {
+                                            Some(out) => {
+                                                arr = Value::float_array(out);
+                                                true
+                                            }
+                                            None => false,
+                                        },
+                                        (NumKind::Int, false) => {
+                                            // SAFETY: Int root, no poison: `fn(*const f64, *mut i64, i64,
+                                            // *const i64)`; same caps.
+                                            let out =
+                                                unsafe { crate::jit::run_map_kernel_fsrc_int(ptr, v, &caps) };
                                             arr = Value::int_array(out);
                                             true
                                         }
-                                        None => false,
+                                        // SAFETY: Int root with `raises`: `fn(*const f64, *mut i64,
+                                        // i64, *const i64, *mut i64)`; same caps.
+                                        (NumKind::Int, true) => match unsafe {
+                                            crate::jit::run_map_kernel_fsrc_int_poison(ptr, v, &caps)
+                                        } {
+                                            Some(out) => {
+                                                arr = Value::int_array(out);
+                                                true
+                                            }
+                                            None => false,
+                                        },
                                     }
                                 } else {
-                                    // SAFETY: `!poison`: either the PLAIN build (never a poison
-                                    // slot) or a mixed build of a kernel that does not raise, so the
-                                    // function is `fn(*const i64, *mut i64, i64, *const i64)`. `caps` has one slot per capture and `v` borrows
-                                    // the receiver `arr`, alive across the call.
-                                    let out =
-                                        unsafe { crate::jit::run_map_kernel(ptr, v, &caps) };
-                                    arr = Value::int_array(out);
-                                    true
+                                    false
+                                };
+                                stack.push(arr);
+                                if ran {
+                                    ip = *after as usize;
                                 }
-                            } else {
-                                false
-                            };
-                            stack.push(arr);
-                            if ran {
-                                ip = *after as usize;
                             }
+                            Pick::No => {} // fall through to the bytecode loop
                         }
-                        Pick::F64(ptr, caps) => {
-                            let mut arr = stack.pop().unwrap();
-                            let unindexed = program.map_kernels[kidx].index_bounds.is_empty();
-                            let ran = if unindexed
-                                && let Value::Array(a) = &mut arr
-                                && let Some(ArrayData::Floats(v)) = std::rc::Rc::get_mut(a)
-                            {
-                                // SAFETY: `ptr` is `j.map_kernel_f64(kidx)`, the plain f64 build
-                                // `fn(*const f64, *mut f64, i64, *const f64)` (no poison slot: not
-                                // a mixed root). `caps` holds `as_f64` of each capture, one per
-                                // capture, scalars only (the f64 build declines indexed bodies).
-                                // `Rc::get_mut` proved `v` unique, and the map shape makes in-place
-                                // sound.
-                                unsafe { crate::jit::run_map_kernel_f64_inplace(ptr, v, &caps) };
-                                true
-                            } else if let Value::Array(a) = &arr
-                                && let ArrayData::Floats(v) = &**a
-                            {
-                                // SAFETY: as above, over the shared buffer `v` (borrowed from
-                                // `arr`) into a fresh output.
-                                let out = unsafe { crate::jit::run_map_kernel_f64(ptr, v, &caps) };
-                                arr = Value::float_array(out);
-                                true
-                            } else {
-                                false
-                            };
-                            stack.push(arr);
-                            if ran {
-                                ip = *after as usize;
+                    }
+                }
+                if L && let Some(b) = budget {
+                    if ip == *after as usize {
+                        native_done!();
+                    } else {
+                        b.rewind(jit_mark);
+                    }
+                } else {
+                    native_done!();
+                }
+            }
+            Op::TryJitSearch { kernel_idx, want, after } => {
+                // ADR 0074: native code counts its own steps; a kernel that falls through to the
+                // bytecode below (declined or poisoned) has them taken back, and one that finished
+                // is checked for a limit it stopped at.
+                let jit_mark = if L && let Some(b) = budget { b.mark() } else { 0 };
+                {
+                    // `any`/`all` as a native SEARCH: the first element whose predicate equals
+                    // `want` decides (`any` wants a true, `all` a false); none found is `len`. The
+                    // same predicate shapes, capture proofs and f64 poison protocol as
+                    // `TryJitFilter`, with the receiver consumed and a Bool pushed. Every other
+                    // case — a Value array (which may hold `missing`), a non-Int capture, a NaN
+                    // meeting an ordering comparison — falls through to the bytecode loop below,
+                    // the oracle-matched three-valued path.
+                    let skidx = *kernel_idx as usize;
+                    let n_caps = program.search_kernels[skidx].captures.len();
+                    let split = stack.len() - n_caps;
+                    let cap_vals = stack.split_off(split);
+                    let icaps = int_scalar_caps(&cap_vals);
+                    // `Some(Some(hit))`: the kernel answered; `Some(None)`: it poisoned; `None`:
+                    // nothing native for this receiver.
+                    let found: Option<Option<bool>> = match (jit, stack.last()) {
+                        (Some(j), Some(Value::Array(a))) => match &**a {
+                            crate::value::ArrayData::Range { start, step, len } => {
+                                match (j.search_kernel(skidx), icaps.as_deref()) {
+                                    // SAFETY: `p` is `j.search_kernel(skidx)`, `fn(*const i64, i64,
+                                    // *const i64, i64) -> i64` (search builds never take a poison
+                                    // param); `c` is `int_scalar_caps` of the `cap_vals` split off by
+                                    // `search_kernels[skidx].captures.len()`, so one slot per capture.
+                                    // The runner generates each chunk into its own scratch and passes
+                                    // that chunk's length.
+                                    (Some(p), Some(c)) => Some(Some(unsafe {
+                                        crate::jit::run_search_kernel_range(p, *start, *step, *len, c, *want)
+                                    })),
+                                    _ => None,
+                                }
                             }
-                        }
-                        Pick::Mixed(ptr, caps) => {
+                            crate::value::ArrayData::Ints(v) => match (j.search_kernel(skidx), icaps.as_deref()) {
+                                (Some(p), Some(c)) => {
+                                    // SAFETY: as above, over the `Ints` buffer `v`, borrowed from the
+                                    // receiver still on the stack, with its own length.
+                                    Some(Some(unsafe { crate::jit::run_search_kernel(p, v, c, *want) }))
+                                }
+                                _ => None,
+                            },
+                            crate::value::ArrayData::Floats(v) => match (
+                                j.search_kernel_f64(skidx),
+                                cap_vals.iter().map(|x| x.as_f64()).collect::<Option<Vec<f64>>>(),
+                            ) {
+                                (Some(p), Some(fc)) => {
+                                    // SAFETY: `p` is `j.search_kernel_f64(skidx)`, `fn(*const f64, i64,
+                                    // *const f64, i64) -> i64`; `fc` holds `as_f64` of each capture
+                                    // (one per capture) and `v` is borrowed from the receiver on the
+                                    // stack.
+                                    Some(unsafe { crate::jit::run_search_kernel_f64(p, v, &fc, *want) })
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(Some(hit)) = found {
+                        stack.pop(); // the receiver
+                        stack.push(Value::Bool(if *want { hit } else { !hit }));
+                        ip = *after as usize;
+                    }
+                }
+                if L && let Some(b) = budget {
+                    if ip == *after as usize {
+                        native_done!();
+                    } else {
+                        b.rewind(jit_mark);
+                    }
+                } else {
+                    native_done!();
+                }
+            }
+            Op::TryJitFilter { kernel_idx, after } => {
+                // ADR 0074: native code counts its own steps; a kernel that falls through to the
+                // bytecode below (declined or poisoned) has them taken back, and one that finished
+                // is checked for a limit it stopped at.
+                let jit_mark = if L && let Some(b) = budget { b.mark() } else { 0 };
+                {
+                    // Same fast path as `TryJitMap`: a lazy range's elements are `start + step*j`, so
+                    // the kernel can be fed generated values instead of a materialized buffer that
+                    // would sit live beside the output. Tried BEFORE `densify_range_top`, which is
+                    // what allocates it.
+                    // A capturing predicate (`it % k == 0`) pushed its captures above the receiver;
+                    // pop them whether or not the kernel is taken, so the bytecode fall-through
+                    // sees only the array. Each must be an `Int` at run time — the same proof the
+                    // map path uses, and what lets the predicate read them as `i64`.
+                    let fkidx = *kernel_idx as usize;
+                    let n_fcaps = program.filter_kernels[fkidx].captures.len();
+                    let fsplit = stack.len() - n_fcaps;
+                    let fcap_vals = stack.split_off(fsplit);
+                    let fcaps = int_scalar_caps(&fcap_vals);
+                    let filt_range: Option<(i64, i64, usize)> = match stack.last() {
+                        Some(Value::Array(a)) => match &**a {
+                            crate::value::ArrayData::Range { start, step, len } => {
+                                Some((*start, *step, *len))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let range_taken = if let (Some(j), Some((rs, rstep, rlen))) = (jit, filt_range)
+                        && let Some(p) = j.filter_kernel(fkidx)
+                        && let Some(c) = fcaps.as_deref()
+                    {
+                        // SAFETY: `p` is `j.filter_kernel(fkidx)`, `fn(*const i64, *mut i64, i64,
+                        // *const i64) -> i64` (filter builds never take a poison param); `c` is
+                        // `int_scalar_caps` of the `fcap_vals` split off by the kernel's capture count,
+                        // one slot per capture.
+                        let out =
+                            unsafe { crate::jit::run_filter_kernel_range(p, rs, rstep, rlen, c) };
+                        stack.pop(); // the lazy range receiver
+                        stack.push(Value::int_array(out));
+                        ip = *after as usize;
+                        true
+                    } else {
+                        false
+                    };
+                    if !range_taken {
+                        densify_lazy_top(&mut stack); // materialize so the native filter engages
+                        let ptr = match (jit, stack.last(), fcaps.as_deref()) {
+                            (Some(j), Some(Value::Array(a)), Some(_))
+                                if matches!(&**a, crate::value::ArrayData::Ints(_)) =>
+                            {
+                                j.filter_kernel(fkidx)
+                            }
+                            _ => None,
+                        };
+                        if let Some(ptr) = ptr {
+                            let c = fcaps.as_deref().unwrap_or(&[]);
                             let arr = stack.pop().unwrap();
                             if let Value::Array(a) = &arr
-                                && let ArrayData::Ints(v) = &**a
+                                && let crate::value::ArrayData::Ints(v) = &**a
                             {
-                                // `cap_vals` (holding the Rcs behind any base pointers in `caps`)
-                                // is still in scope — dropped only when this arm ends.
-                                // A RAISING body takes the poison wrapper; its `None` (a
-                                // rounder left i64 range) falls through to the bytecode loop.
-                                if program.map_kernels[kidx].raises {
-                                    // SAFETY: `Pick::Mixed` carries a Float-root mixed build
-                                    // (plain, indexed, value-scalar or float-caps), each given the
-                                    // poison param exactly when `k.raises`, so with `raises` set it
-                                    // is `fn(*const i64, *mut f64, i64, *const i64, *mut i64)`.
-                                    // `caps` has one slot per capture; an indexed body's array
-                                    // bases were bounds-checked by `map_index_caps` and are kept
-                                    // alive by `cap_vals`, still in scope.
-                                    match unsafe {
-                                        crate::jit::run_map_kernel_mixed_poison(ptr, v, &caps)
-                                    } {
-                                        Some(out) => {
-                                            stack.push(Value::float_array(out));
-                                            ip = *after as usize;
-                                        }
-                                        None => stack.push(arr),
+                                // SAFETY: as above, over the `Ints` buffer `v` borrowed from `arr`;
+                                // `ptr` is only `Some` when `fcaps` was, so `c` is the real caps, never
+                                // the `&[]` default.
+                                let out = unsafe { crate::jit::run_filter_kernel(ptr, v, c) };
+                                stack.push(Value::int_array(out));
+                                ip = *after as usize;
+                            } else {
+                                stack.push(arr);
+                            }
+                        }
+                        // A `Floats` source dispatches the f64 specialization. Captures
+                        // marshal through `as_f64`: an `Int` capture is promoted with exactly
+                        // the conversion the interpreter performs where the (F64Proof-checked)
+                        // predicate uses it, a `Float` passes through, anything else declines
+                        // to the bytecode loop. `None` from the runner means the kernel
+                        // POISONED — an ordering comparison met a NaN — and the bytecode
+                        // fall-through raises the interpreter's exact error at the exact
+                        // element.
+                        if let (Some(j), Some(Value::Array(a))) = (jit, stack.last())
+                            && matches!(&**a, crate::value::ArrayData::Floats(_))
+                            && let Some(fptr) = j.filter_kernel_f64(fkidx)
+                            && let Some(fc) =
+                                fcap_vals.iter().map(|v| v.as_f64()).collect::<Option<Vec<f64>>>()
+                        {
+                            // Cannot fail: the `stack.last()` pattern two lines up proved the
+                            // top exists — the same argument as the Ints arm's pop above.
+                            let arr = stack.pop().unwrap();
+                            if let Value::Array(a) = &arr
+                                && let crate::value::ArrayData::Floats(v) = &**a
+                            {
+                                // SAFETY: `fptr` is `j.filter_kernel_f64(fkidx)`, `fn(*const f64, *mut
+                                // f64, i64, *const f64) -> i64`; `fc` holds `as_f64` of each capture
+                                // (one per capture) and `v` is borrowed from `arr`.
+                                match unsafe { crate::jit::run_filter_kernel_f64(fptr, v, &fc) } {
+                                    Some(out) => {
+                                        stack.push(Value::float_array(out));
+                                        ip = *after as usize;
                                     }
-                                } else {
-                                    // SAFETY: as above with `raises` unset: the 4-param mixed ABI,
-                                    // same caps.
-                                    let out =
-                                        unsafe { crate::jit::run_map_kernel_mixed(ptr, v, &caps) };
-                                    stack.push(Value::float_array(out));
-                                    ip = *after as usize;
+                                    None => stack.push(arr),
                                 }
                             } else {
                                 stack.push(arr);
                             }
                         }
-                        Pick::Fsrc(ptr, caps, root) => {
-                            use crate::jit::NumKind;
-                            // The receiver was matched on the stack top to pick this arm, so
-                            // the pop cannot fail; ADR 0024 still forbids a host abort on any
-                            // path a program reaches, so an impossible empty stack is an error.
-                            let Some(mut arr) = stack.pop() else {
-                                return Err(HelixError::new(
-                                    "internal: the map receiver left the stack before its kernel ran",
-                                    line,
-                                    col,
-                                ));
-                            };
-                            let raises = program.map_kernels[kidx].raises;
-                            // A dead temporary with a Float root and a non-raising body is
-                            // written back in place, exactly as `Pick::F64` does; a raising
-                            // body never is (the fall-back needs the source intact).
-                            let ran = if root == NumKind::Float
-                                && !raises
-                                && let Value::Array(a) = &mut arr
-                                && let Some(ArrayData::Floats(v)) = std::rc::Rc::get_mut(a)
-                            {
-                                // SAFETY: `Pick::Fsrc` carries a Floats-source typed build
-                                // (unindexed), whose ABI is `fn(*const f64, *mut D, i64, *const
-                                // i64)` with `D` set by `root` and a poison param exactly when
-                                // `k.raises`. Here `root` is Float and `!raises`, so `D = f64` with
-                                // no poison: the in-place runner's `fn(*const f64, *mut f64, i64,
-                                // *const i64)`. `caps` holds one scalar slot per capture,
-                                // `Rc::get_mut` proved `v` unique, and the map shape makes in-place
-                                // sound.
-                                unsafe { crate::jit::run_map_kernel_fsrc_inplace(ptr, v, &caps) };
-                                true
-                            } else if let Value::Array(a) = &arr
-                                && let ArrayData::Floats(v) = &**a
-                            {
-                                match (root, raises) {
-                                    (NumKind::Float, false) => {
-                                        // SAFETY: Float root, no poison: `fn(*const f64, *mut f64,
-                                        // i64, *const i64)`; `v` borrows `arr` and `caps` has one
-                                        // scalar slot per capture.
-                                        let out =
-                                            unsafe { crate::jit::run_map_kernel_fsrc_f64(ptr, v, &caps) };
-                                        arr = Value::float_array(out);
-                                        true
-                                    }
-                                    // SAFETY: Float root with `raises`: the poison param is
-                                    // present, so `fn(*const f64, *mut f64, i64, *const i64, *mut
-                                    // i64)`; same caps.
-                                    (NumKind::Float, true) => match unsafe {
-                                        crate::jit::run_map_kernel_fsrc_f64_poison(ptr, v, &caps)
-                                    } {
-                                        Some(out) => {
-                                            arr = Value::float_array(out);
-                                            true
-                                        }
-                                        None => false,
-                                    },
-                                    (NumKind::Int, false) => {
-                                        // SAFETY: Int root, no poison: `fn(*const f64, *mut i64, i64,
-                                        // *const i64)`; same caps.
-                                        let out =
-                                            unsafe { crate::jit::run_map_kernel_fsrc_int(ptr, v, &caps) };
-                                        arr = Value::int_array(out);
-                                        true
-                                    }
-                                    // SAFETY: Int root with `raises`: `fn(*const f64, *mut i64,
-                                    // i64, *const i64, *mut i64)`; same caps.
-                                    (NumKind::Int, true) => match unsafe {
-                                        crate::jit::run_map_kernel_fsrc_int_poison(ptr, v, &caps)
-                                    } {
-                                        Some(out) => {
-                                            arr = Value::int_array(out);
-                                            true
-                                        }
-                                        None => false,
-                                    },
-                                }
-                            } else {
-                                false
-                            };
-                            stack.push(arr);
-                            if ran {
-                                ip = *after as usize;
-                            }
-                        }
-                        Pick::No => {} // fall through to the bytecode loop
                     }
                 }
-            }
-            Op::TryJitSearch { kernel_idx, want, after } => {
-                // `any`/`all` as a native SEARCH: the first element whose predicate equals
-                // `want` decides (`any` wants a true, `all` a false); none found is `len`. The
-                // same predicate shapes, capture proofs and f64 poison protocol as
-                // `TryJitFilter`, with the receiver consumed and a Bool pushed. Every other
-                // case — a Value array (which may hold `missing`), a non-Int capture, a NaN
-                // meeting an ordering comparison — falls through to the bytecode loop below,
-                // the oracle-matched three-valued path.
-                let skidx = *kernel_idx as usize;
-                let n_caps = program.search_kernels[skidx].captures.len();
-                let split = stack.len() - n_caps;
-                let cap_vals = stack.split_off(split);
-                let icaps = int_scalar_caps(&cap_vals);
-                // `Some(Some(hit))`: the kernel answered; `Some(None)`: it poisoned; `None`:
-                // nothing native for this receiver.
-                let found: Option<Option<bool>> = match (jit, stack.last()) {
-                    (Some(j), Some(Value::Array(a))) => match &**a {
-                        crate::value::ArrayData::Range { start, step, len } => {
-                            match (j.search_kernel(skidx), icaps.as_deref()) {
-                                // SAFETY: `p` is `j.search_kernel(skidx)`, `fn(*const i64, i64,
-                                // *const i64, i64) -> i64` (search builds never take a poison
-                                // param); `c` is `int_scalar_caps` of the `cap_vals` split off by
-                                // `search_kernels[skidx].captures.len()`, so one slot per capture.
-                                // The runner generates each chunk into its own scratch and passes
-                                // that chunk's length.
-                                (Some(p), Some(c)) => Some(Some(unsafe {
-                                    crate::jit::run_search_kernel_range(p, *start, *step, *len, c, *want)
-                                })),
-                                _ => None,
-                            }
-                        }
-                        crate::value::ArrayData::Ints(v) => match (j.search_kernel(skidx), icaps.as_deref()) {
-                            (Some(p), Some(c)) => {
-                                // SAFETY: as above, over the `Ints` buffer `v`, borrowed from the
-                                // receiver still on the stack, with its own length.
-                                Some(Some(unsafe { crate::jit::run_search_kernel(p, v, c, *want) }))
-                            }
-                            _ => None,
-                        },
-                        crate::value::ArrayData::Floats(v) => match (
-                            j.search_kernel_f64(skidx),
-                            cap_vals.iter().map(|x| x.as_f64()).collect::<Option<Vec<f64>>>(),
-                        ) {
-                            (Some(p), Some(fc)) => {
-                                // SAFETY: `p` is `j.search_kernel_f64(skidx)`, `fn(*const f64, i64,
-                                // *const f64, i64) -> i64`; `fc` holds `as_f64` of each capture
-                                // (one per capture) and `v` is borrowed from the receiver on the
-                                // stack.
-                                Some(unsafe { crate::jit::run_search_kernel_f64(p, v, &fc, *want) })
-                            }
-                            _ => None,
-                        },
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(Some(hit)) = found {
-                    stack.pop(); // the receiver
-                    stack.push(Value::Bool(if *want { hit } else { !hit }));
-                    ip = *after as usize;
-                }
-            }
-            Op::TryJitFilter { kernel_idx, after } => {
-                // Same fast path as `TryJitMap`: a lazy range's elements are `start + step*j`, so
-                // the kernel can be fed generated values instead of a materialized buffer that
-                // would sit live beside the output. Tried BEFORE `densify_range_top`, which is
-                // what allocates it.
-                // A capturing predicate (`it % k == 0`) pushed its captures above the receiver;
-                // pop them whether or not the kernel is taken, so the bytecode fall-through
-                // sees only the array. Each must be an `Int` at run time — the same proof the
-                // map path uses, and what lets the predicate read them as `i64`.
-                let fkidx = *kernel_idx as usize;
-                let n_fcaps = program.filter_kernels[fkidx].captures.len();
-                let fsplit = stack.len() - n_fcaps;
-                let fcap_vals = stack.split_off(fsplit);
-                let fcaps = int_scalar_caps(&fcap_vals);
-                let filt_range: Option<(i64, i64, usize)> = match stack.last() {
-                    Some(Value::Array(a)) => match &**a {
-                        crate::value::ArrayData::Range { start, step, len } => {
-                            Some((*start, *step, *len))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let range_taken = if let (Some(j), Some((rs, rstep, rlen))) = (jit, filt_range)
-                    && let Some(p) = j.filter_kernel(fkidx)
-                    && let Some(c) = fcaps.as_deref()
-                {
-                    // SAFETY: `p` is `j.filter_kernel(fkidx)`, `fn(*const i64, *mut i64, i64,
-                    // *const i64) -> i64` (filter builds never take a poison param); `c` is
-                    // `int_scalar_caps` of the `fcap_vals` split off by the kernel's capture count,
-                    // one slot per capture.
-                    let out =
-                        unsafe { crate::jit::run_filter_kernel_range(p, rs, rstep, rlen, c) };
-                    stack.pop(); // the lazy range receiver
-                    stack.push(Value::int_array(out));
-                    ip = *after as usize;
-                    true
+                if L && let Some(b) = budget {
+                    if ip == *after as usize {
+                        native_done!();
+                    } else {
+                        b.rewind(jit_mark);
+                    }
                 } else {
-                    false
-                };
-                if !range_taken {
-                    densify_lazy_top(&mut stack); // materialize so the native filter engages
-                    let ptr = match (jit, stack.last(), fcaps.as_deref()) {
-                        (Some(j), Some(Value::Array(a)), Some(_))
-                            if matches!(&**a, crate::value::ArrayData::Ints(_)) =>
-                        {
-                            j.filter_kernel(fkidx)
-                        }
-                        _ => None,
-                    };
-                    if let Some(ptr) = ptr {
-                        let c = fcaps.as_deref().unwrap_or(&[]);
-                        let arr = stack.pop().unwrap();
-                        if let Value::Array(a) = &arr
-                            && let crate::value::ArrayData::Ints(v) = &**a
-                        {
-                            // SAFETY: as above, over the `Ints` buffer `v` borrowed from `arr`;
-                            // `ptr` is only `Some` when `fcaps` was, so `c` is the real caps, never
-                            // the `&[]` default.
-                            let out = unsafe { crate::jit::run_filter_kernel(ptr, v, c) };
-                            stack.push(Value::int_array(out));
-                            ip = *after as usize;
-                        } else {
-                            stack.push(arr);
-                        }
-                    }
-                    // A `Floats` source dispatches the f64 specialization. Captures
-                    // marshal through `as_f64`: an `Int` capture is promoted with exactly
-                    // the conversion the interpreter performs where the (F64Proof-checked)
-                    // predicate uses it, a `Float` passes through, anything else declines
-                    // to the bytecode loop. `None` from the runner means the kernel
-                    // POISONED — an ordering comparison met a NaN — and the bytecode
-                    // fall-through raises the interpreter's exact error at the exact
-                    // element.
-                    if let (Some(j), Some(Value::Array(a))) = (jit, stack.last())
-                        && matches!(&**a, crate::value::ArrayData::Floats(_))
-                        && let Some(fptr) = j.filter_kernel_f64(fkidx)
-                        && let Some(fc) =
-                            fcap_vals.iter().map(|v| v.as_f64()).collect::<Option<Vec<f64>>>()
-                    {
-                        // Cannot fail: the `stack.last()` pattern two lines up proved the
-                        // top exists — the same argument as the Ints arm's pop above.
-                        let arr = stack.pop().unwrap();
-                        if let Value::Array(a) = &arr
-                            && let crate::value::ArrayData::Floats(v) = &**a
-                        {
-                            // SAFETY: `fptr` is `j.filter_kernel_f64(fkidx)`, `fn(*const f64, *mut
-                            // f64, i64, *const f64) -> i64`; `fc` holds `as_f64` of each capture
-                            // (one per capture) and `v` is borrowed from `arr`.
-                            match unsafe { crate::jit::run_filter_kernel_f64(fptr, v, &fc) } {
-                                Some(out) => {
-                                    stack.push(Value::float_array(out));
-                                    ip = *after as usize;
-                                }
-                                None => stack.push(arr),
-                            }
-                        } else {
-                            stack.push(arr);
-                        }
-                    }
+                    native_done!();
                 }
             }
             Op::TryJitScan { loop_idx, after } => {
-                // Operands `[start, end, init]` plus any capture values sit on the stack, and
-                // are consumed WHETHER OR NOT the native path is taken (`TryJitFused`'s
-                // protocol — the fall-through is a fresh recompile of the whole scan, which
-                // re-evaluates everything itself). Native requires: a kernel compiled, all of
-                // start/end/init `Int`, every capture an `Int` (the same runtime proof every
-                // capturing kernel uses), and the length within the same cap as the reduce
-                // guard — an over-cap scan must take the bytecode path so it errors (or
-                // builds) exactly as `CompInit` does.
-                let rl = &program.scan_loops[*loop_idx as usize];
-                let n_caps = rl.captures.len();
-                let cap_vals =
-                    if n_caps > 0 { stack.split_off(stack.len() - n_caps) } else { Vec::new() };
-                // These three cannot fail: `TryJitScan` is emitted at exactly one site
-                // (`compile_scan`'s guard), which pushes `[start, end, init]` immediately
-                // before it — and the capture split above only removed what the same site
-                // pushed above them. Counted in the ADR-0024 budget on that argument.
-                let init_v = stack.pop().unwrap();
-                let end_v = stack.pop().unwrap();
-                let start_v = stack.pop().unwrap();
-                let native: Option<Vec<i64>> = (|| {
-                    let ptr = jit?.scan_loop(*loop_idx as usize)?;
-                    let (Value::Int(s), Value::Int(e), Value::Int(init)) =
-                        (&start_v, &end_v, &init_v)
-                    else {
-                        return None;
-                    };
-                    if (*e as i128) - (*s as i128) > 100_000_000 {
-                        return None;
-                    }
-                    let caps = int_scalar_caps(&cap_vals)?;
-                    // SAFETY: `ptr` is `j.scan_loop(loop_idx)`, built by `define_scan_loop` as
-                    // `fn(i64, i64, i64, *mut i64, *const i64)`; the runner allocates exactly the
-                    // `end - start` slots it writes (the span was capped at 100M above), and `caps`
-                    // is `int_scalar_caps` of the `cap_vals` split off by `rl.captures.len()`, one
-                    // slot per capture.
-                    Some(unsafe { crate::jit::run_scan_kernel_range(ptr, *s, *e, *init, &caps) })
-                })();
-                if let Some(out) = native {
-                    stack.push(Value::int_array(out));
-                    ip = *after as usize;
-                }
-            }
-            Op::TryJitFused { kernel_idx, after } => {
-                use crate::bytecode::FusionSink;
-                // The pipeline's source operands sit on the stack (array, or [start,end];
-                // plus init for a Reduce sink). Run the single native loop when they are
-                // all `Int` (range within the 100M cap) and a kernel compiled; otherwise
-                // consume the same operands and fall through to the per-stage chain.
-                let kern = &program.fused_kernels[*kernel_idx as usize];
-                let n = kern.n_operands();
-                let len = stack.len();
-                // Read a tuple-accumulator init (`want` `Int` slots) into a buffer.
-                let result: Option<Value> = jit
-                    .and_then(|j| j.fused_kernel(*kernel_idx as usize))
-                    .and_then(|ptr| {
-                        let ops = &stack[len - n..];
-                        if kern.source_is_range {
-                            // ops = [start, end] (+ init for Reduce). Cap-check the span.
-                            let (Value::Int(s), Value::Int(e)) = (&ops[0], &ops[1]) else {
-                                return None;
-                            };
-                            if (*e as i128 - *s as i128) > 100_000_000 {
-                                return None;
-                            }
-                            match &kern.sink {
-                                FusionSink::Reduce { bodies, float: false, .. } if bodies.len() == 1 => {
-                                    match &ops[2] {
-                                        // SAFETY: `ptr` is `j.fused_kernel(kernel_idx)`; for a range
-                                        // source with a scalar non-float `Reduce` sink,
-                                        // `define_fused_kernel` builds `fn(i64 start, i64 end, i64
-                                        // init) -> i64`, the reduce-loop ABI `call_reduce` names. Only
-                                        // integers are passed.
-                                        Value::Int(init) => Some(Value::Int(unsafe {
-                                            crate::jit::call_reduce(ptr, *s, *e, *init)
-                                        })),
-                                        _ => None,
-                                    }
-                                }
-                                // tuple/record accumulator: ops[2] is its N-Int value.
-                                FusionSink::Reduce { bodies, .. } => {
-                                    acc_to_slots(&ops[2], bodies.len()).map(|mut buf| {
-                                        // SAFETY: a range source with a tuple `Reduce` sink:
-                                        // `define_fused_kernel` builds `fn(i64, i64, *mut i64)`,
-                                        // reading and writing `bodies.len()` 8-byte slots, and
-                                        // `acc_to_slots` returns exactly that many or `None`.
-                                        unsafe {
-                                            crate::jit::call_tuple_reduce(ptr, *s, *e, buf.as_mut_ptr())
-                                        };
-                                        rebuild_acc(&ops[2], buf)
-                                    })
-                                }
-                                // count: the kernel ignores the third arg.
-                                // SAFETY: a range source with a `Count` sink: `fn(i64, i64, i64) ->
-                                // i64`, the third argument ignored. Only integers are passed.
-                                FusionSink::Count => Some(Value::Int(unsafe {
-                                    crate::jit::call_reduce(ptr, *s, *e, 0)
-                                })),
-                                FusionSink::Collect => None,
-                            }
-                        } else if let Value::Array(a) = &ops[0]
-                            && let crate::value::ArrayData::Ints(v) = &**a
-                        {
-                            match &kern.sink {
-                                // SAFETY: an array source with a `Collect` sink:
-                                // `define_fused_kernel` builds `fn(*const i64 src, *mut i64 dst,
-                                // i64 len) -> i64`; the runner sizes `dst` to `v.len()`, the most a
-                                // pipeline can keep, and `v` is borrowed from the operand still on
-                                // the stack.
-                                FusionSink::Collect => Some(Value::int_array(unsafe {
-                                    crate::jit::run_fused_collect(ptr, v)
-                                })),
-                                // SAFETY: an array source with a `Count` sink: `fn(*const i64, i64,
-                                // i64) -> i64`, given `v` (borrowed from the stack operand) and its
-                                // own length.
-                                FusionSink::Count => Some(Value::Int(unsafe {
-                                    crate::jit::run_fused_count(ptr, v)
-                                })),
-                                FusionSink::Reduce { bodies, float: false, .. } if bodies.len() == 1 => {
-                                    match &ops[1] {
-                                        // SAFETY: an array source with a scalar non-float `Reduce`
-                                        // sink: `fn(*const i64, i64, i64) -> i64`, given `v` and its
-                                        // own length.
-                                        Value::Int(init) => Some(Value::Int(unsafe {
-                                            crate::jit::run_fused_reduce(ptr, v, *init)
-                                        })),
-                                        _ => None,
-                                    }
-                                }
-                                // A FLOAT accumulator over an Int array — `xs.reduce(0.0, (acc,
-                                // x) => acc + x)`, the natural spelling of a running sum — ran
-                                // the bytecode loop at 1.0x while every other fold fused (field
-                                // build, 1.46d): the f64 kernel reads f64 elements. Its
-                                // Int-source twin reads i64 and promotes where the body does.
-                                FusionSink::Reduce { bodies, float: true, .. } if bodies.len() == 1 => {
-                                    match (&ops[1], jit.and_then(|j| j.fused_kernel_int_src(*kernel_idx as usize))) {
-                                        // SAFETY: `p` is `j.fused_kernel_int_src(kernel_idx)`, the
-                                        // Int-source twin of a float scalar fold, `fn(*const i64, i64,
-                                        // f64) -> f64`; `v` is an `Ints` buffer with its own length.
-                                        (Value::Float(init), Some(p)) => Some(Value::Float(unsafe {
-                                            crate::jit::run_fused_reduce_f64_from_ints(p, v, *init)
-                                        })),
-                                        _ => None,
-                                    }
-                                }
-                                // tuple/record accumulator: ops[1] is its N-Int value.
-                                FusionSink::Reduce { bodies, .. } => {
-                                    acc_to_slots(&ops[1], bodies.len()).map(|mut buf| {
-                                        // SAFETY: an array source with a tuple `Reduce` sink:
-                                        // `fn(*const i64, i64, *mut i64)` over `bodies.len()` slots,
-                                        // which `acc_to_slots` returns exactly (a float-flagged sink
-                                        // has an all-`Float` literal init, which `acc_to_slots`
-                                        // declines, so this is the i64 build).
-                                        unsafe {
-                                            crate::jit::run_fused_tuple_reduce(ptr, v, buf.as_mut_ptr())
-                                        };
-                                        rebuild_acc(&ops[1], buf)
-                                    })
-                                }
-                            }
-                        } else if let Value::Array(a) = &ops[0]
-                            && let crate::value::ArrayData::Floats(v) = &**a
-                        {
-                            // An `f64` reduce over a `Float` array: scalar (1 body, `Float`
-                            // init → `run_fused_reduce_f64`) or tuple (N bodies, all-`Float`
-                            // accumulator marshalled as bit patterns → `run_fused_tuple_reduce`,
-                            // the same `*mut i64` runner the kernel reads/writes as f64).
-                            match &kern.sink {
-                                FusionSink::Reduce { bodies, float: true, .. } if bodies.len() == 1 => {
-                                    match &ops[1] {
-                                        // SAFETY: a `Floats` source with a scalar float `Reduce` sink:
-                                        // `define_fused_kernel` built `fn(*const f64, i64, f64) ->
-                                        // f64`; `v` is borrowed with its own length.
-                                        Value::Float(init) => Some(Value::Float(unsafe {
-                                            crate::jit::run_fused_reduce_f64(ptr, v, *init)
-                                        })),
-                                        _ => None,
-                                    }
-                                }
-                                FusionSink::Reduce { bodies, float: true, .. } => {
-                                    acc_to_slots_f64(&ops[1], bodies.len()).map(|mut buf| {
-                                        // SAFETY: a `Floats` source with a float tuple sink:
-                                        // `fn(*const f64, i64, *mut i64)` over `bodies.len()` `f64`
-                                        // slots (stored as bits), which `acc_to_slots_f64` returns
-                                        // exactly.
-                                        unsafe {
-                                            crate::jit::run_fused_tuple_reduce_f64(ptr, v, buf.as_mut_ptr())
-                                        };
-                                        rebuild_acc_f64(&ops[1], buf)
-                                    })
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        }
-                    });
-                stack.truncate(len - n);
-                if let Some(v) = result {
-                    stack.push(v);
-                    ip = *after as usize;
-                }
-            }
-            Op::TryJitNestedReduce { inner_loop_idx, after } => {
-                // Stack top: [os, oe, is, ie, init]; BELOW them sit the `K` loop-invariant array
-                // bases `[arr_1 .. arr_K]` the inner reduce indexes (pushed in `captures` order —
-                // empty for the scalar-only shape). Run the outer range in PARALLEL over the native
-                // inner captured-reduce kernel (one call per `i`, order-preserving collect —
-                // deterministic and identical to the serial outer map) when a kernel exists, the
-                // five range/init operands are `Int`, both spans are within the 100M cap, the inner
-                // is the single-body i64 shape (exactly one Scalar cap = the outer binder `i`, plus
-                // zero or more ArrayI64 bases), every array cap is a packed `Ints`, and the HOISTED
-                // bounds pre-check passes. Otherwise pop everything and fall through to the ordinary
-                // map-of-reduce (the oracle path), which raises any exact OOB error.
-                use crate::bytecode::{CaptureKind, IndexBound};
-                use crate::value::ArrayData;
-                let inner = &program.reduce_loops[*inner_loop_idx as usize];
-                let n_scalar =
-                    inner.captures.iter().filter(|c| c.kind == CaptureKind::Scalar).count();
-                let n_arrays =
-                    inner.captures.iter().filter(|c| c.kind == CaptureKind::ArrayI64).count();
-                let scalar_pos = inner.captures.iter().position(|c| c.kind == CaptureKind::Scalar);
-                // Only Scalar + ArrayI64 caps (no ArrayF64 / other): the counts must exhaust the
-                // list. A single Scalar (the outer `i`) drives `scalar_pos`.
-                let ok_shape = !inner.float
-                    && inner.bodies.len() == 1
-                    && n_scalar == 1
-                    && n_scalar + n_arrays == inner.captures.len()
-                    && scalar_pos.is_some();
-                let len = stack.len();
-                let result: Option<Value> = if ok_shape && len >= 5 + n_arrays {
-                    jit.and_then(|j| j.reduce_loop(*inner_loop_idx as usize)).and_then(|ptr| {
-                        let ops = &stack[len - 5..];
-                        let (
-                            Value::Int(os),
-                            Value::Int(oe),
-                            Value::Int(is),
-                            Value::Int(ie),
-                            Value::Int(init),
-                        ) = (&ops[0], &ops[1], &ops[2], &ops[3], &ops[4])
+                // ADR 0074: native code counts its own steps; a kernel that falls through to the
+                // bytecode below (declined or poisoned) has them taken back, and one that finished
+                // is checked for a limit it stopped at.
+                let jit_mark = if L && let Some(b) = budget { b.mark() } else { 0 };
+                {
+                    // Operands `[start, end, init]` plus any capture values sit on the stack, and
+                    // are consumed WHETHER OR NOT the native path is taken (`TryJitFused`'s
+                    // protocol — the fall-through is a fresh recompile of the whole scan, which
+                    // re-evaluates everything itself). Native requires: a kernel compiled, all of
+                    // start/end/init `Int`, every capture an `Int` (the same runtime proof every
+                    // capturing kernel uses), and the length within the same cap as the reduce
+                    // guard — an over-cap scan must take the bytecode path so it errors (or
+                    // builds) exactly as `CompInit` does.
+                    let rl = &program.scan_loops[*loop_idx as usize];
+                    let n_caps = rl.captures.len();
+                    let cap_vals =
+                        if n_caps > 0 { stack.split_off(stack.len() - n_caps) } else { Vec::new() };
+                    // These three cannot fail: `TryJitScan` is emitted at exactly one site
+                    // (`compile_scan`'s guard), which pushes `[start, end, init]` immediately
+                    // before it — and the capture split above only removed what the same site
+                    // pushed above them. Counted in the ADR-0024 budget on that argument.
+                    let init_v = stack.pop().unwrap();
+                    let end_v = stack.pop().unwrap();
+                    let start_v = stack.pop().unwrap();
+                    let native: Option<Vec<i64>> = (|| {
+                        let ptr = jit?.scan_loop(*loop_idx as usize)?;
+                        let (Value::Int(s), Value::Int(e), Value::Int(init)) =
+                            (&start_v, &end_v, &init_v)
                         else {
                             return None;
                         };
-                        let (os, oe, is, ie, init) = (*os, *oe, *is, *ie, *init);
-                        // The inner bounds are AFFINE in the outer index: `start(i) = sc*i + is`,
-                        // `end(i) = ec*i + ie`, where the `is`/`ie` operands are the BASES. Both
-                        // coeffs `0` ⇒ the rectangular case ⇒ the bounds are `is`/`ie` for every
-                        // `i`, exactly as before. Affine ⇒ MONOTONE in `i`, so the extremes over
-                        // the iterated `i` sit at the two endpoints — which is what keeps these
-                        // obligations checkable ONCE, here, instead of per worker.
-                        let (sc, ec) = (inner.inner_start_coeff, inner.inner_end_coeff);
-                        // Match the fallback's cap: an over-cap outer range ERRORs in the
-                        // fallback, so declining here keeps the two paths identical.
-                        if (oe as i128 - os as i128) > 100_000_000 {
+                        if (*e as i128) - (*s as i128) > 100_000_000 {
                             return None;
                         }
-                        // Union `[inner_lo, inner_hi)` of every per-`i` inner range.
-                        let (mut inner_lo, mut inner_hi) = (0i128, 0i128);
-                        if oe > os {
-                            let (i_lo, i_hi) = (os as i128, oe as i128 - 1);
-                            let start_at = |i: i128| (sc as i128) * i + (is as i128);
-                            let end_at = |i: i128| (ec as i128) * i + (ie as i128);
-                            let (sa, sb) = (start_at(i_lo), start_at(i_hi));
-                            let (ea, eb) = (end_at(i_lo), end_at(i_hi));
-                            // Every per-`i` bound must fit `i64`: the workers compute them in i64,
-                            // where an overflow would WRAP (diverging from the fallback, which
-                            // evaluates `i + 1` on the bytecode loop). Declining keeps them equal.
-                            let fits = |v: i128| v >= i64::MIN as i128 && v <= i64::MAX as i128;
-                            if !fits(sa) || !fits(sb) || !fits(ea) || !fits(eb) {
-                                return None;
-                            }
-                            // The per-`i` SPAN is affine in `i` as well, so its maximum is at an
-                            // endpoint. Every span must be within the 100M cap — an over-cap span
-                            // at ANY `i` would ERROR in the fallback at that `i`.
-                            if (ea - sa).max(eb - sb) > 100_000_000 {
-                                return None;
-                            }
-                            inner_lo = sa.min(sb);
-                            inner_hi = ea.max(eb);
-                        }
-                        // Resolve the `K` array bases (below the five scalars, in `captures` order)
-                        // into the caps `template`; the scalar slot stays a placeholder each worker
-                        // overwrites with its own `i`. `keepalive` holds the array `Rc`s alive
-                        // across the parallel region (the base pointers alias into their buffers).
-                        let arr_vals = &stack[len - 5 - n_arrays..len - 5];
-                        let scalar_pos = scalar_pos.unwrap();
-                        let n_caps = inner.captures.len();
-                        let mut template = vec![0i64; n_caps];
-                        let mut lens = vec![0i64; n_caps]; // array len per slot, 0 for the scalar
-                        let mut keepalive: Vec<Value> = Vec::new();
-                        let mut arr_iter = arr_vals.iter();
-                        for (pos, cap) in inner.captures.iter().enumerate() {
-                            match cap.kind {
-                                CaptureKind::Scalar => {} // filled per-worker with `i`
-                                CaptureKind::ArrayI64 => {
-                                    let val = arr_iter.next()?;
-                                    let Value::Array(a) = val else { return None };
-                                    let ArrayData::Ints(v) = &**a else { return None };
-                                    template[pos] = v.as_ptr() as i64;
-                                    lens[pos] = v.len() as i64;
-                                    keepalive.push(val.clone());
-                                }
-                                // `ScalarValue` is map-only and `ArrayF64` is the f64 reduce
-                                // variant this parallel path doesn't build — neither can appear on
-                                // an eligible inner reduce; decline rather than assume.
-                                CaptureKind::ArrayF64 | CaptureKind::ScalarValue => return None,
-                            }
-                        }
-                        // Bounds pre-check (ONCE, before the parallel region): a counter-indexed
-                        // array must cover the whole inner range of EVERY worker. The per-`i`
-                        // ranges now differ (the triangular case), so the obligation is on their
-                        // UNION: `[min_i start(i), max_i end(i)) ⊆ [0, len)`. That union is a
-                        // conservative superset — it ignores that an EMPTY per-`i` range loads
-                        // nothing — so it can only ever decline a safe shape to the serial path,
-                        // never admit an out-of-bounds load. The triangular `range(i+1, n)` over
-                        // `i in [0,n)` gives `[1, n) ⊆ [0, n)`: it passes. A scalar(`i`)-indexed
-                        // array needs EVERY outer `i` valid, i.e. `[os,oe) ⊆ [0,len)` — exactly
-                        // the serial per-`i` check `0 <= i < len` taken over all i in `[os,oe)`.
-                        // Any negative or over-range → decline (fall back to the exact-erroring
-                        // serial map-of-reduce, which Python-wraps a negative index or raises the
-                        // precise OOB error).
-                        for bnd in &inner.index_bounds {
-                            match *bnd {
-                                IndexBound::Counter { array } => {
-                                    if oe > os
-                                        && (inner_lo < 0 || inner_hi > lens[array as usize] as i128)
-                                    {
-                                        return None;
-                                    }
-                                }
-                                IndexBound::Scalar { array, .. } => {
-                                    if os < 0 || oe > lens[array as usize] {
-                                        return None;
-                                    }
-                                }
-                                // #31's parallel nested reduce is driven by the i64 collector, which
-                                // never emits an affine obligation; and its outer binder sweeps the
-                                // scalar cap, so an affine bound's endpoints would have to be
-                                // re-proved per outer index. Decline until that is designed.
-                                IndexBound::Affine { .. } => return None,
-                            }
-                        }
-                        // SAFETY: `ok_shape` (non-float, one body, exactly one `Scalar` cap plus
-                        // `ArrayI64` caps) means `define_reduce_loop` built the captured i64 scalar
-                        // kernel `fn(i64, i64, i64, *const i64) -> i64` with no poison param.
-                        // `template` has one slot per capture, `scalar_pos` is the `Scalar` cap's
-                        // index within it, and `keepalive` (plus the arrays still on the stack)
-                        // keeps every base pointer valid. The checks above prove every per-`i`
-                        // bound fits `i64`, the union of the inner ranges lies inside each
-                        // counter-indexed array, `[os, oe)` lies inside each scalar-indexed one,
-                        // and decline any `Affine` bound.
-                        let results = unsafe {
-                            crate::jit::run_nested_reduce_arrays(
-                                ptr, os, oe, is, ie, sc, ec, init, &template, scalar_pos,
-                            )
-                        };
-                        drop(keepalive); // arrays no longer aliased (results is owned) — release
-                        Some(Value::int_array(results))
-                    })
+                        let caps = int_scalar_caps(&cap_vals)?;
+                        // SAFETY: `ptr` is `j.scan_loop(loop_idx)`, built by `define_scan_loop` as
+                        // `fn(i64, i64, i64, *mut i64, *const i64)`; the runner allocates exactly the
+                        // `end - start` slots it writes (the span was capped at 100M above), and `caps`
+                        // is `int_scalar_caps` of the `cap_vals` split off by `rl.captures.len()`, one
+                        // slot per capture.
+                        Some(unsafe { crate::jit::run_scan_kernel_range(ptr, *s, *e, *init, &caps) })
+                    })();
+                    if let Some(out) = native {
+                        stack.push(Value::int_array(out));
+                        ip = *after as usize;
+                    }
+                }
+                if L && let Some(b) = budget {
+                    if ip == *after as usize {
+                        native_done!();
+                    } else {
+                        b.rewind(jit_mark);
+                    }
                 } else {
-                    None
-                };
-                stack.truncate(len - 5 - n_arrays);
-                if let Some(v) = result {
-                    stack.push(v);
-                    ip = *after as usize;
+                    native_done!();
+                }
+            }
+            Op::TryJitFused { kernel_idx, after } => {
+                // ADR 0074: native code counts its own steps; a kernel that falls through to the
+                // bytecode below (declined or poisoned) has them taken back, and one that finished
+                // is checked for a limit it stopped at.
+                let jit_mark = if L && let Some(b) = budget { b.mark() } else { 0 };
+                {
+                    use crate::bytecode::FusionSink;
+                    // The pipeline's source operands sit on the stack (array, or [start,end];
+                    // plus init for a Reduce sink). Run the single native loop when they are
+                    // all `Int` (range within the 100M cap) and a kernel compiled; otherwise
+                    // consume the same operands and fall through to the per-stage chain.
+                    let kern = &program.fused_kernels[*kernel_idx as usize];
+                    let n = kern.n_operands();
+                    let len = stack.len();
+                    // Read a tuple-accumulator init (`want` `Int` slots) into a buffer.
+                    let result: Option<Value> = jit
+                        .and_then(|j| j.fused_kernel(*kernel_idx as usize))
+                        .and_then(|ptr| {
+                            let ops = &stack[len - n..];
+                            if kern.source_is_range {
+                                // ops = [start, end] (+ init for Reduce). Cap-check the span.
+                                let (Value::Int(s), Value::Int(e)) = (&ops[0], &ops[1]) else {
+                                    return None;
+                                };
+                                if (*e as i128 - *s as i128) > 100_000_000 {
+                                    return None;
+                                }
+                                match &kern.sink {
+                                    FusionSink::Reduce { bodies, float: false, .. } if bodies.len() == 1 => {
+                                        match &ops[2] {
+                                            // SAFETY: `ptr` is `j.fused_kernel(kernel_idx)`; for a range
+                                            // source with a scalar non-float `Reduce` sink,
+                                            // `define_fused_kernel` builds `fn(i64 start, i64 end, i64
+                                            // init) -> i64`, the reduce-loop ABI `call_reduce` names. Only
+                                            // integers are passed.
+                                            Value::Int(init) => Some(Value::Int(unsafe {
+                                                crate::jit::call_reduce(ptr, *s, *e, *init)
+                                            })),
+                                            _ => None,
+                                        }
+                                    }
+                                    // tuple/record accumulator: ops[2] is its N-Int value.
+                                    FusionSink::Reduce { bodies, .. } => {
+                                        acc_to_slots(&ops[2], bodies.len()).map(|mut buf| {
+                                            // SAFETY: a range source with a tuple `Reduce` sink:
+                                            // `define_fused_kernel` builds `fn(i64, i64, *mut i64)`,
+                                            // reading and writing `bodies.len()` 8-byte slots, and
+                                            // `acc_to_slots` returns exactly that many or `None`.
+                                            unsafe {
+                                                crate::jit::call_tuple_reduce(ptr, *s, *e, buf.as_mut_ptr())
+                                            };
+                                            rebuild_acc(&ops[2], buf)
+                                        })
+                                    }
+                                    // count: the kernel ignores the third arg.
+                                    // SAFETY: a range source with a `Count` sink: `fn(i64, i64, i64) ->
+                                    // i64`, the third argument ignored. Only integers are passed.
+                                    FusionSink::Count => Some(Value::Int(unsafe {
+                                        crate::jit::call_reduce(ptr, *s, *e, 0)
+                                    })),
+                                    FusionSink::Collect => None,
+                                }
+                            } else if let Value::Array(a) = &ops[0]
+                                && let crate::value::ArrayData::Ints(v) = &**a
+                            {
+                                match &kern.sink {
+                                    // SAFETY: an array source with a `Collect` sink:
+                                    // `define_fused_kernel` builds `fn(*const i64 src, *mut i64 dst,
+                                    // i64 len) -> i64`; the runner sizes `dst` to `v.len()`, the most a
+                                    // pipeline can keep, and `v` is borrowed from the operand still on
+                                    // the stack.
+                                    FusionSink::Collect => Some(Value::int_array(unsafe {
+                                        crate::jit::run_fused_collect(ptr, v)
+                                    })),
+                                    // SAFETY: an array source with a `Count` sink: `fn(*const i64, i64,
+                                    // i64) -> i64`, given `v` (borrowed from the stack operand) and its
+                                    // own length.
+                                    FusionSink::Count => Some(Value::Int(unsafe {
+                                        crate::jit::run_fused_count(ptr, v)
+                                    })),
+                                    FusionSink::Reduce { bodies, float: false, .. } if bodies.len() == 1 => {
+                                        match &ops[1] {
+                                            // SAFETY: an array source with a scalar non-float `Reduce`
+                                            // sink: `fn(*const i64, i64, i64) -> i64`, given `v` and its
+                                            // own length.
+                                            Value::Int(init) => Some(Value::Int(unsafe {
+                                                crate::jit::run_fused_reduce(ptr, v, *init)
+                                            })),
+                                            _ => None,
+                                        }
+                                    }
+                                    // A FLOAT accumulator over an Int array — `xs.reduce(0.0, (acc,
+                                    // x) => acc + x)`, the natural spelling of a running sum — ran
+                                    // the bytecode loop at 1.0x while every other fold fused (field
+                                    // build, 1.46d): the f64 kernel reads f64 elements. Its
+                                    // Int-source twin reads i64 and promotes where the body does.
+                                    FusionSink::Reduce { bodies, float: true, .. } if bodies.len() == 1 => {
+                                        match (&ops[1], jit.and_then(|j| j.fused_kernel_int_src(*kernel_idx as usize))) {
+                                            // SAFETY: `p` is `j.fused_kernel_int_src(kernel_idx)`, the
+                                            // Int-source twin of a float scalar fold, `fn(*const i64, i64,
+                                            // f64) -> f64`; `v` is an `Ints` buffer with its own length.
+                                            (Value::Float(init), Some(p)) => Some(Value::Float(unsafe {
+                                                crate::jit::run_fused_reduce_f64_from_ints(p, v, *init)
+                                            })),
+                                            _ => None,
+                                        }
+                                    }
+                                    // tuple/record accumulator: ops[1] is its N-Int value.
+                                    FusionSink::Reduce { bodies, .. } => {
+                                        acc_to_slots(&ops[1], bodies.len()).map(|mut buf| {
+                                            // SAFETY: an array source with a tuple `Reduce` sink:
+                                            // `fn(*const i64, i64, *mut i64)` over `bodies.len()` slots,
+                                            // which `acc_to_slots` returns exactly (a float-flagged sink
+                                            // has an all-`Float` literal init, which `acc_to_slots`
+                                            // declines, so this is the i64 build).
+                                            unsafe {
+                                                crate::jit::run_fused_tuple_reduce(ptr, v, buf.as_mut_ptr())
+                                            };
+                                            rebuild_acc(&ops[1], buf)
+                                        })
+                                    }
+                                }
+                            } else if let Value::Array(a) = &ops[0]
+                                && let crate::value::ArrayData::Floats(v) = &**a
+                            {
+                                // An `f64` reduce over a `Float` array: scalar (1 body, `Float`
+                                // init → `run_fused_reduce_f64`) or tuple (N bodies, all-`Float`
+                                // accumulator marshalled as bit patterns → `run_fused_tuple_reduce`,
+                                // the same `*mut i64` runner the kernel reads/writes as f64).
+                                match &kern.sink {
+                                    FusionSink::Reduce { bodies, float: true, .. } if bodies.len() == 1 => {
+                                        match &ops[1] {
+                                            // SAFETY: a `Floats` source with a scalar float `Reduce` sink:
+                                            // `define_fused_kernel` built `fn(*const f64, i64, f64) ->
+                                            // f64`; `v` is borrowed with its own length.
+                                            Value::Float(init) => Some(Value::Float(unsafe {
+                                                crate::jit::run_fused_reduce_f64(ptr, v, *init)
+                                            })),
+                                            _ => None,
+                                        }
+                                    }
+                                    FusionSink::Reduce { bodies, float: true, .. } => {
+                                        acc_to_slots_f64(&ops[1], bodies.len()).map(|mut buf| {
+                                            // SAFETY: a `Floats` source with a float tuple sink:
+                                            // `fn(*const f64, i64, *mut i64)` over `bodies.len()` `f64`
+                                            // slots (stored as bits), which `acc_to_slots_f64` returns
+                                            // exactly.
+                                            unsafe {
+                                                crate::jit::run_fused_tuple_reduce_f64(ptr, v, buf.as_mut_ptr())
+                                            };
+                                            rebuild_acc_f64(&ops[1], buf)
+                                        })
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        });
+                    stack.truncate(len - n);
+                    if let Some(v) = result {
+                        stack.push(v);
+                        ip = *after as usize;
+                    }
+                }
+                if L && let Some(b) = budget {
+                    if ip == *after as usize {
+                        native_done!();
+                    } else {
+                        b.rewind(jit_mark);
+                    }
+                } else {
+                    native_done!();
+                }
+            }
+            Op::TryJitNestedReduce { inner_loop_idx, after } => {
+                // ADR 0074: native code counts its own steps; a kernel that falls through to the
+                // bytecode below (declined or poisoned) has them taken back, and one that finished
+                // is checked for a limit it stopped at.
+                let jit_mark = if L && let Some(b) = budget { b.mark() } else { 0 };
+                {
+                    // Stack top: [os, oe, is, ie, init]; BELOW them sit the `K` loop-invariant array
+                    // bases `[arr_1 .. arr_K]` the inner reduce indexes (pushed in `captures` order —
+                    // empty for the scalar-only shape). Run the outer range in PARALLEL over the native
+                    // inner captured-reduce kernel (one call per `i`, order-preserving collect —
+                    // deterministic and identical to the serial outer map) when a kernel exists, the
+                    // five range/init operands are `Int`, both spans are within the 100M cap, the inner
+                    // is the single-body i64 shape (exactly one Scalar cap = the outer binder `i`, plus
+                    // zero or more ArrayI64 bases), every array cap is a packed `Ints`, and the HOISTED
+                    // bounds pre-check passes. Otherwise pop everything and fall through to the ordinary
+                    // map-of-reduce (the oracle path), which raises any exact OOB error.
+                    use crate::bytecode::{CaptureKind, IndexBound};
+                    use crate::value::ArrayData;
+                    let inner = &program.reduce_loops[*inner_loop_idx as usize];
+                    let n_scalar =
+                        inner.captures.iter().filter(|c| c.kind == CaptureKind::Scalar).count();
+                    let n_arrays =
+                        inner.captures.iter().filter(|c| c.kind == CaptureKind::ArrayI64).count();
+                    let scalar_pos = inner.captures.iter().position(|c| c.kind == CaptureKind::Scalar);
+                    // Only Scalar + ArrayI64 caps (no ArrayF64 / other): the counts must exhaust the
+                    // list. A single Scalar (the outer `i`) drives `scalar_pos`.
+                    let ok_shape = !inner.float
+                        && inner.bodies.len() == 1
+                        && n_scalar == 1
+                        && n_scalar + n_arrays == inner.captures.len()
+                        && scalar_pos.is_some();
+                    let len = stack.len();
+                    let result: Option<Value> = if ok_shape && len >= 5 + n_arrays {
+                        jit.and_then(|j| j.reduce_loop(*inner_loop_idx as usize)).and_then(|ptr| {
+                            let ops = &stack[len - 5..];
+                            let (
+                                Value::Int(os),
+                                Value::Int(oe),
+                                Value::Int(is),
+                                Value::Int(ie),
+                                Value::Int(init),
+                            ) = (&ops[0], &ops[1], &ops[2], &ops[3], &ops[4])
+                            else {
+                                return None;
+                            };
+                            let (os, oe, is, ie, init) = (*os, *oe, *is, *ie, *init);
+                            // The inner bounds are AFFINE in the outer index: `start(i) = sc*i + is`,
+                            // `end(i) = ec*i + ie`, where the `is`/`ie` operands are the BASES. Both
+                            // coeffs `0` ⇒ the rectangular case ⇒ the bounds are `is`/`ie` for every
+                            // `i`, exactly as before. Affine ⇒ MONOTONE in `i`, so the extremes over
+                            // the iterated `i` sit at the two endpoints — which is what keeps these
+                            // obligations checkable ONCE, here, instead of per worker.
+                            let (sc, ec) = (inner.inner_start_coeff, inner.inner_end_coeff);
+                            // Match the fallback's cap: an over-cap outer range ERRORs in the
+                            // fallback, so declining here keeps the two paths identical.
+                            if (oe as i128 - os as i128) > 100_000_000 {
+                                return None;
+                            }
+                            // Union `[inner_lo, inner_hi)` of every per-`i` inner range.
+                            let (mut inner_lo, mut inner_hi) = (0i128, 0i128);
+                            if oe > os {
+                                let (i_lo, i_hi) = (os as i128, oe as i128 - 1);
+                                let start_at = |i: i128| (sc as i128) * i + (is as i128);
+                                let end_at = |i: i128| (ec as i128) * i + (ie as i128);
+                                let (sa, sb) = (start_at(i_lo), start_at(i_hi));
+                                let (ea, eb) = (end_at(i_lo), end_at(i_hi));
+                                // Every per-`i` bound must fit `i64`: the workers compute them in i64,
+                                // where an overflow would WRAP (diverging from the fallback, which
+                                // evaluates `i + 1` on the bytecode loop). Declining keeps them equal.
+                                let fits = |v: i128| v >= i64::MIN as i128 && v <= i64::MAX as i128;
+                                if !fits(sa) || !fits(sb) || !fits(ea) || !fits(eb) {
+                                    return None;
+                                }
+                                // The per-`i` SPAN is affine in `i` as well, so its maximum is at an
+                                // endpoint. Every span must be within the 100M cap — an over-cap span
+                                // at ANY `i` would ERROR in the fallback at that `i`.
+                                if (ea - sa).max(eb - sb) > 100_000_000 {
+                                    return None;
+                                }
+                                inner_lo = sa.min(sb);
+                                inner_hi = ea.max(eb);
+                            }
+                            // Resolve the `K` array bases (below the five scalars, in `captures` order)
+                            // into the caps `template`; the scalar slot stays a placeholder each worker
+                            // overwrites with its own `i`. `keepalive` holds the array `Rc`s alive
+                            // across the parallel region (the base pointers alias into their buffers).
+                            let arr_vals = &stack[len - 5 - n_arrays..len - 5];
+                            let scalar_pos = scalar_pos.unwrap();
+                            let n_caps = inner.captures.len();
+                            let mut template = vec![0i64; n_caps];
+                            let mut lens = vec![0i64; n_caps]; // array len per slot, 0 for the scalar
+                            let mut keepalive: Vec<Value> = Vec::new();
+                            let mut arr_iter = arr_vals.iter();
+                            for (pos, cap) in inner.captures.iter().enumerate() {
+                                match cap.kind {
+                                    CaptureKind::Scalar => {} // filled per-worker with `i`
+                                    CaptureKind::ArrayI64 => {
+                                        let val = arr_iter.next()?;
+                                        let Value::Array(a) = val else { return None };
+                                        let ArrayData::Ints(v) = &**a else { return None };
+                                        template[pos] = v.as_ptr() as i64;
+                                        lens[pos] = v.len() as i64;
+                                        keepalive.push(val.clone());
+                                    }
+                                    // `ScalarValue` is map-only and `ArrayF64` is the f64 reduce
+                                    // variant this parallel path doesn't build — neither can appear on
+                                    // an eligible inner reduce; decline rather than assume.
+                                    CaptureKind::ArrayF64 | CaptureKind::ScalarValue => return None,
+                                }
+                            }
+                            // Bounds pre-check (ONCE, before the parallel region): a counter-indexed
+                            // array must cover the whole inner range of EVERY worker. The per-`i`
+                            // ranges now differ (the triangular case), so the obligation is on their
+                            // UNION: `[min_i start(i), max_i end(i)) ⊆ [0, len)`. That union is a
+                            // conservative superset — it ignores that an EMPTY per-`i` range loads
+                            // nothing — so it can only ever decline a safe shape to the serial path,
+                            // never admit an out-of-bounds load. The triangular `range(i+1, n)` over
+                            // `i in [0,n)` gives `[1, n) ⊆ [0, n)`: it passes. A scalar(`i`)-indexed
+                            // array needs EVERY outer `i` valid, i.e. `[os,oe) ⊆ [0,len)` — exactly
+                            // the serial per-`i` check `0 <= i < len` taken over all i in `[os,oe)`.
+                            // Any negative or over-range → decline (fall back to the exact-erroring
+                            // serial map-of-reduce, which Python-wraps a negative index or raises the
+                            // precise OOB error).
+                            for bnd in &inner.index_bounds {
+                                match *bnd {
+                                    IndexBound::Counter { array } => {
+                                        if oe > os
+                                            && (inner_lo < 0 || inner_hi > lens[array as usize] as i128)
+                                        {
+                                            return None;
+                                        }
+                                    }
+                                    IndexBound::Scalar { array, .. } => {
+                                        if os < 0 || oe > lens[array as usize] {
+                                            return None;
+                                        }
+                                    }
+                                    // #31's parallel nested reduce is driven by the i64 collector, which
+                                    // never emits an affine obligation; and its outer binder sweeps the
+                                    // scalar cap, so an affine bound's endpoints would have to be
+                                    // re-proved per outer index. Decline until that is designed.
+                                    IndexBound::Affine { .. } => return None,
+                                }
+                            }
+                            // SAFETY: `ok_shape` (non-float, one body, exactly one `Scalar` cap plus
+                            // `ArrayI64` caps) means `define_reduce_loop` built the captured i64 scalar
+                            // kernel `fn(i64, i64, i64, *const i64) -> i64` with no poison param.
+                            // `template` has one slot per capture, `scalar_pos` is the `Scalar` cap's
+                            // index within it, and `keepalive` (plus the arrays still on the stack)
+                            // keeps every base pointer valid. The checks above prove every per-`i`
+                            // bound fits `i64`, the union of the inner ranges lies inside each
+                            // counter-indexed array, `[os, oe)` lies inside each scalar-indexed one,
+                            // and decline any `Affine` bound.
+                            let results = unsafe {
+                                crate::jit::run_nested_reduce_arrays(
+                                    ptr, os, oe, is, ie, sc, ec, init, &template, scalar_pos,
+                                )
+                            };
+                            drop(keepalive); // arrays no longer aliased (results is owned) — release
+                            Some(Value::int_array(results))
+                        })
+                    } else {
+                        None
+                    };
+                    stack.truncate(len - 5 - n_arrays);
+                    if let Some(v) = result {
+                        stack.push(v);
+                        ip = *after as usize;
+                    }
+                }
+                if L && let Some(b) = budget {
+                    if ip == *after as usize {
+                        native_done!();
+                    } else {
+                        b.rewind(jit_mark);
+                    }
+                } else {
+                    native_done!();
                 }
             }
             Op::CompInitRange => {
@@ -3483,35 +3763,51 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                     .hint("ranges are materialized eagerly — keep them under 100 million elements."));
                 }
                 iters.push(CompIter {
-                    source: CompSource::Range { cur: start, end },
+                    source: CompSource::Range { cur: start, end, lim: end.min(start.saturating_add(STAGE_CHUNK as i64)) },
                     cur_val: Value::Unit,
                     builder: crate::value::ColumnBuilder::default(),
                 });
             }
             Op::CompNext(binder, end_target, keep_cur) => {
                 let li = iters.len() - 1;
+                // The element test is against `lim`, the end of the stage's current chunk of
+                // `STAGE_CHUNK` elements. Past it — at each chunk's end and at the stage's —
+                // the stage looks at the wire (ADR 0074): a stage runs its body without
+                // entering a function, so no call would see it, and a stage nested in another
+                // ends often enough that its end is where a short one looks.
                 let next = match &mut iters[li].source {
-                    CompSource::Array { arr, idx } => {
-                        if *idx < arr.len() {
+                    CompSource::Array { arr, idx, lim } => {
+                        if *idx < *lim {
                             let el = arr.get(*idx);
                             *idx += 1;
                             Some(el)
+                        } else if *idx < arr.len() {
+                            next_chunk_array(arr, idx, lim, ceiling, line, col)?
                         } else {
+                            if ceiling.load(Relaxed) == 0 {
+                                return Err(crate::limits::past_ceiling(line, col));
+                            }
                             None
                         }
                     }
-                    CompSource::Range { cur, end } => {
-                        if *cur < *end {
+                    CompSource::Range { cur, end, lim } => {
+                        if *cur < *lim {
                             let el = Value::Int(*cur);
                             *cur += 1;
                             Some(el)
+                        } else if *cur < *end {
+                            next_chunk_range(cur, *end, lim, ceiling, line, col)?
                         } else {
+                            if ceiling.load(Relaxed) == 0 {
+                                return Err(crate::limits::past_ceiling(line, col));
+                            }
                             None
                         }
                     }
                 };
                 match next {
                     Some(el) => {
+                        take_step!();
                         // `cur_val` is read only by `CompFilterPush`, so only filter/where
                         // (`keep_cur`) pay the clone; map/reduce/scan/any/all skip it.
                         if *keep_cur {
@@ -3667,6 +3963,43 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 };
                 stack.push(crate::interp::try_err(msg, help));
             }
+            Op::WithinBegin(catch_ip) => {
+                // The compiler emits `WithinBegin` only after pushing the limits and then the
+                // function (the `"within"` arm in `bytecode.rs`), and `WithinOk` only after the
+                // call's value: the pops below cannot find the stack empty.
+                let f = stack.pop().unwrap();
+                let limits = stack.pop().unwrap();
+                let (steps, ms) = crate::limits::parse_within(&limits, line, col)?;
+                if !matches!(f, Value::VmFunc { .. } | Value::Closure(_)) {
+                    return Err(crate::limits::within_not_function(&f, line, col));
+                }
+                // A program that names `within` is compiled to count (`run`): only a caller
+                // that runs bytecode some other way reaches an uncounted loop here.
+                let Some(b) = budget.filter(|_| L) else {
+                    return Err(crate::limits::within_unmetered(line, col));
+                };
+                let scope = b.push_scope(steps, ms);
+                withins.push((handlers.len(), scope));
+                handlers.push(Handler {
+                    stack_len: stack.len(),
+                    frame_depth: frames.len(),
+                    locals_len: locals.len(),
+                    iters_len: iters.len(),
+                    catch_ip: *catch_ip as usize,
+                });
+                stack.push(f);
+            }
+            Op::WithinOk(end_ip) => {
+                handlers.pop();
+                if let Some((_, scope)) = withins.pop()
+                    && let Some(b) = budget
+                {
+                    b.truncate_scopes(scope);
+                }
+                let v = stack.pop().unwrap();
+                stack.push(crate::interp::try_ok(v));
+                ip = *end_ip as usize;
+            }
             Op::Pop => {
                 stack.pop();
             }
@@ -3674,6 +4007,43 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
         }
         }
         })();
+        // ADR 0074: a tripped limit is caught by nothing but the `within` whose limit it is
+        // (none, for the run's own): every `try` and every other `within` it passes is
+        // unwound, as an uncaught error unwinds them. An error raised while the limit stood
+        // (native code's result, never used) is the limit's.
+        // A tripped wire is caught by nothing at all: the run is over, whatever the error that
+        // noticed it.
+        if step.is_err()
+            && let Some(e) = wire.error()
+        {
+            return Err(e);
+        }
+        let step = match (L, budget, step) {
+            (true, Some(b), r) if b.tripped() => {
+                let _ = r;
+                let scope = b.tripped_scope().unwrap_or(0);
+                let Some(k) = withins.iter().rposition(|w| w.1 == scope) else {
+                    return Err(b.trip_error());
+                };
+                let e = b.trip_error();
+                // Its handler on top, for the pop below.
+                handlers.truncate(withins[k].0 + 1);
+                withins.truncate(k + 1);
+                Err(e)
+            }
+            (_, _, r) => r,
+        };
+        // An error caught by a `within`'s handler closes that scope (and with it any trip of
+        // it: that is the `within`'s to answer, which it does at `TryErr`).
+        if L
+            && step.is_err()
+            && let Some(b) = budget
+            && let Some(&(h, scope)) = withins.last()
+            && h + 1 == handlers.len()
+        {
+            withins.pop();
+            b.truncate_scopes(scope);
+        }
         match step {
             // The program ran off the end of `main`.
             Ok(()) => break,

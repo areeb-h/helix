@@ -75,7 +75,7 @@ impl super::Compiler {
         // inner kernel) and jumps past the fallback; on failure it pops the five and falls
         // through into the ordinary map-of-reduce below (the oracle path). The guard's `after`
         // is patched to the convergence point once known.
-        let nested_guard: Option<(usize, u32)> = if matches!(kind, CompKind::Map) && params.len() == 1 {
+        let nested_guard: Option<(usize, u32)> = if matches!(kind, CompKind::Map) && params.len() == 1 && !self.metered {
             self.emit_nested_reduce_attempt(b, recv, &params[0], body, line, col)?
         } else {
             None
@@ -967,7 +967,7 @@ impl super::Compiler {
     ) -> R<bool> {
         // Suppressed while emitting a fall-through (this one's or a fused pipeline's), so the
         // recompiled original cannot re-detect itself and loop.
-        if self.no_fuse || pa == pb {
+        if self.no_fuse || self.metered || pa == pb {
             return Ok(false);
         }
         // recv must be `<source>.map(f)` with a single-parameter `f`. Both spellings count:

@@ -299,11 +299,33 @@ impl NativeFn {
     }
 }
 
+impl Jit {
+    /// Whether the code stops early when the runtime's wire trips (ADR 0074): compiled for a
+    /// run with a wire and no budget. The VM then looks at the wire after each native call.
+    pub fn stops_on_wire(&self) -> bool {
+        #[cfg(feature = "jit")]
+        {
+            self._wire.is_some()
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            false
+        }
+    }
+}
+
 /// Owns the JIT module (and thus the executable code) plus the name → entry-point
 /// table. Must outlive every native call.
 pub struct Jit {
     #[cfg(feature = "jit")]
     _module: JITModule,
+    /// The budget whose fuel the code decrements by address (ADR 0074), kept alive as long
+    /// as the code is.
+    #[cfg(feature = "jit")]
+    _budget: Option<std::rc::Rc<crate::limits::Budget>>,
+    /// The wire whose ceiling the code compares against by address, when it has no budget.
+    #[cfg(feature = "jit")]
+    _wire: Option<std::sync::Arc<crate::limits::Wire>>,
     by_name: HashMap<String, NativeFn>,
     /// Tail loops compiled with the globals they read appended as trailing `i64`
     /// parameters: name -> (entry point, those globals in parameter order, real arity).
@@ -516,7 +538,9 @@ pub fn build(
     search_kernels: &[crate::bytecode::ArrayKernel],
     fused_kernels: &[crate::bytecode::FusedKernel],
     scan_loops: &[crate::bytecode::ReduceLoop],
+    budget: Option<&std::rc::Rc<crate::limits::Budget>>,
+    wire: Option<&std::sync::Arc<crate::limits::Wire>>,
 ) -> Option<Jit> {
-    let _ = (program, reduce_loops, map_kernels, filter_kernels, search_kernels, fused_kernels, scan_loops);
+    let _ = (program, reduce_loops, map_kernels, filter_kernels, search_kernels, fused_kernels, scan_loops, budget, wire);
     None
 }

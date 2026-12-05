@@ -66,7 +66,7 @@ with `window: true` in a desktop window, and here. `ui.app` takes the host's lin
 | `App::resend(&self) -> Result<(), Stopped>` | The whole screen again, through `on_frame`: for a renderer recreated while the app runs. From any thread. |
 | `App::model(&self, Duration) -> Result<String, ModelError>` | The app's model now, as JSON, for `Config::restore` in a later process. |
 | `App::is_running(&self) -> bool` | Whether the program is still running (it can end by itself). |
-| `App::stop(self) -> Exit` | Ends the loop at its next wait, joins the thread, says how it ended. `Drop` does the same. |
+| `App::stop(self) -> Exit` | Ends the program wherever it is (mid-`update` too), joins the thread, says how it ended. `Drop` does the same. |
 | `Config` | `program`, `args`, `authority`, `record`, `restore`, `on_frame`, `on_output`, `stack_size`. `Config::new(program, on_frame)` fills in the rest. |
 | `Program` | `Source { name, text }` (one file; imports only the standard library) or `File(path)` (loaded as `helix run` loads it, with its project's `helix.toml` and `helix.lock`). |
 | `Grants` | `none()`, then `read_files()`, `write_files()`, `network()`, `processes()`, `write_databases()`. |
@@ -87,11 +87,27 @@ debug one). Helix values never leave it.
 
 - `on_frame` and `on_output` are called **on the runtime's thread**, in order. Hand each frame
   to the renderer's thread (rust-mobile already does this for the SSE frames it reads). A
-  callback must not wait for the thread that calls `stop`: `stop` waits for the runtime.
+  callback must not wait for the thread that calls `stop`: `stop` waits for the runtime's thread
+  to end.
 - `send`, `resend` and `model` may be called from any thread; `App` is `Send` and `Sync`.
-- The runtime starts no other thread: `stop` joins the one it started, and after it returns no
-  frame and no output arrive. (Data-parallel builtins use rayon's global pool, which is the
-  host's: Helix never sizes it.)
+- `stop` stops the program wherever it is: waiting for an event, or in the middle of an
+  `update` or a `view` that would never end (ADR 0074). Every engine compares the call depth with
+  a ceiling as it enters a function; `stop` drops that ceiling to 0, so the program's next call,
+  tail call's hop or chunk of 4096 elements of a comprehension ends it with an error that no
+  `try` catches, and a builtin that waits (`sleep`, `http_*`) wakes within 10 ms. Then `stop`
+  joins the runtime's thread, and after it returns no frame and no output arrive. Nothing is
+  counted and no clock is read for this: with no stop, an event costs what it did before.
+- **Deadlines are the host's.** The runtime starts no timer: to bound an `update`, call `stop`
+  from a timer of your own (and `restore` the kept model to go on).
+- The runtime starts no other thread, with one exception. A request, a stream's read and a
+  child process are waited on by the runtime's thread itself, in slices, so `stop` is heard
+  within 10 ms of a wait; `primes` and `lll` look at the wire as they go. A matrix product,
+  determinant, inverse or solve above 2²⁸ multiply-adds (about ten milliseconds of work and more)
+  runs on a worker (`helix-blocking`) so that `stop` is not kept waiting. The first such call
+  starts the worker and later ones reuse it; it ends with the runtime's thread. A stop abandons
+  the call, which the worker finishes by itself with only its own inputs (ADR 0069, "Detached
+  threads"). A smaller one keeps `stop` waiting until it ends. Data-parallel builtins use rayon's global
+  pool, which is the host's: Helix never sizes it.
 
 ## Frames and events
 
@@ -137,9 +153,11 @@ stopwatch through `embed` and replays it with the `helix` binary on all three en
 
 ## Lifecycle
 
-- `stop` (or dropping the `App`) ends the app's loop **at its next wait**: after the event in
-  hand, never inside `update`. A program that never waits again — a script, an `update` that
-  loops forever — is joined when it ends.
+- `stop` (or dropping the `App`) ends the app **wherever it is** (ADR 0074): between events, or
+  inside an `update` or a `view` — one that loops forever included — at its next call. An
+  `update` it ends commits nothing: the model is the one the last finished event left. (`model`
+  is answered between events, so it cannot answer while an `update` runs away; keep the model
+  after events that finish, as below.)
 - **The OS ending the process.** Android's low-memory killer and iOS's termination of a
   suspended app give no warning, so keep the model when the app goes to the background:
   `app.model(timeout)` in `onSaveInstanceState`/`onStop` (Android) or
@@ -200,7 +218,6 @@ does not add.
 - **Lifecycle events for the app.** An app cannot yet learn that it went to the background (a
   `ui.lifecycle(msg)` subscription beside `ui.environment(msg)` would carry it); until then a
   host that must stop an app's timers stops the app and restores it.
-- **Interrupting a running `update`.** `stop` waits for it.
 - **Hot reload on a device**, through the same channel (D7): a development-build feature of the
   shell, later.
 - **A multi-file app without a filesystem.** `Program::Source` is one file; a multi-file app is a

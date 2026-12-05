@@ -103,6 +103,7 @@ mod launch;
 mod json;
 mod lattice;
 mod lexer;
+mod limits;
 mod localnet;
 mod tape;
 mod appbuild;

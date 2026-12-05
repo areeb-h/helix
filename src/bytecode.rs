@@ -370,6 +370,10 @@ pub struct Compiler {
     /// Set while emitting a fused pipeline's fall-through, so the recompiled chain takes
     /// the ordinary per-stage path instead of re-triggering fusion (which would loop).
     no_fuse: bool,
+    /// Compiling for a run with limits (ADR 0074): no fused kernels, see [`compile_for`].
+    metered: bool,
+    /// The lines of the `within` calls lowered: a program that makes one runs with limits.
+    within_lines: Vec<usize>,
     /// Nesting depth of function/lambda bodies being compiled; 0 means top level.
     ///
     /// This is what keeps a forward reference *scoped*. The tree-walker binds a top-level
@@ -515,6 +519,19 @@ pub(crate) fn take_heads_for(body: &Expr, p: &str) -> Vec<String> {
 /// to compile without a prior type-check (tests/fuzzers), where such methods route by
 /// runtime receiver type instead.
 pub fn compile_with_types(program: &[Stmt], types: Option<crate::types::TypeMap>) -> R<Program> {
+    compile_for(program, types, false).map(|(p, _)| p)
+}
+
+/// [`compile_with_types`] for a run with limits or not (ADR 0074), handing the types back so
+/// a program found to name `within` can be compiled again, metered. A METERED program has
+/// no fused kernels (a pipeline, a map folded into a reduce, the parallel nested reduce):
+/// each native loop then runs one comprehension's elements, which it counts exactly as the
+/// bytecode does, and the JIT's poll points are where the walker takes its steps.
+pub(crate) fn compile_for(
+    program: &[Stmt],
+    types: Option<crate::types::TypeMap>,
+    metered: bool,
+) -> R<(Program, Option<crate::types::TypeMap>)> {
     let mut c = Compiler {
         // Seeded from `interp::SEEDED_CONSTANTS`, the ONE list, so the compiler
         // cannot know a different set of constants than the tree-walker does. When
@@ -540,6 +557,8 @@ pub fn compile_with_types(program: &[Stmt], types: Option<crate::types::TypeMap>
         fused_kernels: Vec::new(),
         scan_loops: Vec::new(),
         no_fuse: false,
+        metered,
+        within_lines: Vec::new(),
         body_depth: 0,
         jit_fns: std::rc::Rc::new(crate::jit::int_eligible_fns(program)),
         user_fns: std::rc::Rc::new(std::iter::once("<main>".to_string()).collect()),
@@ -632,7 +651,7 @@ pub fn compile_with_types(program: &[Stmt], types: Option<crate::types::TypeMap>
         .iter()
         .map(|n| memo_set.contains(n.as_str()))
         .collect();
-    Ok(Program {
+    let program = Program {
         funcs,
         func_names: c.func_names,
         builtins: c.builtins,
@@ -645,7 +664,9 @@ pub fn compile_with_types(program: &[Stmt], types: Option<crate::types::TypeMap>
         fused_kernels: c.fused_kernels,
         scan_loops: c.scan_loops,
         global_names: std::rc::Rc::new(c.globals),
-    })
+        within_lines: c.within_lines,
+    };
+    Ok((program, c.types))
 }
 
 
@@ -1799,9 +1820,36 @@ impl Compiler {
                             // work to call out for: one op, no frame, no argument vector,
                             // no allocation. Reached only here, where the name is the
                             // builtin — a user binding of it took an arm above.
-                            if name == "type_of" && args.len() == 1 {
-                                b.emit(Op::TypeOf, *line, *col);
-                                return Ok(());
+                            match name.as_str() {
+                                "type_of" if args.len() == 1 => {
+                                    b.emit(Op::TypeOf, *line, *col);
+                                    return Ok(());
+                                }
+                                // `within(limits, f)` (ADR 0074) is a guarded region like
+                                // `try`: `WithinBegin` checks the limits, opens the scope and
+                                // installs the handler, `f` is called with nothing, `WithinOk`
+                                // closes the scope with the ok-record, and an error `f` raises
+                                // (or this scope's limit) lands on `TryErr`.
+                                "within" if args.len() == 2 => {
+                                    self.within_lines.push(*line);
+                                    let jbegin = b.emit(Op::WithinBegin(0), *line, *col);
+                                    b.emit(
+                                        Op::CallValue(std::rc::Rc::new(CallValueData {
+                                            nargs: 0,
+                                            name: std::rc::Rc::new("within".to_string()),
+                                        })),
+                                        *line,
+                                        *col,
+                                    );
+                                    let jok = b.emit(Op::WithinOk(0), *line, *col);
+                                    let catch_ip = b.code.len() as u32;
+                                    b.emit(Op::TryErr, *line, *col);
+                                    let end_ip = b.code.len() as u32;
+                                    b.code[jbegin] = Op::WithinBegin(catch_ip);
+                                    b.code[jok] = Op::WithinOk(end_ip);
+                                    return Ok(());
+                                }
+                                _ => {}
                             }
                             let idx = self.builtin_idx(name);
                             b.emit(Op::CallBuiltin { idx, nargs: args.len() as u32 }, *line, *col);
@@ -2163,6 +2211,7 @@ impl Compiler {
                         .compile_comprehension_split(b, recv, name, args, Some(fidx), *line, *col);
                 }
                 if !self.no_fuse
+                    && !self.metered
                     && matches!(n, "map" | "filter" | "where" | "count_where" | "reduce" | "count")
                     && let Some(plan) = self.collect_fusion_chain(b, recv, n, args)
                 {

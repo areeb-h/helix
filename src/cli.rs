@@ -677,6 +677,8 @@ pub fn cli_jit_explain(args: &[String]) -> ExitCode {
                 &prog.search_kernels,
                 &prog.fused_kernels,
                 &prog.scan_loops,
+                None,
+                None,
             )
         };
         // Three states, kept apart so the report never blames a shape for something
@@ -1831,6 +1833,11 @@ fn resolve_script(path: &str) -> Result<std::path::PathBuf, String> {
 /// `helix run --watch <script> [args…]`: rerun the program whenever a file it loads changes
 /// and still checks, keeping an app's model and session (`devwatch`).
 pub fn run_watch(path: &str, argv: &[String]) -> ExitCode {
+    run_watch_with(path, &[], argv)
+}
+
+/// `run_watch`, with `helix run`'s limit flags for every run of the app.
+fn run_watch_with(path: &str, flags: &[String], argv: &[String]) -> ExitCode {
     let script = match resolve_script(path) {
         Ok(p) => p,
         Err(msg) => {
@@ -1859,7 +1866,7 @@ pub fn run_watch(path: &str, argv: &[String]) -> ExitCode {
             }
         })
     };
-    devwatch::run_watch(&script, argv, &check)
+    devwatch::run_watch(&script, flags, argv, &check)
 }
 
 /// `helix run <script> [args…]` — the script's own command line is `argv` (ADR 0037 D1).
@@ -2430,7 +2437,72 @@ fn replay_corpus(exe: &std::path::Path, app: &str, sessions: &[std::path::PathBu
     }
 }
 
+/// `helix run [--watch] [--timeout <dur>] [--steps <n>] [--count-steps] <script> [args…]`:
+/// the flags come before the script, whose own arguments follow it.
+pub fn run_command(args: &[String]) -> ExitCode {
+    let mut watch = false;
+    // The limit flags as given, to hand a `--watch` child unchanged.
+    let mut given: Vec<String> = Vec::new();
+    let mut req = crate::limits::Request::default();
+    let mut i = 0;
+    loop {
+        match args.get(i).map(String::as_str) {
+            Some("--watch") => {
+                watch = true;
+                i += 1;
+            }
+            Some("--count-steps") => {
+                req.count = true;
+                given.push(args[i].clone());
+                i += 1;
+            }
+            Some(flag @ ("--timeout" | "--steps")) => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: `{flag}` needs a value, e.g. `helix run {flag} {} main.helix`", if flag == "--steps" { "1000000" } else { "5s" });
+                    return ExitCode::from(2);
+                };
+                if flag == "--steps" {
+                    let Some(n) = crate::limits::parse_steps(v) else {
+                        eprintln!("error: `--steps {v}` is not a count of steps\nhelp: a whole number, e.g. `--steps 1000000` or `--steps 1_000_000`");
+                        return ExitCode::from(2);
+                    };
+                    req.steps = Some(n);
+                } else {
+                    let Some(d) = crate::limits::parse_duration(v) else {
+                        eprintln!("error: `--timeout {v}` is not a duration\nhelp: e.g. `--timeout 500ms`, `--timeout 5s`, `--timeout 2m`; a bare number is seconds");
+                        return ExitCode::from(2);
+                    };
+                    // The clock starts now: the run's whole wall time is what is limited.
+                    req.wire = Some(crate::limits::Wire::new(Some((std::time::Instant::now() + d, v.clone()))));
+                }
+                given.push(args[i].clone());
+                given.push(v.clone());
+                i += 2;
+            }
+            _ => break,
+        }
+    }
+    let Some(path) = args.get(i) else {
+        if watch {
+            eprintln!("error: `helix run --watch` needs a script path, e.g. `helix run --watch app.helix`");
+        } else {
+            eprintln!("error: `helix run` needs a script path, e.g. `helix run main.helix`");
+        }
+        return ExitCode::FAILURE;
+    };
+    let rest = &args[i + 1..];
+    if watch {
+        // Each restart of the app is a new run with the same limits.
+        return run_watch_with(path, &given, rest);
+    }
+    run_file_limited(path, rest, req.any().then_some(req))
+}
+
 pub fn run_file_with_args(path: &str, argv: &[String]) -> ExitCode {
+    run_file_limited(path, argv, None)
+}
+
+fn run_file_limited(path: &str, argv: &[String], limits: Option<crate::limits::Request>) -> ExitCode {
     let path = &match resolve_script(path) {
         Ok(p) => p.to_string_lossy().into_owned(),
         Err(msg) => {
@@ -2452,11 +2524,15 @@ pub fn run_file_with_args(path: &str, argv: &[String]) -> ExitCode {
     // front-end's AST recursion can't overflow before the depth guard fires.
     // `desktop::run_main` is `run_on_big_stack` that also keeps the main thread for a window, in
     // case the program asks for one (`open_window`, ADR 0055 Phase 4).
-    desktop::run_main(serve::eval_stack_size(), move || match run_file_capture_args(Entry::File(std::path::Path::new(path)), &argv, &tool) {
+    desktop::run_main(serve::eval_stack_size(), move || {
+        // Asked of the run on THIS thread, the one the program evaluates on.
+        crate::limits::request(limits);
+        match run_file_capture_args(Entry::File(std::path::Path::new(path)), &argv, &tool) {
         Ok(()) => ExitCode::SUCCESS,
         Err(rendered) => {
             eprint!("{}", rendered);
             ExitCode::FAILURE
+        }
         }
     })
 }

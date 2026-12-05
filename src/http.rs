@@ -5,6 +5,9 @@
 //! binary). HTTPS is preferred; an HTTP error status is returned as data (so a 404
 //! is a `status`, not a crash), while transport failures are Helix errors.
 
+#[cfg(feature = "http")]
+mod wait;
+
 /// A fetched response: `(status, body, response_headers)`. `get`/`post` ignore the headers
 /// (returning `(status, body)`); the general `request` returns all three.
 #[cfg(feature = "http")]
@@ -62,18 +65,22 @@ const MAX_RESPONSE_HEADERS: usize = 512;
 /// allowed (`QUERY`), and NO proxy. ureq 3 reads `HTTPS_PROXY`/`HTTP_PROXY` by default; ureq 2
 /// never did, so an environment variable could otherwise start routing a program's requests,
 /// credentials included, through a host it never named.
+///
+/// Its sockets wait on the calling thread, in slices when a stop or a deadline can end the
+/// evaluation meanwhile ([`wait`], ADR 0074).
 #[cfg(feature = "http")]
 fn new_agent(connect: std::time::Duration, per_read: Option<std::time::Duration>, redirects: u32) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(connect))
-        .timeout_per_read(per_read)
-        .max_redirects(redirects)
-        .max_redirects_will_error(true)
-        .http_status_as_error(false)
-        .allow_non_standard_methods(true)
-        .proxy(None)
-        .build()
-        .into()
+    wait::agent(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(connect))
+            .timeout_per_read(per_read)
+            .max_redirects(redirects)
+            .max_redirects_will_error(true)
+            .http_status_as_error(false)
+            .allow_non_standard_methods(true)
+            .proxy(None)
+            .build(),
+    )
 }
 
 /// The agent for a request with these limits: the shared pool unless the request

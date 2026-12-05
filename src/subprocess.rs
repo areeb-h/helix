@@ -69,14 +69,14 @@ pub fn run(args: &[Value], line: usize, col: usize) -> Result<Value, HelixError>
         }
     };
 
-    let out = std::process::Command::new(program.as_str())
-        .args(&argv)
+    let mut cmd = std::process::Command::new(program.as_str());
+    cmd.args(&argv)
         // The child must never inherit this process's stdin: a program that decides to
         // prompt would otherwise silently consume the Helix program's own input, or hang
         // forever in a pipeline with nothing to read.
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| {
+        .stdin(std::process::Stdio::null());
+    let out = (if crate::limits::interruptible() { output_within_limits(cmd)? } else { cmd.output() })
+    .map_err(|e| {
             err(format!("could not run `{program}`: {e}")).hint(
                 "check the program is installed and on PATH; `run` takes a program name, not a shell line."
                     .to_string(),
@@ -113,3 +113,154 @@ pub fn run(args: &[Value], line: usize, col: usize) -> Result<Value, HelixError>
             .hint("the child did not exit normally — it was terminated from outside.".to_string())),
     }
 }
+
+/// `Command::output` where a deadline or a host's stop can end the wait (ADR 0074): the child's
+/// output is read, and the child waited for, in slices between looks at the limits, and the
+/// child is killed when one trips, so it never outlives the evaluation that ran it. Both pipes
+/// are read as they fill, as `output` reads them, so a child that writes more than a pipe holds
+/// is never stuck: on Unix by this thread, between readiness waits; elsewhere on two threads.
+#[cfg(unix)]
+fn output_within_limits(mut cmd: std::process::Command) -> Result<std::io::Result<std::process::Output>, HelixError> {
+    let mut child = match cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => return Ok(Err(e)),
+    };
+    let read = drain(&mut child);
+    let (stdout, stderr) = match read {
+        Ok(Ok(both)) => both,
+        Ok(Err(e)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Err(e));
+        }
+        Err(limit) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(limit);
+        }
+    };
+    let waited = crate::limits::wait_for(|d| match child.try_wait() {
+        Ok(Some(status)) => Some(Ok(status)),
+        Ok(None) => {
+            std::thread::sleep(d.unwrap_or_default().min(std::time::Duration::from_millis(2)));
+            None
+        }
+        Err(e) => Some(Err(e)),
+    });
+    let status = match waited {
+        Ok(s) => s,
+        Err(limit) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(limit);
+        }
+    };
+    Ok(status.map(|status| std::process::Output { status, stdout, stderr }))
+}
+
+/// As on Unix, with the pipes read on two threads meanwhile.
+#[cfg(not(unix))]
+fn output_within_limits(mut cmd: std::process::Command) -> Result<std::io::Result<std::process::Output>, HelixError> {
+    use std::io::Read;
+    let mut child = match cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => return Ok(Err(e)),
+    };
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let waited = crate::limits::wait_for(|d| match child.try_wait() {
+        Ok(Some(status)) => Some(Ok(status)),
+        Ok(None) => {
+            std::thread::sleep(d.unwrap_or_default().min(std::time::Duration::from_millis(2)));
+            None
+        }
+        Err(e) => Some(Err(e)),
+    });
+    let status = match waited {
+        Ok(s) => s,
+        Err(limit) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(limit);
+        }
+    };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    Ok(status.map(|status| std::process::Output { status, stdout, stderr }))
+}
+
+/// A child's standard output and error, each read to its end.
+#[cfg(unix)]
+type Both = (Vec<u8>, Vec<u8>);
+
+/// The child's standard output and error, each to its end, read here as they fill.
+#[cfg(unix)]
+fn drain(child: &mut std::process::Child) -> Result<std::io::Result<Both>, HelixError> {
+    use rustix::event::{PollFd, PollFlags};
+    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+    let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+    let mut chunk = [0u8; 8192];
+    while out.is_some() || err.is_some() {
+        let (out_ready, err_ready) = crate::limits::wait_for(|d| {
+            // No slice: nothing can interrupt, and the wait is as long as the child takes.
+            let t = d.map(|d| rustix::event::Timespec { tv_sec: d.as_secs() as i64, tv_nsec: d.subsec_nanos() as rustix::event::Nsecs });
+            let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(2);
+            if let Some(p) = &out {
+                fds.push(PollFd::new(p, PollFlags::IN));
+            }
+            if let Some(p) = &err {
+                fds.push(PollFd::new(p, PollFlags::IN));
+            }
+            match rustix::event::poll(&mut fds, t.as_ref()) {
+                // An error of the wait itself: read both, and let the read say what it is.
+                Err(e) if e != rustix::io::Errno::INTR => Some((out.is_some(), err.is_some())),
+                Ok(n) if n > 0 => {
+                    let mut ready = fds.iter().map(|f| !f.revents().is_empty());
+                    let o = out.is_some() && ready.next().unwrap_or(false);
+                    let e = err.is_some() && ready.next().unwrap_or(false);
+                    Some((o, e))
+                }
+                _ => None,
+            }
+        })?;
+        if out_ready && let Some(p) = out.as_mut() {
+            match read_some(p, &mut out_buf, &mut chunk) {
+                Ok(true) => {}
+                Ok(false) => out = None,
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        if err_ready && let Some(p) = err.as_mut() {
+            match read_some(p, &mut err_buf, &mut chunk) {
+                Ok(true) => {}
+                Ok(false) => err = None,
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+    }
+    Ok(Ok((out_buf, err_buf)))
+}
+
+/// Read what `pipe` holds now into `buf`: `false` at its end.
+#[cfg(unix)]
+fn read_some(pipe: &mut impl std::io::Read, buf: &mut Vec<u8>, chunk: &mut [u8]) -> std::io::Result<bool> {
+    match pipe.read(chunk) {
+        Ok(0) => Ok(false),
+        Ok(n) => {
+            buf.extend_from_slice(&chunk[..n]);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+

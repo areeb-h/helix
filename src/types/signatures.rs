@@ -261,6 +261,54 @@ pub(super) fn builtin_type(name: &str, args: &[Type], line: usize, col: usize) -
             }
             Ok(Type::Unknown)
         }
+        // `within(limits, f)` (ADR 0074): `f` takes nothing, and the answer is `try`'s record.
+        "within" => {
+            if args.len() != 2 {
+                return Err(arity_err(name, 2, 2, args.len(), line, col));
+            }
+            match &args[0] {
+                Type::Record(fields) => {
+                    for (k, t) in fields {
+                        let ok = match k.as_str() {
+                            "ms" => compatible(t, &Type::Float),
+                            "steps" => compatible(t, &Type::Int),
+                            _ => false,
+                        };
+                        if !ok {
+                            return Err(HelixError::new(
+                                format!("`within`'s limits take `ms` (a number) and `steps` (an Int), not `{k}: {t}`"),
+                                line,
+                                col,
+                            )
+                            .hint("e.g. `within({ms: 50, steps: 100000}, () => work())`; either field may be left out"));
+                        }
+                    }
+                }
+                Type::AnyRecord | Type::Unknown => {}
+                other => return Err(type_err(name, "a record of limits, `{ms, steps}`", other, line, col)),
+            }
+            let value = match &args[1] {
+                Type::Function { required, ret, .. } => {
+                    if *required > 0 {
+                        return Err(HelixError::new(
+                            format!("`within` calls its function with no arguments, but this one needs {required}"),
+                            line,
+                            col,
+                        )
+                        .hint("wrap the call: `within({ms: 50}, () => work(x))`"));
+                    }
+                    (**ret).clone()
+                }
+                Type::Unknown => Type::Unknown,
+                other => return Err(type_err(name, "a function of no arguments", other, line, col)),
+            };
+            Ok(Type::Record(vec![
+                ("ok".to_string(), Type::Bool),
+                ("value".to_string(), value),
+                ("error".to_string(), Type::String),
+                ("help".to_string(), Type::String),
+            ]))
+        }
         "type_of" => {
             if args.len() != 1 {
                 return Err(arity_err(name, 1, 1, args.len(), line, col));

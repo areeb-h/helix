@@ -34,6 +34,13 @@ pub(super) fn a_listen(args: Vec<Value>, line: usize, col: usize) -> Result<Valu
     
 }
 
+/// A request's failure as the evaluation's error: the limit that ended the wait for it, when
+/// one did (ADR 0074), never the transport error that caused.
+#[cfg(feature = "http")]
+fn failed(e: String, line: usize, col: usize) -> HelixError {
+    crate::limits::or_limit(HelixError::new(e, line, col))
+}
+
 #[inline]
 pub(super) fn a_http_get(name: &str, args: Vec<Value>, line: usize, col: usize) -> Result<Value, HelixError> {
         arity(name, &args, 1, line, col)?;
@@ -42,7 +49,7 @@ pub(super) fn a_http_get(name: &str, args: Vec<Value>, line: usize, col: usize) 
                 #[cfg(feature = "http")]
                 {
                     let (status, body) =
-                        crate::http::get(url).map_err(|e| HelixError::new(e, line, col))?;
+                        crate::http::get(url).map_err(|e| failed(e, line, col))?;
                     // `{status, body}` — body is usually fed to `parse_json`.
                     Ok(Value::record(vec![
                         (Symbol::intern("status"), Value::Int(status)),
@@ -77,7 +84,7 @@ pub(super) fn a_http_post(name: &str, args: Vec<Value>, line: usize, col: usize)
                 #[cfg(feature = "http")]
                 {
                     let (status, resp) = crate::http::post(url, body, "application/json")
-                        .map_err(|e| HelixError::new(e, line, col))?;
+                        .map_err(|e| failed(e, line, col))?;
                     Ok(Value::record(vec![
                         (Symbol::intern("status"), Value::Int(status)),
                         (Symbol::intern("body"), Value::Str(Rc::new(resp))),
@@ -128,7 +135,7 @@ pub(super) fn a_http_request(name: &str, args: Vec<Value>, line: usize, col: usi
             });
             let (status, rbody, rhdrs, redirects) =
                 crate::http::request(&method, &url, &body, &hdrs, &limits, jar_ref)
-                    .map_err(|e| HelixError::new(e, line, col))?;
+                    .map_err(|e| failed(e, line, col))?;
             // A Headers value, not a Dict: lookup is case-insensitive (one
             // program sees `Content-Type` from HTTP/1.1 and `content-type`
             // from HTTP/2), wire order is kept, and a repeated name —
@@ -176,7 +183,7 @@ pub(super) fn a_http_stream(name: &str, args: Vec<Value>, line: usize, col: usiz
         {
             let (status, reader) =
                 crate::http::open_stream(&method, &url, &body, &hdrs, timeout_ms)
-                    .map_err(|e| HelixError::new(e, line, col))?;
+                    .map_err(|e| failed(e, line, col))?;
             Ok(Value::Net(Rc::new(crate::serve::NetHandle::HttpStream {
                 status,
                 reader: std::cell::RefCell::new(Some(std::io::BufReader::new(reader))),

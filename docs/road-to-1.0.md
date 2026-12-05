@@ -70,12 +70,15 @@ are today's.
 
 ### 1. Runtime control
 
-- **Interruption** (ADR 0074, branch `claude/budgets`): a
-  host's `App::stop` ends a running `update` or `view`; `helix run --timeout` and `--steps`;
-  `within(limits, f)` for one call; a limit is an error no `try` catches; blocking builtins wait in
-  slices and look. The stop is a trip wire on the call-depth check the engines already make, so
-  an evaluation with no limit pays nothing per call; the measured costs and the binary-size budget
-  are in the ADR.
+- **Interruption** *(done, ADR 0074, 2026-12-05)*: a host's `App::stop` ends a running `update`
+  or `view`; `helix run --timeout` and `--steps`; `within(limits, f)` for one call; a limit is
+  an error no `try` catches, on all three engines. Blocking builtins (requests, stream reads,
+  `run`, `sleep`, `read_int`) wait on the evaluation's thread in slices and look; `primes` and
+  `lll` look as they go; faer's matrix calls above 2²⁸ multiply-adds run on one reused worker.
+  The stop is a trip wire on the call-depth check the engines already make, so an evaluation
+  with no limit pays nothing per call; the measured costs and the binary-size budget (+172 KB on
+  the phone) are in the ADR. Left: per-event limits inside `ui.app`, and a stop for
+  `sqlite_query`, PostgreSQL statements, `python` and `polars` (plans in the ADR).
 - **Memory limits:** a per-runtime quota on the large allocators (strings, arrays, dicts, tensors,
   frames, files read, HTTP bodies); going over it is an error like the other limits, embedded and
   `helix run --memory`.
