@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""The performance gate (ADR 0079). Python standard library only.
+
+    bench/perf/run.py build   [--target-dir D] [--lto fat|thin]   # the measured binaries
+    bench/perf/run.py measure --bin-dir D --out R.json [--group G,...] [--jobs 4] [--arch x86_64]
+    bench/perf/run.py check   --results R.json [--baseline F] [--base-baseline F0] [--summary S.md]
+    bench/perf/run.py update  --results R.json --why "fix: ..." [--only metric,...]
+    bench/perf/run.py noise   --bin-dir D --runs 5 --out N.json  # run-to-run spread per metric
+
+Every gated number is an instruction count (callgrind `Ir`) or a DHAT allocation total, which
+are the same from run to run (bench/perf/README.md has the measured spread), and beside each
+is a correctness check: the hash of the frames an app sent, or of what a program printed. A
+number past its `fail` threshold in `bench/perf/baseline.tsv` fails `check`; so does a wrong
+check. The baseline file says why each number is what it is.
+"""
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "bench", "embed"))
+import run as E  # noqa: E402  (bench/embed/run.py: callgrind and DHAT helpers, the apps, the events)
+
+BASELINE = os.path.join(HERE, "baseline.tsv")
+PROFILE = os.path.join(HERE, "profile.toml")
+GENERAL = os.path.join(ROOT, "bench", "general")
+KERNELS = os.path.join(ROOT, "bench", "kernels")
+
+# The engines a program runs on, by the variables that choose them.
+ENGINES = {"jit": {}, "vm": {"HELIX_NOJIT": "1"}, "walker": {"HELIX_NOVM": "1"}}
+
+# bench/general: the programs and the five real ones from examples/ (bench/general/run.sh).
+GENERAL_PROGRAMS = [(n, GENERAL, ["run", f"{n}.helix"]) for n in
+                    ["records", "nested", "strings", "closures", "match", "dicts", "methods", "calls", "app"]] + [
+    ("gallery", ROOT, ["run", "examples/apps/gallery.helix", "--replay"]),
+    ("orbit", ROOT, ["run", "examples/apps/orbit.helix", "--replay"]),
+    ("freezer_model", os.path.join(ROOT, "examples/rules"), ["run", "freezer_model_test.helix"]),
+    ("updates_model", os.path.join(ROOT, "examples/rules"), ["run", "updates_model_test.helix"]),
+    ("lockout_model", os.path.join(ROOT, "examples/rules"), ["run", "lockout_model_test.helix"]),
+]
+
+# bench/kernels at an N that takes about a second under callgrind on the slowest engine. The
+# kernel reads N from stdin, as bench/kernels/run.sh gives it.
+KERNEL_N = {
+    "k1_dot": 200000, "k2_mandelbrot": 60, "k3_basel": 200000, "k4_allpairs": 300,
+    "k5_montecarlo": 200000, "k6_sieve": 1000000, "k7_wordcount": 20000, "k8_matmul": 48,
+    "k9_matmul_naive": 24,
+}
+
+# Valgrind hides AVX-512, so every runner takes the AVX2 paths; these pin what glibc derives
+# from the cache sizes a CPU reports (where `memcpy` switches to `rep movsb` or to non-temporal
+# stores), which would otherwise differ between runners.
+GLIBC_TUNABLES = ("glibc.cpu.x86_rep_movsb_threshold=8192:glibc.cpu.x86_rep_stosb_threshold=2048:"
+                  "glibc.cpu.x86_non_temporal_threshold=0x300000")
+
+
+def env_with(extra=None):
+    env = dict(os.environ)
+    env["GLIBC_TUNABLES"] = GLIBC_TUNABLES
+    for k in ["HELIX_NOJIT", "HELIX_NOVM", "HELIX_CAP", "HELIX_RECORD", "HELIX_REPLAY"]:
+        env.pop(k, None)
+    env.update(extra or {})
+    return env
+
+
+def sha(data):
+    return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()[:16]
+
+
+# --- Building. -------------------------------------------------------------------------------
+
+
+def cmd_build(a):
+    """The hosts and `helix` in one cargo invocation (one library build), with the release
+    profile's code layout: one codegen unit and LTO (bench/perf/profile.toml)."""
+    t = time.time()
+    cfg = PROFILE
+    if a.lto != "fat":
+        cfg = os.path.join(tempfile.mkdtemp(), "profile.toml")
+        with open(PROFILE) as src, open(cfg, "w") as dst:
+            dst.write(re.sub(r'^lto = .*$', f'lto = "{a.lto}"', src.read(), flags=re.M))
+    cmd = ["cargo", "--config", cfg, "build", "--profile", "perfgate", "--manifest-path",
+           os.path.join(E.HOST, "Cargo.toml"), "-p", "helix-embed-bench", "-p", "helix",
+           "--bin", "embed-bench", "--bin", "embed-bench-sysalloc", "--bin", "helix",
+           "--target-dir", a.target_dir]
+    p = subprocess.run(cmd, env=dict(os.environ, CARGO_INCREMENTAL="0"))
+    if p.returncode != 0:
+        sys.exit("error: the build failed")
+    print(f"build: {time.time() - t:.0f} s ({a.lto} LTO, one codegen unit)")
+    for b in ["embed-bench", "embed-bench-sysalloc", "helix"]:
+        print(b, os.path.getsize(os.path.join(a.target_dir, "perfgate", b)))
+
+
+# --- Measuring. ------------------------------------------------------------------------------
+
+
+class Ctx:
+    def __init__(self, bin_dir, work):
+        self.bin_dir = bin_dir
+        self.out = work  # bench/embed's helpers write here (the notimer stopwatch)
+
+    def bin(self, name):
+        p = os.path.join(self.bin_dir, name)
+        if not os.path.exists(p):
+            sys.exit(f"error: {p} is not built (bench/perf/run.py build)")
+        return p
+
+
+def callgrind(cmd, points, workdir, label, env=None, cwd=None, stdin=None):
+    """Like bench/embed's run_callgrind, with an environment, a directory and stdin."""
+    os.makedirs(workdir, exist_ok=True)
+    base = os.path.join(workdir, f"cg.{label}")
+    vg = ["valgrind", "--tool=callgrind", f"--callgrind-out-file={base}", "--compress-strings=no"]
+    vg += [f"--dump-{k}={fn}" for k, fn in points]
+    p = subprocess.run(vg + cmd, capture_output=True, env=env or env_with(), cwd=cwd, input=stdin)
+    if p.returncode != 0:
+        sys.stderr.write(p.stderr.decode(errors="replace")[-3000:])
+        raise RuntimeError(f"callgrind run failed: {label}")
+    dumps = [E.read_dump(os.path.join(workdir, f)) for f in os.listdir(workdir) if f.startswith(f"cg.{label}")]
+    dumps.sort(key=lambda d: d["part"])
+    return dumps, p.stdout
+
+
+def frames_digest(path, normalise_digits):
+    """The hash of the frames an app sent. A clock's and a stopwatch's frames carry the time,
+    so their digits are compared as `#`: the structure and every other byte still count."""
+    data = open(path, "rb").read()
+    if normalise_digits:
+        data = re.sub(rb"[0-9]", b"#", data)
+    return sha(data)
+
+
+TIME_APPS = {"stopwatch", "clock"}
+
+
+def m_startup(c, app):
+    work = os.path.join(c.out, f"startup-{app}")
+    exe = c.bin("embed-bench")
+    dumps, _ = callgrind([exe, E.APPS[app], "--exit-at-first-frame"], [("before", E.START), ("before", E.FRAME)], work, "s")
+    ir = E.start_totals(dumps)[0]
+    # The first frame, from a run outside valgrind (an exit at the first frame writes none).
+    f = os.path.join(work, "frames.jsonl")
+    t = time.time()
+    subprocess.run([exe, E.APPS[app], "--frames-out", f], capture_output=True, env=env_with(), check=True)
+    first = open(f, "rb").read().split(b"\n", 1)[0]
+    if app in TIME_APPS:
+        first = re.sub(rb"[0-9]", b"#", first)
+    return {f"startup/{app}": {"value": ir, "check": sha(first), "wall_ms": round((time.time() - t) * 1000, 1)}}
+
+
+def m_events(c, app):
+    work = os.path.join(c.out, f"events-{app}")
+    os.makedirs(work, exist_ok=True)
+    exe = c.bin("embed-bench")
+    evs = E.events_of(app)
+    msgs = [json.loads(e)["msg"] + ("" if json.loads(e).get("value") in (None, "") else ":" + str(json.loads(e)["value"])) for e in evs]
+    f = os.path.join(work, "frames.jsonl")
+    class A: pass
+    a = A(); a.out = work
+    dumps, _ = callgrind([exe, E.event_app(a, app), "--events", E.EVENTS[app], "--cycles", "4", "--settle-ms", "300", "--frames-out", f], E.EVENT_POINTS, work, "e")
+    cl = E.classify_event_dumps(dumps, msgs)
+    check = frames_digest(f, app in TIME_APPS)
+    out = {}
+    per = {}
+    for e in cl["events"]:
+        if e["cycle"] > 0:
+            per.setdefault(e["msg"], []).append(e["send"])
+    for m, xs in per.items():
+        out[f"events/{app}/{m}"] = {"value": int(statistics.median(xs)), "check": check}
+    stop = [v["ir"] for k, v in cl["other"].items() if k.endswith("-> Program termination")]
+    if stop:
+        out[f"stop/{app}"] = {"value": stop[0], "check": "exit:stopped"}
+    return out
+
+
+def m_idle(c, app):
+    """An idle app's wake-ups and what one costs: the loop's rounds over 8 s, from dumps at each
+    entry to its wait. The stopwatch (no timer) must not wake; the clock wakes once a second."""
+    work = os.path.join(c.out, f"idle-{app}")
+    dumps, out = callgrind([c.bin("embed-bench"), E.APPS[app], "--idle", "8"], E.EVENT_POINTS, work, "i")
+    rounds, prev = [], None
+    for d in dumps:
+        t = E.short_trigger(d["trigger"])
+        if prev in ("before Link>::wait", "before FRAME") and t in ("before Link>::wait", "before FRAME"):
+            rounds.append((t, d["ir"]))
+        prev = t
+    merged, acc = [], 0
+    for t, ir in rounds:
+        acc += ir
+        if t == "before Link>::wait":
+            merged.append(acc)
+            acc = 0
+    merged = merged[1:]  # the first is the first frame's
+    if app == "stopwatch":
+        return {"idle/stopwatch/wakeups": {"value": len(merged), "check": "exact"}}
+    ok = 6 <= len(merged) <= 10
+    return {"idle/clock/round": {"value": int(statistics.median(merged)) if merged else 0,
+                                 "check": f"rounds:{'ok' if ok else len(merged)}"}}
+
+
+def m_memory(c, app):
+    work = os.path.join(c.out, f"memory-{app}")
+    os.makedirs(work, exist_ok=True)
+    class A: pass
+    a = A(); a.out = work
+    exe = c.bin("embed-bench-sysalloc")
+    s = E.dhat(a, [exe, E.event_app(a, app), "--exit-at-first-frame"], f"{app}-start")
+    n = len(E.events_of(app))
+    cycles = max(1, 100 // n)
+    f = os.path.join(work, "frames.jsonl")
+    e = E.dhat(a, [exe, E.event_app(a, app), "--events", E.EVENTS[app], "--cycles", str(cycles), "--frames-out", f], f"{app}-events")
+    check = frames_digest(f, app in TIME_APPS)
+    k = cycles * n
+    return {
+        f"memory/{app}/start-bytes": {"value": s["total_bytes"], "check": check},
+        f"memory/{app}/start-blocks": {"value": s["total_blocks"], "check": check},
+        f"memory/{app}/start-peak": {"value": s["peak_bytes"], "check": check},
+        f"memory/{app}/event-bytes": {"value": round((e["total_bytes"] - s["total_bytes"]) / k), "check": check},
+        f"memory/{app}/event-blocks": {"value": round((e["total_blocks"] - s["total_blocks"]) / k, 1), "check": check},
+        f"memory/{app}/events-peak": {"value": e["peak_bytes"], "check": check},
+    }
+
+
+def m_program(c, group, name, cwd, args, engine, stdin=None):
+    work = os.path.join(c.out, f"{group}-{name}-{engine}")
+    dumps, stdout = callgrind([c.bin("helix")] + args, [], work, "p", env=env_with(ENGINES[engine]), cwd=cwd, stdin=stdin)
+    for f in os.listdir(work):
+        os.remove(os.path.join(work, f))
+    return {f"{group}/{name}/{engine}": {"value": sum(d["ir"] for d in dumps), "check": sha(stdout)}}
+
+
+def tasks(groups, arch):
+    t = []
+    if "startup" in groups:
+        t += [(m_startup, (app,)) for app in ["stopwatch", "clock", "gallery"]]
+    if "events" in groups:
+        t += [(m_events, (app,)) for app in ["stopwatch", "gallery"]]
+    if "idle" in groups:
+        t += [(m_idle, (app,)) for app in ["stopwatch", "clock"]]
+    if "memory" in groups:
+        t += [(m_memory, (app,)) for app in ["stopwatch", "gallery"]]
+    if "vm" in groups:
+        t += [(m_program, ("vm", n, cwd, args, eng)) for n, cwd, args in GENERAL_PROGRAMS for eng in ENGINES]
+    if "kernels" in groups:
+        t += [(m_program, ("kernel", k, KERNELS, ["run", f"{k}.helix"], eng, f"{n}\n".encode()))
+              for k, n in KERNEL_N.items() for eng in ENGINES]
+    return t
+
+
+def fingerprint():
+    info = {"machine": platform.machine()}
+    try:
+        cpu = open("/proc/cpuinfo").read()
+        for key in ["vendor_id", "model name", "cpu family", "model", "CPU implementer", "CPU part"]:
+            m = re.search(rf"^{key}\s*:\s*(.*)$", cpu, re.M)
+            if m:
+                info[key] = m.group(1).strip()
+    except OSError:
+        pass
+    v = subprocess.run(["valgrind", "--version"], capture_output=True, text=True).stdout.strip()
+    info["valgrind"] = v
+    return info
+
+
+def measure(bin_dir, groups, jobs, arch):
+    c = Ctx(bin_dir, tempfile.mkdtemp(prefix="perfgate-"))
+    results, t0 = {}, time.time()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = {pool.submit(fn, c, *args): (fn.__name__, args) for fn, args in tasks(groups, arch)}
+        for fut in concurrent.futures.as_completed(futs):
+            name, args = futs[fut]
+            t = time.time()
+            r = fut.result()
+            results.update(r)
+            print(f"  {name}{args[:2]}: {', '.join(f'{k}={v['value']:,}' for k, v in r.items())}", flush=True)
+    prefix = "" if arch == "x86_64" else f"{arch}/"
+    return {"fingerprint": fingerprint(), "seconds": round(time.time() - t0),
+            "metrics": {prefix + k: v for k, v in sorted(results.items())}}
+
+
+def cmd_measure(a):
+    groups = a.group.split(",")
+    res = measure(a.bin_dir, groups, a.jobs, a.arch)
+    json.dump(res, open(a.out, "w"), indent=1)
+    print(f"measure: {len(res['metrics'])} numbers in {res['seconds']} s -> {a.out}")
+
+
+def cmd_noise(a):
+    """The run-to-run spread of every number: `--runs` full measurements, one after another."""
+    runs = [measure(a.bin_dir, a.group.split(","), a.jobs, a.arch) for _ in range(a.runs)]
+    out = {}
+    for k in runs[0]["metrics"]:
+        xs = [r["metrics"][k]["value"] for r in runs if k in r["metrics"]]
+        checks = {r["metrics"][k]["check"] for r in runs if k in r["metrics"]}
+        med = statistics.median(xs)
+        out[k] = {"values": xs, "median": med, "spread_pct": 100.0 * (max(xs) - min(xs)) / med if med else 0.0,
+                  "checks_agree": len(checks) == 1}
+    json.dump({"runs": a.runs, "metrics": out, "fingerprint": runs[0]["fingerprint"]}, open(a.out, "w"), indent=1)
+    for k, v in out.items():
+        print(f"{k:48} {v['median']:>16,.1f}  spread {v['spread_pct']:.4f}%  checks {'agree' if v['checks_agree'] else 'DIFFER'}")
+
+
+# --- The baseline. ---------------------------------------------------------------------------
+
+# A line: metric, value, noise (the measured run-to-run spread, %), fail (%), check, why. A
+# `why` names its kind: `new:` (a number first measured), `faster:` (it went down), `fix:` (a
+# correctness or security fix that costs), or `untouched:` (the same-runner A/B shows the
+# movement comes from code the commit did not change). Nothing else lets a number go up.
+FIELDS = ["metric", "value", "noise", "fail", "check", "why"]
+KINDS_UP = ("fix:", "untouched:")
+
+
+def read_baseline(path):
+    out = {}
+    if not path or not os.path.exists(path):
+        return out
+    for line in open(path):
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) != len(FIELDS):
+            sys.exit(f"error: {path}: a line has {len(parts)} fields, not {len(FIELDS)}: {line!r}")
+        r = dict(zip(FIELDS, parts))
+        r["value"], r["noise"], r["fail"] = float(r["value"]), float(r["noise"]), float(r["fail"])
+        out[r["metric"]] = r
+    return out
+
+
+HEADER = """# The performance gate's baseline (ADR 0079; bench/perf/README.md). Tab-separated:
+# metric, value, noise (run-to-run spread, %), fail (%: 3x the group's noise, at least 0.05),
+# check (hash of the frames or the output), why. A number may go up only with a `why` of kind
+# `fix:` (a correctness or security fix) or `untouched:` (shown by the same-runner A/B to come
+# from code the commit did not change); down with `faster:`; a new one is `new:`.
+"""
+
+
+def write_baseline(path, rows):
+    with open(path, "w") as fh:
+        fh.write(HEADER)
+        for k in sorted(rows):
+            r = rows[k]
+            v = r["value"]
+            vs = str(int(v)) if float(v).is_integer() else f"{v:.1f}"
+            fh.write("\t".join([k, vs, f"{r['noise']:.4f}", f"{r['fail']:.3f}", r["check"], r["why"]]) + "\n")
+
+
+def cmd_check(a):
+    res = json.load(open(a.results))
+    base = read_baseline(a.baseline)
+    old = read_baseline(a.base_baseline) if a.base_baseline else {}
+    lines, fails, reports, accepted = [], [], [], []
+    measured = res["metrics"]
+    for k, m in sorted(measured.items()):
+        b = base.get(k)
+        if not b:
+            fails.append(f"{k}: measured {m['value']:,} but not in the baseline (add it with `update --why \"new: ...\"`)")
+            continue
+        d = 100.0 * (m["value"] - b["value"]) / b["value"] if b["value"] else (0.0 if m["value"] == 0 else 100.0)
+        status = "ok"
+        if b["check"] != "exact" and m["check"] != b["check"]:
+            status = "WRONG"
+            fails.append(f"{k}: the correctness check differs ({m['check']} != {b['check']}): it computes something else")
+        elif b["check"] == "exact" and m["value"] != b["value"]:
+            status = "FAIL"
+            fails.append(f"{k}: {m['value']:,} where it must be exactly {b['value']:,}")
+        elif abs(d) > b["fail"]:
+            status = "FAIL"
+            fails.append(f"{k}: {b['value']:,.0f} -> {m['value']:,} ({d:+.3f}%, fail at ±{b['fail']}%)"
+                         + (": faster, so lower the baseline (`update --why \"faster: ...\"`)" if d < 0 else ""))
+        elif abs(d) > b["noise"] and b["noise"] > 0:
+            status = "report"
+            reports.append(f"{k}: {d:+.3f}% (noise {b['noise']}%)")
+        lines.append(f"| `{k}` | {b['value']:,.0f} | {m['value']:,} | {d:+.3f}% | ±{b['fail']}% | {status} |")
+    arch_of = lambda k: k.split("/")[0] if k.startswith("aarch64/") else ""
+    group_of = lambda k: k.split("/")[1] if k.startswith("aarch64/") else k.split("/")[0]
+    here = {(arch_of(k), group_of(k)) for k in measured}
+    for k in base:
+        if k not in measured and (arch_of(k), group_of(k)) in here:
+            fails.append(f"{k}: in the baseline but not measured")
+    # Every line the commit changed: its kind, and that the change has a reason of its own.
+    for k, b in base.items():
+        if (arch_of(k), group_of(k)) not in here:
+            continue
+        o = old.get(k)
+        if o and o["value"] == b["value"] and o["check"] == b["check"]:
+            continue
+        why = b["why"]
+        if not o:
+            ok = why.startswith(("new:",) + KINDS_UP)
+        elif why == o["why"]:
+            ok = False
+        elif b["value"] > o["value"]:
+            ok = why.startswith(KINDS_UP)
+        elif b["value"] < o["value"]:
+            ok = why.startswith(("faster:",) + KINDS_UP)
+        else:
+            ok = why.startswith(KINDS_UP)
+        if not ok:
+            fails.append(f"{k}: the baseline changed ({o['value'] if o else 'new'} -> {b['value']:,.0f}) without an accepted `why`: {why!r}")
+        else:
+            accepted.append(f"`{k}`: {o['value'] if o else 'new'} → {b['value']:,.0f}: {why}")
+    out = [f"## Performance gate ({len(measured)} numbers, {res.get('seconds', '?')} s)", ""]
+    fp = res.get("fingerprint", {})
+    out.append("Runner: " + ", ".join(f"{k} {v}" for k, v in fp.items()))
+    out.append("")
+    if fails:
+        out += ["### Failed", ""] + [f"- {f}" for f in fails] + [""]
+    if accepted:
+        out += ["### Baseline changes accepted in this commit", ""] + [f"- {x}" for x in accepted] + [""]
+    if reports:
+        out += ["### Above the noise, within the threshold", ""] + [f"- {r}" for r in reports] + [""]
+    out += ["| metric | baseline | measured | change | fail at | |", "|---|--:|--:|--:|--:|---|"] + lines
+    text = "\n".join(out) + "\n"
+    if a.summary:
+        with open(a.summary, "a") as fh:
+            fh.write(text)
+    print(text)
+    for f in fails:
+        print(f"::error title=performance gate::{f}")
+    for r in reports:
+        print(f"::warning title=performance gate::{r}")
+    for x in accepted:
+        print(f"::notice title=performance baseline changed::{x}")
+    sys.exit(1 if fails else 0)
+
+
+def cmd_update(a):
+    res = json.load(open(a.results))
+    rows = read_baseline(a.baseline)
+    noise = json.load(open(a.noise))["metrics"] if a.noise else {}
+    only = set(a.only.split(",")) if a.only else None
+    changed = 0
+    for k, m in res["metrics"].items():
+        if only and k not in only and not any(k.startswith(o.rstrip("*")) for o in only if o.endswith("*")):
+            continue
+        r = rows.get(k)
+        n = noise.get(k, {}).get("spread_pct")
+        if r and r["value"] == m["value"] and r["check"] == m["check"] and n is None:
+            continue
+        nz = n if n is not None else (r["noise"] if r else 0.0)
+        rows[k] = {"metric": k, "value": m["value"], "noise": nz,
+                   "fail": max(3 * group_noise(k, noise, rows, nz), 0.05) if m["check"] != "exact" else 0.0,
+                   "check": "exact" if k.endswith("/wakeups") else m["check"], "why": a.why}
+        changed += 1
+    write_baseline(a.baseline, rows)
+    print(f"update: {changed} line(s) written to {a.baseline}")
+
+
+def group_noise(k, noise, rows, own):
+    """A number fails at 3x its group's spread (startup, events/<app>, ...), so one quiet run of
+    a noisy group cannot set a threshold below what that group does."""
+    g = "/".join(k.split("/")[:2]) if k.split("/")[0] in ("events", "aarch64") else k.split("/")[0]
+    xs = [v["spread_pct"] for kk, v in noise.items() if kk.startswith(g)] or [r["noise"] for kk, r in rows.items() if kk.startswith(g)]
+    return max(xs + [own])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["build", "measure", "check", "update", "noise"])
+    ap.add_argument("--target-dir", default=os.path.join(ROOT, "target", "perfgate"))
+    ap.add_argument("--lto", default="fat", choices=["fat", "thin"])
+    ap.add_argument("--bin-dir", default=os.path.join(ROOT, "target", "perfgate", "perfgate"))
+    ap.add_argument("--out", default="perf.json")
+    ap.add_argument("--group", default="startup,events,idle,memory,vm,kernels")
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--arch", default=platform.machine())
+    ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--results")
+    ap.add_argument("--baseline", default=BASELINE)
+    ap.add_argument("--base-baseline", default=None)
+    ap.add_argument("--summary", default=os.environ.get("GITHUB_STEP_SUMMARY"))
+    ap.add_argument("--why")
+    ap.add_argument("--only")
+    ap.add_argument("--noise")
+    a = ap.parse_args()
+    if a.command == "update" and not (a.why and re.match(r"^(new|faster|fix|untouched):\s*\S", a.why)):
+        sys.exit("error: --why needs a kind and a reason: `new: …`, `faster: …`, `fix: …` or `untouched: …`")
+    {"build": cmd_build, "measure": cmd_measure, "check": cmd_check, "update": cmd_update, "noise": cmd_noise}[a.command](a)
+
+
+if __name__ == "__main__":
+    main()

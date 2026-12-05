@@ -1,0 +1,81 @@
+name: perf
+
+# The performance gate (ADR 0079): instruction counts and allocation totals for start-up,
+# events, stop, idle, memory, VM-heavy code and kernels, each beside a correctness check, held
+# to bench/perf/baseline.tsv. A number past its threshold fails the job unless the commit
+# changes its baseline line with an accepted reason; every accepted reason is listed in the
+# job summary. x86-64 measures everything; arm64 (what phones are) the embedded app.
+
+on:
+  push:
+    # claude/perf-gates: while the gate is being built (noise runs); removed before it lands.
+    branches: [main, claude/perf-gates]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check (the gate), or noise (measure every number N times)"
+        default: check
+      runs:
+        description: "noise: how many runs"
+        default: "3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  MODE: ${{ github.event.inputs.mode || (github.ref == 'refs/heads/claude/perf-gates' && 'noise' || 'check') }}
+  RUNS: ${{ github.event.inputs.runs || '3' }}
+
+jobs:
+  perf:
+    name: performance gate (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "x86-64", os: ubuntu-latest, groups: "startup,events,idle,memory,vm,kernels" }
+          - { name: "arm64", os: ubuntu-24.04-arm, groups: "startup,events,idle" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install Rust (the version in rust-toolchain.toml) and valgrind
+        run: |
+          rustup toolchain install
+          sudo apt-get update && sudo apt-get install -y valgrind
+          valgrind --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: helix-perf-${{ matrix.os }}
+          workspaces: "bench/embed/host -> ../../../target/perfgate"
+      - name: Build (the release profile's layout, symbols kept)
+        run: python3 bench/perf/run.py build --target-dir target/perfgate
+      - name: Measure
+        if: env.MODE != 'noise'
+        run: python3 bench/perf/run.py measure --bin-dir target/perfgate/perfgate --group ${{ matrix.groups }} --out perf.json
+      - name: The baseline this commit started from
+        if: env.MODE != 'noise'
+        run: |
+          base=$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD)
+          git show "$base:bench/perf/baseline.tsv" > base-baseline.tsv 2>/dev/null || : > base-baseline.tsv
+      - name: Check against bench/perf/baseline.tsv
+        if: env.MODE != 'noise'
+        run: python3 bench/perf/run.py check --results perf.json --base-baseline base-baseline.tsv
+      - name: Noise (every number, several runs)
+        if: env.MODE == 'noise'
+        run: python3 bench/perf/run.py noise --bin-dir target/perfgate/perfgate --group ${{ matrix.groups }} --runs $RUNS --out perf.json
+      - name: Keep the numbers
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-${{ matrix.name }}
+          path: perf.json
+          if-no-files-found: ignore
