@@ -37,7 +37,7 @@ measures every change, on the code as it ships, finely enough to see a 0.1% star
 | `memory` | DHAT, system-allocator host: the start, and the start + ~100 events | total bytes, total blocks, peak bytes; per event bytes and blocks | the first frames' hash |
 | `vm` | `bench/general`'s 9 programs and 5 from `examples/`, on the JIT, the VM and the tree-walker | instructions per program per engine | sha-256 of stdout |
 | `kernels` | `bench/kernels` k1–k9 at a reduced N (stdin), three engines | instructions per kernel per engine | sha-256 of stdout |
-| `parallel` | the JIT's parallel path: k1 and k4 at 10× N, four threads | instructions over all threads | sha-256 of stdout |
+| `parallel` | the JIT's parallel path: k1 (10× the work) and k4 (100×), four threads | instructions over all threads | sha-256 of stdout |
 
 A wrong check fails the job whatever the numbers say: a benchmark that computes something else
 measures nothing. Wall time is never gated: shared runners vary by tens of percent.
@@ -95,10 +95,10 @@ GitHub's runners are not one CPU. **AVX-512** is hidden by valgrind, so code tha
 it takes the AVX2 paths everywhere. **glibc's copy thresholds**, derived from the cache sizes a
 CPU reports, are pinned with `GLIBC_TUNABLES`. **mimalloc's purging**, which happens after a
 delay in wall time (so how much of it a run did depended on valgrind's speed: `stop` moved
-0.5%), is turned off with `MIMALLOC_PURGE_DELAY=-1`. **The cache sizes** faer's GEMM reads from `/sys`
-are bound to one fixed set in CI. **Worker threads**: the programs and kernels run on one
-(`HELIX_THREADS=1`), since rayon's split points depend on stealing; the parallel path has its
-own group. The runner's CPU and the cache sizes it reports are printed with every run.
+0.5%), is turned off with `MIMALLOC_PURGE_DELAY=-1`. **The cache sizes** faer's GEMM reads
+from `/sys` are bound to one fixed set in CI. **Worker threads**: the programs and kernels run
+on one (`HELIX_THREADS=1`), since rayon's split points depend on stealing; the parallel path
+has its own group. The runner's CPU and the cache sizes it reports are printed with every run.
 
 ### D5. Thresholds from the measured noise
 
@@ -183,19 +183,21 @@ is inlined). That is the evidence an `untouched:` claim must name.
 The A/B's three head rounds also settle a crossing: the number fails if the median of its four
 measurements on that runner (the gate's and the three) is past its threshold (`run.py
 verdict`). A cost in the code is in every round. A single outlying measurement is not, and was
-seen once: an arm64 stopwatch event 0.117% under its baseline in the gate's measurement, after
-six noise runs that were all exactly on it, and exactly on it again in the three A/B rounds that
-followed. Any other failure (a check, a missing number, a baseline line) fails at once.
+seen twice in about 30 jobs: the arm64 stopwatch's lap 0.117% (510 instructions) under its
+baseline in the gate's measurement, after six noise runs that were all exactly on it, and exactly
+on it again in the three A/B rounds that followed; and once the x86-64 gallery's start, +0.063%
+in the gate and +0.030% in all three rounds. `verdict` passes both, with a warning. Any other
+failure (a check, a missing number, a baseline line) fails at once.
 
 ### D8. arm64
 
 valgrind 3.22 on `ubuntu-24.04-arm` works: start-up, events, stop and idle are measured as on
 x86-64, with D3's wrapped markers, and are as stable or more (start-up ≤ 0.016%, events
 ≤ 0.010%, the clock's round 0.003%). The stopwatch starts in 130.9 M instructions there (141.9 M
-on x86-64), the gallery in 398.3 M (412.4 M). A measurement takes 3–4 minutes (x86-64, with every group: 2.5–3.5).
-The VM-heavy programs and kernels are not measured on arm64: the same code, and the JIT's arm64
-back end is exercised by the `JIT on macOS arm64` CI job; they could be added at about 8 more
-minutes per run.
+on x86-64), the gallery in 398.3 M (412.4 M). A measurement takes 3–4 minutes (x86-64, with
+every group: 2.5–3.5). The VM-heavy programs and kernels are not measured on arm64: the same
+code, and the JIT's arm64 back end is exercised by the `JIT on macOS arm64` CI job; they could
+be added at about 8 more minutes per run.
 
 ### D9. The job
 
@@ -208,12 +210,18 @@ callgrinds at a time), check, and when something crossed, the A/B and the verdic
 | build, hosts and helix at once (dependencies cached) | 187–238 s | 128–206 s |
 | measure | 158–164 s (97 numbers) | 231–232 s (14 numbers) |
 | whole job, nothing crossing | 407–476 s | 391–467 s |
-| whole job, with an A/B (a second, uncached build and 3×2 rounds) | 1051–1235 s | 1088–1336 s |
+| whole job, with an A/B (a second, uncached build and 3×2 rounds) | 1051–1395 s | 982–2454 s |
 
 A green run costs about 7–8 minutes per architecture, in parallel, under CI's longest jobs
-(15 minutes); a crossing about 20. The first green runs: [47529713154](https://github.com/areeb-h/helix/actions/runs/47529713154)
-(the baseline's commit) and [47532491701](https://github.com/areeb-h/helix/actions/runs/47532491701)
-(the commit the demonstrations sit on).
+(15 minutes); a crossing 17–23 minutes, and up to 41 on arm64 on a branch with no cache yet
+(GitHub's caches are per branch, read from the default branch too; the job's limit is 60).
+Green runs: [47529713154][g1] (the baseline's commit,
+`008ad24`), [47532491701][g2] (`5191054`, under the demonstrations) and [47536199049][g3]
+(`307c2d4`, with `verdict`: x86-64 383 s, arm64 349 s).
+
+[g1]: https://github.com/areeb-h/helix/actions/runs/47529713154
+[g2]: https://github.com/areeb-h/helix/actions/runs/47532491701
+[g3]: https://github.com/areeb-h/helix/actions/runs/47536199049
 
 ### D10. Shown to work
 
@@ -229,8 +237,15 @@ dispatched with that commit as the base. The start-up plant is a loop at the top
 | 0.03% | passes, **reported**: stopwatch +0.028%, clock +0.037% | **fails**: +0.051%, +0.050% (the loop costs more there), and the outlier of D7 | [47532523792](https://github.com/areeb-h/helix/actions/runs/47532523792) |
 | every frame one byte longer | **fails** the check: every start-up, event and memory number; the clock's round +0.203% | **fails** the check: every start-up and event number; the round +0.183% | [47532525867](https://github.com/areeb-h/helix/actions/runs/47532525867) |
 
-These ran before `verdict` existed (each crossing then failed at once); the 0.1% plant run again
-on the final commit is [⟨⟩](⟨⟩).
+These ran before `verdict` existed (each crossing then failed at once). Run again on the final
+commit (`307c2d4`), with `verdict`: the 0.1% plant [47536208075][d1] **fails** on both (median of
+four: x86-64 stopwatch +0.102%, clock +0.104%; arm64 +0.155%, +0.166%), passing as outliers the
+x86-64 gallery's +0.063% and the arm64 lap's −0.117% of D7; the 0.03% plant
+[47536210130][d2] passes on x86-64 with warnings (+0.031%, +0.047%) and **fails** on arm64 (the
+clock's median of four +0.057%).
+
+[d1]: https://github.com/areeb-h/helix/actions/runs/47536208075
+[d2]: https://github.com/areeb-h/helix/actions/runs/47536210130
 
 ## Consequences
 
