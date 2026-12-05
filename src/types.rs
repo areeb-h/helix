@@ -18,7 +18,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::ast::{BinOp, Expr, Stmt, TypeAnn, UnOp};
 use crate::error::{suggest, HelixError};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
     Float,
@@ -472,8 +472,9 @@ pub struct Checker {
     /// Specializations already computed, by function and argument-type tuple: the precise
     /// return type, or `None` when the body did not type under those arguments (the
     /// definition's permissive answer stands — specialization adds precision, never a
-    /// refusal).
-    specialized: FxHashMap<String, Option<Type>>,
+    /// refusal). Keyed by the types themselves: a key made by formatting them was most of the
+    /// time a larger program spent checking.
+    specialized: FxHashMap<(String, Vec<Type>), Option<Type>>,
     /// The functions whose bodies are being specialized right now, by NAME: a call to one —
     /// under ANY argument types — answers the stored signature. By name and not by argument
     /// tuple because a structurally recursive function hands itself a strictly larger type
@@ -823,7 +824,7 @@ impl Checker {
         if !informative {
             return None;
         }
-        let key = format!("{name}|{bind:?}");
+        let key = (name.to_string(), bind);
         if let Some(memo) = self.specialized.get(&key) {
             return memo.clone();
         }
@@ -834,7 +835,7 @@ impl Checker {
         self.specializing.insert(name.to_string());
         let was_recording = self.recording;
         self.recording = false;
-        let result = self.type_body(name, &fb.params, &bind, &fb.body);
+        let result = self.type_body(name, &fb.params, &key.1, &fb.body);
         self.recording = was_recording;
         self.specializing.remove(name);
         let out = match result {
