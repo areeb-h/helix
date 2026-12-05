@@ -1,6 +1,6 @@
 # ADR 0081 — Variant patterns, exhaustive and non-redundant `match`, narrowing, and transitions that fail checking
 
-- **Status:** Proposed
+- **Status:** Accepted (design; built in milestone 3, Types people can declare)
 - **Date:** 2026-12-04
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -237,8 +237,9 @@ Neither needs more from this ADR.
 - `std.model` and types divide the work: types make illegal transitions unwritable; `explore`
   checks properties of the legal ones.
 
-## Open questions for the user
+## Decisions taken (2026-12-05)
 
-1. **A redundant `_` after a complete match is an error** (proposed) or a note.
-2. **Arrays in exhaustiveness** now (two constructors, proposed) or with the array-pattern syntax
-   ADR, later.
+1. **A redundant `_` after a complete match is an error**, like any other redundant arm: it would
+   swallow a variant added later, the one case exhaustiveness exists to report.
+2. **Arrays count in exhaustiveness later**, with the array-pattern syntax ADR, so the rule for
+   arrays is designed once, with their patterns.

@@ -1,7 +1,7 @@
 # Worked example: a policy as a state machine
 
-Proposed syntax ([ADR 0080](../adr/0080-declared-types.md), [0081](../adr/0081-exhaustive-match.md));
-not run. The PIN lockout rules of `examples/rules/lockout.helix` (which mobile-os's auth service
+In the syntax of [ADR 0080](../adr/0080-declared-types.md) and [0081](../adr/0081-exhaustive-match.md),
+not built yet, so not run. The PIN lockout rules of `examples/rules/lockout.helix` (which mobile-os's auth service
 runs, through `helix emit rust`), with the lock's states declared. The untyped file keeps
 `{failures, wait_until}` and decides in `if` chains whether a guess may be checked; nothing in its
 types says a waiting lock must not check a PIN, and `std.model` proves it after the fact over 951
@@ -11,7 +11,7 @@ from and the states it may reach, so an illegal transition is an error where it 
 ```helix
 
 ## How long the lock screen refuses PIN guesses after wrong ones, as a state machine with declared
-## states (ADR 0080-0082, proposed syntax). The rules are examples/rules/lockout.helix's.
+## states (ADR 0080-0082, syntax not yet built). The rules are examples/rules/lockout.helix's.
 ## `helix emit rust` reads the declared types as the service's enums: no `## rust:` lines needed.
 
 export WIPE_AT = 10

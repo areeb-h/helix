@@ -1,7 +1,7 @@
 # Worked example: a scientific result
 
-Proposed syntax ([ADR 0080](../adr/0080-declared-types.md), [0081](../adr/0081-exhaustive-match.md));
-not run. A decay curve fitted by Gauss–Newton. The result is the kind of value a scientific
+In the syntax of [ADR 0080](../adr/0080-declared-types.md) and [0081](../adr/0081-exhaustive-match.md),
+not built yet, so not run. A decay curve fitted by Gauss–Newton. The result is the kind of value a scientific
 program returns today as a record with an `ok` flag and fields that are there or not: here it is a
 union, so a caller cannot read a half-life off a fit that diverged, and a reason for failing is
 one of three, not any string.
@@ -13,7 +13,7 @@ way of it.
 
 ```helix
 
-## Fitting a decay curve, N(t) = A·exp(-k·t), by Gauss–Newton (ADR 0080-0081, proposed syntax).
+## Fitting a decay curve, N(t) = A·exp(-k·t), by Gauss–Newton (ADR 0080-0081, syntax not yet built).
 ## A fit either converges, with its parameters in units, or diverges, saying why.
 
 type Unit = "s" | "1/s" | "counts"
@@ -77,11 +77,11 @@ fn half_lives(fits: Array[Fit]) -> Array[Quantity] = fits.flat_map((f) => match 
 })
 
 fn main() = do {
-  data: Array[Sample] = conform(read_json("decay.json"))
+  data: Array[Sample] = decode(read_json("decay.json"))
   fits = [fit(data, 1000.0, 0.01), fit(data, 1000.0, 50.0)]
   fits.map(report).map((line) => print(line))
   fits.to_json().write_to("fits.json")
-  again: Array[Fit] = conform(read_json("fits.json"))      # a saved fit reads back as a Fit
+  again: Array[Fit] = decode(read_json("fits.json"))      # a saved fit reads back as a Fit
   assert_eq(again, fits)
 }
 ```
@@ -94,7 +94,7 @@ What the declarations buy:
   `Diverged`, so a fourth reason added to `Why` makes `report` fail checking.
 - `f.iterations` needs no `match`: both variants declare it as an `Int` (ADR 0081 §4).
 - `fits.json` is the records the values are — `{"msg": "Converged", "amplitude": {"value": …,
-  "unit": "counts"}, …}` — and reads back through `conform` as `Fit`s, so a saved result is checked
+  "unit": "counts"}, …}` — and reads back through `decode` as `Fit`s, so a saved result is checked
   when it is loaded, not when a field is first missed.
 
 ## The mistakes it catches
@@ -157,11 +157,11 @@ help: match on `f` first, or read `f.get("half_life")`, which gives Quantity?
 Where it reads `f.half_life` today, a diverged fit gives `missing`, the `.1f` format raises on
 it, and the run stops at the first bad fit, inside `report`, far from the cause.
 
-### A saved result from another version: `conform` on `fits.json`
+### A saved result from another version: `decode` on `fits.json`
 
 ```text
 error: fits.json does not fit Array[Fit]: [1].msg is "Diverge", not a variant of Fit (Converged, Diverged)
-help: `conform` checks data from outside against its declared type; load it with `try` to keep
+help: `decode` checks data from outside against its declared type; load it with `try` to keep
       a damaged file instead of losing it
 ```
 

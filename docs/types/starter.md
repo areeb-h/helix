@@ -1,7 +1,7 @@
 # Worked example: the rust-mobile starter, typed
 
-Proposed syntax ([ADR 0080](../adr/0080-declared-types.md), [0081](../adr/0081-exhaustive-match.md),
-[0082](../adr/0082-typed-messages-and-components.md)); not run. This is rust-mobile's
+In the syntax of [ADR 0080](../adr/0080-declared-types.md), [0081](../adr/0081-exhaustive-match.md),
+and [0082](../adr/0082-typed-messages-and-components.md), not built yet, so not run. This is rust-mobile's
 `templates/app/app.helix` (commit `43724d9`) with its model, items and messages declared, and
 nothing else changed: same screens, same file, same session. The line numbers in the errors below
 are this listing's.
@@ -15,7 +15,7 @@ What changed from the untyped starter:
 - The toast timer carries the toast's id in the message (`Expire(Int)`), so the catch-all that
   parsed `"expire:3"` goes, and with it the reason the message lint could not see this file.
 - A toast is dismissed by its `Int` id: no more `"{t.id}" != e.value`.
-- `load()` checks the file once with `conform`, which also fills `done = false` for items saved
+- `load()` checks the file once with `decode`, which also fills `done = false` for items saved
   without it.
 - `checks()` starts from `Model(items: [], next: 1)`: the untyped one started from
   `{...init(), items: []}`, whose `next` came from the `items.json` on disk, so it passed the first
@@ -23,7 +23,7 @@ What changed from the untyped starter:
 - `rm.Toast`, `rm.TabItem` and `rm.Screen` are the types `rm` declares at stage 4 of ADR 0082.
 
 ```helix
-# APP_NAME, a Rust Mobile app: the starter with declared types (ADR 0080-0082, proposed syntax).
+# APP_NAME, a Rust Mobile app: the starter with declared types (ADR 0080-0082, syntax not yet built).
 import std.ui
 import rm
 
@@ -56,7 +56,7 @@ type Msg = Add | Draft(String) | Done(String) | Open(String) | Back | Tab(Sectio
 # --- The model ----------------------------------------------------------------------------------
 
 FILE = "items.json"
-fn load() -> Array[Item] = if file_exists(FILE) then conform(read_json(FILE)) else []
+fn load() -> Array[Item] = if file_exists(FILE) then decode(read_json(FILE)) else []
 fn saved(m: Model) -> Model = do {
   m.items.to_json().write_to(FILE)
   m
@@ -265,7 +265,7 @@ help: put it in an array: `concat([id])`
 Today: passes `check` (an `Array[String]`'s `concat` accepts a string), and fails at run time at
 event 4: "`concat` expects arrays, but argument 1 is a String".
 
-### Data from outside used unchecked: `read_json(FILE)` without `conform` (line 34)
+### Data from outside used unchecked: `read_json(FILE)` without `decode` (line 34)
 
 ```text
 error: read_json gives Json, whose shape nothing has checked — it is not yet an Array[Item]
@@ -273,14 +273,14 @@ error: read_json gives Json, whose shape nothing has checked — it is not yet a
    |
 34 | fn load() -> Array[Item] = if file_exists(FILE) then read_json(FILE) else []
    |                                                      ^^^^^^^^^^^^^^^
-help: check it once, here: `conform(read_json(FILE))` raises at the first place it does not fit
+help: check it once, here: `decode(read_json(FILE))` raises at the first place it does not fit
 ```
 
-And with `conform`, a damaged file fails when it is loaded, naming the place:
+And with `decode`, a damaged file fails when it is loaded, naming the place:
 
 ```text
 error: items.json does not fit Array[Item]: [2].done is "yes", not a Bool
-help: `conform` checks data from outside against its declared type; load it with `try` to keep
+help: `decode` checks data from outside against its declared type; load it with `try` to keep
       a damaged file instead of losing it
 ```
 

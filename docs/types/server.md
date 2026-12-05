@@ -1,15 +1,15 @@
 # Worked example: a server's requests and responses
 
-Proposed syntax ([ADR 0080](../adr/0080-declared-types.md), [0081](../adr/0081-exhaustive-match.md));
-not run. A notes API for the loop in `examples/api/event_server.helix`: the raw request is read
-once into a `Request` (a body through `conform`), `answer` decides every `Request`, and `reply`
+In the syntax of [ADR 0080](../adr/0080-declared-types.md) and [0081](../adr/0081-exhaustive-match.md),
+not built yet, so not run. A notes API for the loop in `examples/api/event_server.helix`: the raw request is read
+once into a `Request` (a body through `decode`), `answer` decides every `Request`, and `reply`
 gives every `Response` its status. Below it, a client of the API and a webhook from another
 service whose events are told apart by a `type` field, not `msg`: the same facility, with a
 different discriminant.
 
 ```helix
 
-## A small notes API (ADR 0080-0081, proposed syntax). A raw HTTP request is read once into a
+## A small notes API (ADR 0080-0081, syntax not yet built). A raw HTTP request is read once into a
 ## Request; every Request gets an answer; every answer has a status. Run with event_server's loop.
 
 type Note = {id: Int, text: String, pinned: Bool = false}
@@ -23,7 +23,7 @@ type Request = List | Get(Int) | Create(text: String, pinned: Bool) | Pin(id: In
 type Response = Notes(Array[Note]) | One(Note) | Created(Note) | Deleted | NotFound(Int)
               | Invalid(String) | NoSuchRoute(String)
 
-## The bodies a client sends, checked once with `conform`.
+## The bodies a client sends, checked once with `decode`.
 type NewNote = {text: String, pinned: Bool = false}
 type Change = {pinned: Bool}
 
@@ -45,7 +45,7 @@ fn parse(req: Http) -> Request = do {
 }
 
 fn create(body: String) -> Request = do {
-  r: Tried[NewNote] = try conform(body.parse_json())
+  r: Tried[NewNote] = try decode(body.parse_json())
   match r {
     {ok: true, value: v} if v.text.trim() == "" => Malformed("text is empty"),
     {ok: true, value: v} => Create(text: v.text.trim(), pinned: v.pinned),
@@ -54,7 +54,7 @@ fn create(body: String) -> Request = do {
 }
 
 fn change(id: Int, body: String) -> Request = do {
-  r: Tried[Change] = try conform(body.parse_json())
+  r: Tried[Change] = try decode(body.parse_json())
   if r.ok then Pin(id: id, pinned: r.value.pinned) else Malformed(r.error)
 }
 
@@ -100,7 +100,7 @@ fn handle(s: Store, req: Http) -> (Store, Reply) = do {
 # --- The other side: a client, and someone else's webhook ---------------------------------------
 
 ## A client of this API reads the body into the declared type, once.
-fn notes(base: String) -> Array[Note] = conform(http_get("{base}/notes").body.parse_json())
+fn notes(base: String) -> Array[Note] = decode(http_get("{base}/notes").body.parse_json())
 
 ## Another service's events, with its own discriminant (`type`, not `msg`): a union of records.
 type Hook = {type: "push", ref: String, commits: Int}
@@ -114,7 +114,7 @@ fn describe(h: Hook) -> String = match h.type {
 }
 
 fn on_hook(body: String) -> String = do {
-  r: Tried[Hook] = try conform(body.parse_json())
+  r: Tried[Hook] = try decode(body.parse_json())
   if r.ok then describe(r.value) else "ignored: {r.error}"
 }
 ```
@@ -124,7 +124,7 @@ What the declarations buy:
 - `Request` and `Response` are separate unions, so a handler cannot answer with a request or
   parse into a response, and `reply` is the one place statuses are decided, checked for every
   response.
-- A body is checked once, where it arrives (`conform` into `NewNote`), with the default for
+- A body is checked once, where it arrives (`decode` into `NewNote`), with the default for
   `pinned` filled. Past `parse`, nothing re-checks a field: `answer` reads `t` as a `String`.
 - `Tried[NewNote]` is a union of two records told apart by `ok` (ADR 0080 §2), so `create`'s
   `match r` is checked for both outcomes, and `v` in the `ok: true` arms is a `NewNote`.
@@ -190,7 +190,7 @@ help: did you mean `"push"`? Hook's types: "push", "ping", "release"
 
 ### A body that does not fit: at run time, as a response
 
-`conform` raises where the data enters, and `create` turns that into a 422; the message names the
+`decode` raises where the data enters, and `create` turns that into a 422; the message names the
 place, so the client is told what to fix:
 
 ```text

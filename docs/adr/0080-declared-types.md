@@ -1,6 +1,6 @@
 # ADR 0080 — Types people can declare: records, unions, aliases and generics, checked and then erased
 
-- **Status:** Proposed
+- **Status:** Accepted (design; built in milestone 3, Types people can declare)
 - **Date:** 2026-12-04
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -49,9 +49,10 @@ single-word annotations (`src/ast.rs:16`). So:
   written two or more times; 217 updates of an app's model (`{...m, …}`) and 531 reads of it
   (`m.f`), none checked, because `m` is a parameter.
 - **Enums are faked.** The rules `helix emit rust` ships declare `## rust: pub enum Guess {
-  Accepted, Rejected(i64), Refused(i64) }` in a comment and build `{Refused: left}`; a typo
-  (`{Refuse: left}`) passes `helix check`, and `emit rust` answers "`Guess` is not a declared
-  struct".
+  Accepted, Rejected(i64), Refused(i64) }` in a comment and build `{Refused: left}`; a typo such
+  as `{Refuse: left}` (planted by the corpus study; the shipped file is correct) would pass
+  `helix check`, and `emit rust` would answer "`Guess` is not a
+  declared struct".
 
 The study planted the mistakes people make in the rust-mobile starter (corpus study, "Planted
 mistakes"). Today's `check`, `check --lint` and the starter's own replay and assertions pass four
@@ -64,7 +65,7 @@ an Int compared with a String. Three more fail only at run time, on the event th
 |---|---|---|
 | Elm | Nominal custom types; constructors are functions; `Html msg` makes the view's message type part of its type; a missing case is an error. | `Node[M]` (0082); constructors usable as functions; exhaustiveness as an error. Avoided: JSON needs a hand-written decoder per type. |
 | OCaml / F# | Nominal variants; Maranget's usefulness algorithm for exhaustiveness and redundancy; OCaml's *polymorphic variants* are structural, with subsets as types. | The algorithm (0081); a subset of a union as a type, which is what makes an illegal transition a type error. |
-| TypeScript | Structural; a union of records discriminated by a literal field, narrowed by `switch (x.kind)`; extra fields refused only on fresh literals; `T["k"]`; types erased. `as` is an unchecked cast. | Structural records and literal unions, check-mode extra-field errors, `T.f`, erasure, narrowing on `match e.msg`. Avoided: the unchecked cast; the JSON boundary is a checked `conform`. |
+| TypeScript | Structural; a union of records discriminated by a literal field, narrowed by `switch (x.kind)`; extra fields refused only on fresh literals; `T["k"]`; types erased. `as` is an unchecked cast. | Structural records and literal unions, check-mode extra-field errors, `T.f`, erasure, narrowing on `match e.msg`. Avoided: the unchecked cast; the JSON boundary is a checked `decode`. |
 | Rust | Nominal enums with a run-time tag; exhaustive `match` is an error; serde picks a JSON encoding per enum (`#[serde(tag = "…")]`). | Exhaustiveness as an error; tuple variants as functions. Avoided: per-type encodings (one encoding, below). |
 | Gleam | Exhaustiveness is an error, no escape; labelled fields; field access after a match narrows to the variant. | Narrowing in arms; labelled variant fields. |
 | Roc | Structural tag unions, open or closed, inferred from use without declarations. | Structural unions. Avoided: inference from use — an error would surface far from its cause (ADR 0002's reason for refusing global HM). Unions are declared. |
@@ -233,7 +234,7 @@ have received with the records written by hand:
 - **A bare constructor awaiting its payload** (`Draft` passed to a text field) is the record
   `{msg: "Draft"}`; where the checker knows a function is expected (`ids.map(Open)`), it is the
   function `(v) => Open(v)` instead (0082 §3).
-- **`conform`** (section 6) is the only run-time work a type adds, once per call, where written.
+- **`decode`** (section 6) is the only run-time work a type adds, once per call, where written.
 
 Programs that declare no type: the parser tests one contextual keyword at the start of each
 top-level statement; the checker runs no exhaustiveness pass (it starts only when a scrutinee's
@@ -246,7 +247,7 @@ move. Programs that declare types: check time grows with the declarations they u
 measured on the typed starter and the typed gallery and reported in the implementing commit
 (check is 19% of a small app's start-up today).
 
-### 6. JSON and file boundaries: `conform`, checked once where the data enters
+### 6. JSON and file boundaries: `decode`, checked once where the data enters
 
 Data from outside has no checked shape. `read_json`, `from_json`, a response's `.json()` and a
 decoded session event's payload are typed `Json`: accepted wherever `Any` or an undeclared type
@@ -255,21 +256,21 @@ is (so every existing program checks as before), and refused where a *declared* 
 ```helix
 items: Array[Item] = read_json(FILE)
 # error: read_json gives Json, whose shape nothing has checked — it is not yet an Array[Item]
-# help: check it once, here: `conform(read_json(FILE))` raises at the first place it does not fit
+# help: check it once, here: `decode(read_json(FILE))` raises at the first place it does not fit
 ```
 
-`conform(v)` takes its target from the type expected where it is written (an annotation, a
+`decode(v)` takes its target from the type expected where it is written (an annotation, a
 parameter, a return), walks `v` once, and returns it, or raises naming the path and what was
 there:
 
 ```helix
-fn load() -> Array[Item] = if file_exists(FILE) then conform(read_json(FILE)) else []
-r = try conform(read_json(FILE))            # {ok, value, error}: keep a damaged file, as AGENTS.md says
+fn load() -> Array[Item] = if file_exists(FILE) then decode(read_json(FILE)) else []
+r = try decode(read_json(FILE))            # {ok, value, error}: keep a damaged file, as AGENTS.md says
 ```
 
 ```text
 error: items.json does not fit Array[Item]: [2].done is "yes", not a Bool
-help: `conform` checks data from outside against its declared type; load it with `try` to keep
+help: `decode` checks data from outside against its declared type; load it with `try` to keep
       a damaged file instead of losing it
 ```
 
@@ -277,14 +278,14 @@ help: `conform` checks data from outside against its declared type; load it with
   silently half-read), literal types, variants (an unknown `msg` names the variants), `T?`, and
   generic element types. It **fills declared defaults** for absent fields, so a file written
   before a field was added still loads.
-- Where no type is expected it is refused at check time ("`conform` needs a declared type here").
+- Where no type is expected it is refused at check time ("`decode` needs a declared type here").
 - The work is one walk of the value, once, where written: ADR 0002's coarse boundary (validate at
   load, never per value) and S15's frame-schema rule, applied to JSON. A program that does not
-  write `conform` runs nothing new.
+  write `decode` runs nothing new.
 - Writing is unchanged: `to_json` writes the records the values are, so a `Fit` round-trips as
   `{"msg": "Converged", "params": […], "iterations": 12}`.
 
-Implementation note: `conform` is a builtin that receives a type descriptor (a record describing
+Implementation note: `decode` is a builtin that receives a type descriptor (a record describing
 the type) the checker supplies as a hidden second argument, written into the program after
 checking and before the fold, so all three engines run the same call.
 
@@ -342,7 +343,7 @@ help: a Bool test does not narrow `s`; match on `s` and call `check` in its `Rea
 The line numbers are those of the worked examples, [starter](../types/starter.md) and
 [lockout](../types/lockout.md), where each mistake is shown with what today's Helix says about it.
 
-The others (unknown variant, payload count, redundant arm, absent field, `conform`) are listed
+The others (unknown variant, payload count, redundant arm, absent field, `decode`) are listed
 with their exact wording in 0081, 0082 and the worked examples.
 
 ### 9. What the language server gets
@@ -369,7 +370,7 @@ which the implementation must record beside today's receiver `TypeMap`. With it:
   variant changes the name its records carry, so the rename says that recorded sessions and saved
   files hold the old name (0082 §6 gives the tool).
 - **Diagnostics and fixes.** The errors above as you type, each with its edit: the did-you-mean,
-  the missing arms, `conform(…)` around a boundary read.
+  the missing arms, `decode(…)` around a boundary read.
 
 ## Rejected alternatives
 
@@ -382,15 +383,15 @@ which the implementation must record beside today's receiver `TypeMap`. With it:
   encoding. Data with someone else's discriminant is a union of record types, already.
 - **`tag` (or `kind`) as the variant field.** More neutral than `msg` for a `Fit`, but every event
   is `{msg, value}` on two renderers, frame protocol v1 and every recorded session; a typed app
-  would then need its events converted (an allocation per event) or the wire would change. Kept
-  as an open question for the user.
+  would then need its events converted (an allocation per event) or the wire would change.
+  Decided for `msg` (see "Decisions taken").
 - **Unions inferred from use, without declarations** (Roc). An error would surface far from its
   cause; ADR 0002 refused global inference for this reason.
 - **Open record types by default.** A misspelt field in a literal would be a new field, which is
   the bug the milestone exists to catch. Openness is written (`..`) where a function wants it.
 - **An annotation on a JSON read that checks implicitly** (`items: Array[Item] = read_json(f)`
   silently walking the data). Run-time work appearing because a type was written breaks erasure
-  and is invisible; `conform` says where the walk happens.
+  and is invisible; `decode` says where the walk happens.
 - **An unchecked cast** (TypeScript's `as`). A cast that lies is the bug class this ADR closes.
 - **A separate message type system** (a `messages { … }` block, a UI-only `Msg` kind, a table of
   std.ui's wrappers). The user ruled it out, and 0082 shows the general facilities suffice.
@@ -405,17 +406,22 @@ which the implementation must record beside today's receiver `TypeMap`. With it:
 - The checker gains: a type-annotation parser for the forms above (one AST type, extending
   `TypeAnn`, with std's compiled-in parse codec, ADR 0070, re-keyed), union and literal types,
   closed-record checks in check mode, generic solving, the resolution map, the exhaustiveness pass
-  (0081) and the post-check writing of `conform` descriptors and bare constructors.
+  (0081) and the post-check writing of `decode` descriptors and bare constructors.
 - Frames (S15) and units (S13) reuse the same declarations and the same boundary rule later.
 
-## Open questions for the user
+## Decisions taken (2026-12-05)
 
-1. **The variant field's name.** `msg` (proposed: events, tapes and both renderers already use it;
-   zero cost) or `tag` (reads better in a printed `Fit`; costs a conversion per event in typed
-   apps, or a frame-protocol version).
-2. **Equality between disjoint types as an error** (section 3, proposed) or a `--lint` note.
-3. **`conform` as the name** of the checked conversion (alternatives: `expect`, `decode`, `as_type`).
-4. **Generic bodies check their type parameters as `Any`** in this milestone (proposed: simpler,
-   never refuses a caller). Checking inside generic bodies is a later step.
-5. **`T.f` field types.** Proposed for `Msg.msg` (0082's string-name migration) and kept general;
-   dropping it means string messages in typed apps stay a lint note instead of an error.
+The questions this ADR left open, answered by the user:
+
+1. **The variant field is `msg`.** Events, tapes, both renderers and frame protocol v1 already use
+   it, so a typed app's events need no conversion and the wire does not change.
+2. **Equality between disjoint types is an error** (section 3), not a `--lint` note: a comparison
+   that can never be true is a bug wherever it is written.
+3. **The checked conversion is named `decode`** (not `conform`, `expect` or `as_type`): it reads as
+   what it does to data from outside. std.ui has a private helper of the same name (the sRGB
+   transfer function in its contrast code); it is renamed when the builtin lands, so the name has
+   one meaning.
+4. **Generic bodies check their type parameters as `Any`** in this milestone; checking inside
+   generic bodies is a later step.
+5. **`T.f` field types are kept**, general, so string messages in typed apps are checked against
+   `Msg.msg` (an error, not a lint note) during the migration of ADR 0082.

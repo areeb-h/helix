@@ -1,6 +1,6 @@
 # ADR 0082 — Typed messages and components: `update(m, e: Msg)`, `rm.button("Save", Save)`, and the way there
 
-- **Status:** Proposed
+- **Status:** Accepted (design; built in milestone 3, Types people can declare)
 - **Date:** 2026-12-04
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -150,7 +150,7 @@ relate the `value` prop to the `click` prop. The component's signature is the pr
 checked against; keeping it is the component author's job, as the doc comment's "sends `msg` with
 its value" is today. Checking the pairing would need either a rule special to props (refused: a
 UI-only type rule) or a helper call per message-bearing node per render (`ui.send(msg, v)`, about
-30 instructions each, paid by untyped apps too). It is open question 2.
+30 instructions each, paid by untyped apps too). Decided: the signature carries it (see "Decisions taken").
 
 ### 4. The message lint, subsumed
 
@@ -179,12 +179,12 @@ step. rust-mobile pins a Helix release, so it moves when it chooses.
 
 | Stage | What changes | What holds it |
 |---|---|---|
-| **0. Language** | ADR 0080 and 0081 land: declarations, constructors, patterns, exhaustiveness, `conform`. std.ui untouched. | Byte-identical bytecode for every program in `examples/`, `tests/corpus/`, `bench/`; `bench/embed` counts unmoved; all corpus goldens on three engines. |
+| **0. Language** | ADR 0080 and 0081 land: declarations, constructors, patterns, exhaustiveness, `decode`. std.ui untouched. | Byte-identical bytecode for every program in `examples/`, `tests/corpus/`, `bench/`; `bench/embed` counts unmoved; all corpus goldens on three engines. |
 | **1. std.ui declares** | The types of §2 exported; `ui.app`, `el` and the message-taking components annotated generically; record messages lowered in `src/view.rs`; timers accept whole messages; the stepper and the toast send their numbers as numbers (the gallery's `to_int(e.value)` still works on an Int). | Every example app and corpus program checks and replays unchanged (untyped: `M` unsolved). Start-up instructions of the stopwatch measured before and after: the check of std.ui's annotations is paid by every app, so it must stay inside the gate's 0.1%, or the declarations move to a module only typed apps import. |
 | **2a. Apps declare their strings** | An app writes `type Msg = {msg: "start"} \| {msg: "tick", value: Float} \| …` with its existing names and annotates `update(m: Model, e: Msg)`. Nothing else changes: same strings, same tapes. | Exhaustiveness, misspelt arms, payload types inside arms, and (through `Message[M]`) misspelt sent strings, now errors. |
 | **2b. Apps use constructors** | `ui.button("Lap", Lap)`, `match e { Tick(t) => … }`, `SESSION` as constructors. The names on the wire change from `"lap"` to `"Lap"`. | Payloads checked at every send. Recorded sessions are rewritten by `helix migrate messages app.helix <tapes>`, which reads the name map from 2a's declaration (`"lap"` → `Lap`); the mobile shell's replay corpus in CI is re-accepted in the same commit. |
 | **3. Examples** | stopwatch (5 messages), explorer (3), orbit (25), files (30), design-lab (32), gallery (54), in that order, each 2a then 2b. | `helix check` and each app's `--replay`; the agent benchmark on the typed gallery. |
-| **4. rm and the starter** | `rm` annotates its components as in §3 and declares `Toast[M]`, `Row[M]`, `Screen[M]`, `TabItem[V]`, `Variant`, `Size`; `rm.toast_timers(items, Expire)` with `Expire(Int)`; the toast passes its action's message whole (the dropped `value` cannot recur). The starter adopts typed messages; `AGENTS.md` teaches `type Msg`, constructors and `conform`; `mobile new` writes the typed starter. | `mobile test` on the starter and the gallery; the planted mistakes of the corpus study each fail `mobile test` with the error ADR 0080 §8 shows. |
+| **4. rm and the starter** | `rm` annotates its components as in §3 and declares `Toast[M]`, `Row[M]`, `Screen[M]`, `TabItem[V]`, `Variant`, `Size`; `rm.toast_timers(items, Expire)` with `Expire(Int)`; the toast passes its action's message whole (the dropped `value` cannot recur). The starter adopts typed messages; `AGENTS.md` teaches `type Msg`, constructors and `decode`; `mobile new` writes the typed starter. | `mobile test` on the starter and the gallery; the planted mistakes of the corpus study each fail `mobile test` with the error ADR 0080 §8 shows. |
 | **5. Rules** | `examples/rules/` declare `type Guess = Accepted \| Rejected(Int) \| Refused(Int)`, `type Step = Wait \| Download \| …`; `emit rust` reads them; `## rust: pub enum` lines are removed. | The generated Rust is byte-identical (the enum is the same); `emit rust --check` in CI. |
 
 Untyped apps are never asked to move. The message lint covers them as it does today.
@@ -225,21 +225,19 @@ Untyped apps are never asked to move. The message lint covers them as it does to
 - `helix migrate messages` is a small tool to write: a name map applied to tapes and `SESSION`
   literals.
 
-## Open questions for the user
+## Decisions taken (2026-12-05)
 
-1. **Stage 1's cost.** If annotating std.ui moves every app's start-up past the gate, do the types
-   live in std.ui anyway (and the gate move), or in a module only typed apps import?
-2. **Pairing inside components** (the known limit of §3): leave it to the component's signature
-   (proposed), or add `ui.send(msg, v)` at about 30 instructions per message-bearing node per
-   render, for every app that uses the component.
-3. **Renaming on the wire** in stage 2b (`"lap"` → `"Lap"`): rewrite tapes with a tool (proposed),
-   or let an app stay at 2a (record-form, its old names) for as long as it likes, which is
-   supported either way.
-4. **An event no arm matches** in a typed app raises (proposed); the alternative is an optional
-   `unknown: (Model, Json) -> Model` in the spec for apps that must tolerate stale pages.
-5. **Checking incoming events in development.** Events come from outside and are not checked at
-   run time (that is the zero cost). rust-mobile's native renderer sent numbers as text until
-   `ad89dad`, a payload mismatch no static check can see. Proposed as a follow-up: `mobile test`,
-   `mobile run` and `helix run --replay` `conform` each incoming event to `Msg`, and release builds
-   do not. Is a development-only check of this kind acceptable, given that it makes development
-   and release differ?
+1. **Stage 1's cost.** std.ui's type declarations stay in std.ui only if annotating it keeps every
+   app's start-up within the CI gate's threshold (ADR 0079); otherwise they go in a module only
+   typed apps import. Untyped apps do not pay for types they do not use, and the gate does not
+   move to make room.
+2. **Pairing inside components** is the component's signature's promise (the known limit of
+   section 3). No `ui.send(msg, v)`: its cost would fall on every app that uses the component.
+3. **Renaming on the wire** in stage 2b is done by `helix migrate messages`, which rewrites tapes
+   and `SESSION` literals. An app may still stay at 2a, with its old names, for as long as it likes.
+4. **An event no arm matches** in a typed app raises; there is no `unknown` handler.
+5. **Incoming events are checked in development**: `mobile test`, `mobile run` and
+   `helix run --replay` `decode` each incoming event to `Msg`; release builds do not, so typed
+   events stay free at run time. Development and release differ only in this check, which raises
+   where release would have continued with a malformed event; it would have caught rust-mobile's
+   numbers sent as text before `ad89dad`.
