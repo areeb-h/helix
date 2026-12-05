@@ -1,0 +1,203 @@
+# ADR 0078 — The language server: the editor asks the checker
+
+- **Status:** Accepted — implementing
+- **Date:** 2026-12-04
+- **Deciders:** Areeb + Claude
+- **Related:**
+  - [ADR 0063](0063-the-app-platform.md) D6: "the editor knows what the binary knows" — no
+    separate model of the language is written for the editor.
+  - [ADR 0062](0062-made-for-agents.md): every question can be answered by the binary; an
+    error names its fix. A language server is the same answers, at the cursor.
+  - [ADR 0019](0019-module-system.md): imports, aliases, `export`.
+  - [ADR 0069](0069-an-embeddable-runtime.md): process state is audited; the library reads no
+    environment but through `launch`.
+  - [ADR 0070](0070-std-compiled-in-parse.md): std's parse is compiled in.
+  - [ADR 0072](0072-the-message-lint.md): lint findings are notes, never errors.
+  - [road-to-1.0.md](../road-to-1.0.md), v0.21 Tooling: "the language server answers in under
+    50 ms on the gallery".
+
+## Context
+
+Everything an editor needs already exists as a command: `helix check --json` (errors with a
+position and a `help:`), `helix check --lint` (notes), `helix doc` and `helix describe` (every
+builtin and method, with a signature, a sentence and an example), `helix search`, and
+`helix doc ui.button` (the app library, read from its own source). Each answers a question
+about the whole program, after the fact. What a person (or an agent in an editor) wants is
+the same answers *at the cursor, while typing*: the error as it is made, the type of the name
+under the mouse, the methods of the value before the dot, the place a name was defined.
+
+The constraints:
+
+- **One model of the language.** ADR 0063 D6 rules out a second parser or a second type
+  checker for the editor. Every answer comes from `lexer`, `parser`, `module`, `types`, the
+  registry and the doc tables — so an editor and `helix check` cannot disagree.
+- **No cost to a run.** `helix run` must not start slower or handle an event slower because a
+  language server exists.
+- **No big dependencies.** The protocol needed is a handful of JSON-RPC methods; `serde_json`
+  is already in every build.
+- **Types are coming.** Record types, tagged unions and exhaustive `match` are being designed
+  in parallel (ADR 0080 onward). The server must not bake in today's structural records as
+  the only shape a type can have.
+
+## Decision
+
+### D1 — `helix lsp`: LSP 3.17 over stdio, hand-written
+
+`helix lsp` reads JSON-RPC 2.0 messages framed by `Content-Length` headers on stdin and writes
+responses and notifications on stdout. A reader thread parses frames into a channel; the main
+thread dispatches. No `tower-lsp`, no `tokio`: the subset below is ~10 methods, and a
+dispatcher for them is smaller than either crate's glue.
+
+The subset:
+
+| Method | What it does |
+|---|---|
+| `initialize` / `initialized` / `shutdown` / `exit` | capabilities: full text sync, hover, completion (trigger `.`), definition |
+| `textDocument/didOpen`, `didChange` (full, or a range), `didSave`, `didClose` | the document's text lives in the server; the file on disk is not read for an open document. A save re-analyses the other open documents, which may import the one saved |
+| `textDocument/publishDiagnostics` | parse, load, check and fold errors (severity error; the `help:` line is the message's second line, as `helix check` prints it), and the lint and message-lint notes (warnings) |
+| `textDocument/hover` | the type of the name or expression under the cursor; for a builtin, method, std function or user function, its `helix doc` text (signature, sentence, example, notes) |
+| `textDocument/completion` | names in scope; methods of the receiver's type; a record's fields when its type is known; module members after `alias.`; a function's parameters as named arguments inside its call |
+| `textDocument/definition` | local bindings, functions, imported module functions, std functions (in std's own source), nothing for a builtin |
+
+Anything else that is a request is answered with `MethodNotFound`; notifications are ignored.
+`$/cancelRequest` is accepted and ignored (every request finishes in milliseconds).
+
+It is behind the `lsp` Cargo feature, in `default` and NOT in `mobile` or `appliance`: a phone
+or a server never edits code.
+
+### D2 — Positions: Helix counts characters, LSP counts UTF-16 units
+
+The lexer's column is a count of Unicode scalar values from 1 (a tab is one column), and its
+line endings are `\n`, `\r\n` and a lone `\r` — exactly the three LSP recognises. LSP positions
+are 0-based lines and UTF-16 code units. `src/lsp/text.rs` holds the one mapping (a line
+index over the document) and is unit-tested on tabs, CRLF, a lone CR, astral-plane emoji and
+combining marks. Nothing else in the server does arithmetic on columns.
+
+A Helix position is a START (line, col); the AST stores no end. The server takes a range's
+end from the TOKEN that starts there (the lexer records byte spans on every token), so an
+error under `relu(x)` underlines `relu`, not one character and not the whole line.
+
+### D3 — How the checker is reused
+
+The checker runs unchanged, plus a **probe**: an optional recorder on `types::Checker`
+(`Option<Box<Probe>>`, `None` in every run) that, when present, records:
+
+- the type of every positioned expression it synthesizes (identifiers, field reads, calls,
+  method calls, indexing…), keyed by the node's `(line, col)` — the last record at a position
+  wins, so a desugared node (`zipmap` is `zip` then `map`, at one position) answers with the
+  outermost expression, the one the person wrote;
+- for a call, the type the callee had in the environment (a function's signature);
+- the whole environment at one requested position (completion's "what is in scope here").
+
+Recording is suppressed during call-site specialization, as the receiver map already is, so a
+body's facts are its definition's. The probe adds one predictable branch per synthesized node
+when absent; `helix run` start-up is measured unchanged (see "As implemented").
+
+**Partial programs.** `types::check` stops at the first error. For the editor,
+`types::check_for_editor` runs the same pre-passes and then each top-level statement in turn,
+keeping every statement's error and binding a statement that failed as `Unknown` so one error
+does not cascade into the next statement. Inside one function the first error still ends that
+function's check — the same answer `helix check` gives, at more places.
+
+**Parse recovery.** The parser stops at the first error too. The server re-parses with the
+failing TOP-LEVEL ITEM blanked out (its lines replaced by empty lines, so every other position
+is unchanged), up to 8 times, so a typo in one function leaves hover, completion and the
+other functions' diagnostics working. A top-level item is found from the token stream: a line
+that starts at column 1 with a token that can begin a statement. The item blanked is the one
+the error is in — unless the item before it is unfinished (a bracket left open, or a last
+token that asks for more: `.`, `,`, `=`, an operator), when the error is where that item ran
+into the next one, and that item alone is blanked. The error itself is reported where the parser
+found it, as `helix check` reports it.
+
+**Completion on text that does not parse.** At `m.items.|` there is nothing after the dot.
+The server checks a copy of the document in which the cursor holds a placeholder identifier
+and the open brackets of the item before the cursor are closed. The checker then records the
+receiver's type (and the scope) at the cursor before it reports the placeholder as unknown —
+the error is discarded. When even that copy does not parse, completion falls back to the last
+analysis that did: its top-level names, the builtins and the keywords.
+
+**Modules.** Imports resolve exactly as `helix run` resolves them (`module::load_editor`: the
+document's text from memory, its imports from disk, std from the binary). What it loads
+also says which alias of the entry names which module (`EditorLoad::entry_imports`,
+`entry_selected`): what `ui.` means in the file. Definitions inside std
+land in std's own source: the server writes std's text, as compiled in, to
+`<cache>/std-<sha>/std/<name>.helix` (`<cache>` is the cache directory `helix` already uses: `HELIX_CACHE`, or `~/.cache/helix/cache`)
+the first time a definition needs it, and answers that file. The text is read through
+`module::embedded_text`, the one seam, so std held compressed and inflated on demand changes that
+function and nothing that calls it.
+
+**What stays in the server between requests.** Each open document's text, its line index and
+its last analysis (diagnostics, the probe's facts, the program's top-level names and their
+places), so a hover or a definition on an unchanged document re-checks nothing. And, per open
+file, the modules under it, loaded, rewritten and CHECKED once (`module::EditorModules`,
+`types::EditorBase`): a loaded program is its modules in post-order with the entry last, and
+no module names the entry's names, so checking the modules once and then the entry, again and
+again from a copy of that checker, is checking the program. A keystroke re-reads, re-parses
+and re-checks the one file being edited — not std.ui's 4,500 lines. The modules are kept while
+their text is what it was (a file on disk is compared on every load; std compiled in cannot
+change) and while the entry still reaches every one of them.
+
+**Two depths of analysis.** A request on a changed document analyses it at once, WITHOUT the
+fold (ADR 0050) and the lints: they are what only the diagnostics need, and the fold re-reads
+the whole program. The diagnostics follow when a change has been quiet for 150 ms (debounce):
+the same analysis, plus the message lint, the source lint, and the one check and fold of the
+whole program a run makes. Completion checks its placeholder copy against the kept modules.
+
+### D4 — Names, not positions, for what the AST does not position
+
+Bindings inside a body — `let`/`do` names, lambda and `fn` parameters, pattern variables —
+carry no position in the AST. Hover on a use of one answers from the probe (the use is a
+positioned `Ident`). Go-to-definition of a local finds the binding token by name in the token
+stream of the enclosing top-level item, nearest before the use; top-level names, imported
+functions and std functions are found from the AST. This is the one place the server reads
+structure from tokens rather than from the tree, and it is listed below as the gap to close
+when the AST grows binder positions.
+
+### D5 — Ready for declared types
+
+The server never matches on `types::Type`'s variants to decide WHAT to offer. It asks three
+questions of a type, each a function in `src/lsp/` with one match: its registry name (`Array`,
+`String`, `Record`, …, for methods and docs), its fields (for a record), and its display. A
+declared record type, a tagged union's variants or a user type's methods are new arms of those
+three functions; completion and hover need no other change. Rename and find-references will
+need every USE of a binding — the probe's facts are keyed by position already, so a resolved
+name per fact is the addition they need.
+
+## Deferred
+
+- **Rename, find references, document symbols, workspace symbols.** Need a resolved binding
+  per use (D5); not started.
+- **Formatting.** `helix fmt` exists and takes no options; wiring it to
+  `textDocument/formatting` is a small follow-up.
+- **Semantic tokens.** The TextMate grammar in `editors/vscode/` colours the syntax; semantic
+  tokens would colour names by what they are, from the probe.
+- **Signature help, code actions** (the `help:` lines as quick fixes), inlay hints.
+- **Incremental sync.** Full sync is fine at this size: the gallery is 20 KB.
+- **Markup** (ADR 0061): `<ui.Button …>` is one token to the lexer, so hover and completion do
+  not look inside a tag yet.
+- **Publishing the VS Code extension.**
+
+## Rejected alternatives
+
+- **`tower-lsp` / `lsp-server` + `tokio`.** Hundreds of KB and an async runtime for ten
+  methods, in a synchronous language.
+- **A separate "IDE analysis" (a second resolver and typer, as rust-analyzer is to rustc).**
+  It is the right design for a big language with a slow compiler; for Helix it would be a
+  second model of the language — the thing ADR 0063 D6 rules out — and the checker answers a
+  4,900-line program (the gallery with std.ui) in milliseconds.
+- **Error recovery inside the parser.** The right end state, but a change to the parser every
+  engine depends on. Blanking failed items gets most of the value with no change to it.
+- **Adding positions to every binder in the AST now.** Touches every pass of three engines;
+  D4 is enough until rename needs it.
+
+## Consequences
+
+- An editor shows exactly `helix check`'s errors, `helix doc`'s text and the registry's
+  methods. A gap in any of those is a gap in the editor, which is the point: building the
+  server surfaced them (below), and they are fixed where they live.
+- The checker carries a recorder it never uses in a run. It must stay a recorder: the probe
+  may not change a type, an error or the receiver map.
+
+## As implemented
+
+(Filled in with the measurements when the work landed — see below.)
