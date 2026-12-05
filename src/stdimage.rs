@@ -123,12 +123,18 @@ pub(crate) fn text_hash_bytes(bytes: &[u8]) -> u64 {
 /// check by design would only get the compiled-in library it imitates). The compiled-in text
 /// itself is not read for this: it is kept deflated (see [`crate::module::EMBEDDED`]).
 pub(crate) fn parse_of(text: &str) -> Option<Vec<Stmt>> {
+    parse_embedded(embedded_index(text)?)
+}
+
+/// Which compiled-in module `text` is the text of, if any (by length, then hash, as
+/// [`parse_of`] knows one).
+pub(crate) fn embedded_index(text: &str) -> Option<usize> {
     let embedded = crate::module::EMBEDDED;
     if !embedded.iter().any(|e| e.len == text.len()) {
         return None;
     }
     let hash = text_hash_bytes(text.as_bytes());
-    parse_embedded(embedded.iter().position(|e| e.len == text.len() && e.hash == hash)?)
+    embedded.iter().position(|e| e.len == text.len() && e.hash == hash)
 }
 
 /// The parse of compiled-in module `i`, from its image, when the image was made from its
@@ -1146,6 +1152,8 @@ impl<'a> Dec<'a> {
         Some(FormatSpec::from_parts((align, zero, width, precision, ty)))
     }
 }
+
+pub(crate) mod front;
 
 #[cfg(test)]
 mod tests;

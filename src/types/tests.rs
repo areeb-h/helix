@@ -361,11 +361,11 @@ fn every_builtin_answers_the_signature_probe() {
         assert!(emsg("let {limt} = {limit: 1} in limt").contains("no field `limt`"));
     }
 
-    /// The checker itself after a whole program (`check`'s driver), for the counter below.
-    fn checked(src: &str) -> Checker {
+    /// How many specializations a whole program's check ran (`check`'s driver's counter).
+    fn specializations(src: &str) -> usize {
         let toks = crate::lexer::lex(src).unwrap_or_else(|e| panic!("{}", e.message));
         let prog = crate::parser::parse(toks).unwrap_or_else(|e| panic!("{}", e.message));
-        check_program(&prog).unwrap_or_else(|e| panic!("{}", e.message))
+        check_program(&prog).unwrap_or_else(|e| panic!("{}", e.message)).specializations
     }
 
     /// A structurally recursive function — one that hands itself a strictly larger type each
@@ -405,7 +405,7 @@ fn p_expr(ts, i) = p_tern(ts, i)
 toks = [{t: "num", v: "1"}, {t: "op", v: "+"}, {t: "num", v: "2"}]
 p_expr(toks, 0).node.k
 "#;
-        let n = checked(src).specializations;
+        let n = specializations(src);
         assert!(n <= 60, "{n} specializations for a 14-function parser: the guard is by name");
     }
 

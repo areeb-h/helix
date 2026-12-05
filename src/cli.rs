@@ -647,7 +647,7 @@ pub fn cli_jit_explain(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let mut types = match types::check(&loaded.stmts) {
+        let mut types = match types::check_prefixed(&loaded.stmts, loaded.std_prefix) {
             Ok(t) => t,
             Err(e) => {
                 eprint!("{}", render_err(e, &loaded.spans, loaded.multi_module));
@@ -941,7 +941,7 @@ pub fn run_eval(code: &str) -> ExitCode {
     // because the import was never read.
     if code.lines().any(|l| l.trim_start().starts_with("import ")) {
         return run_on_big_stack(|| match module::load_source(code, "<eval>", &std::env::current_dir().unwrap_or_default()) {
-            Ok(mut loaded) => match run_program(&mut loaded.stmts, &loaded.spans, loaded.multi_module) {
+            Ok(mut loaded) => match run_program(&mut loaded.stmts, &loaded.spans, loaded.multi_module, loaded.std_prefix) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(rendered) => {
                     eprint!("{rendered}");
@@ -1672,7 +1672,7 @@ pub fn run_emit_hbc(args: &[String]) -> ExitCode {
             }
         };
         // Type-check so the compiler routes receiver-polymorphic methods correctly.
-        let mut types = match types::check(&loaded.stmts) {
+        let mut types = match types::check_prefixed(&loaded.stmts, loaded.std_prefix) {
             Ok(t) => t,
             Err(e) => {
                 eprint!("{}", render_err(e, &loaded.spans, loaded.multi_module));
@@ -2539,7 +2539,7 @@ fn check_file_structured(path: &std::path::Path) -> Result<module::Loaded, modul
     // The loaded graph is handed back so `--lint` can walk the imports (`lint_units`);
     // the combinator form could not, because the error arm borrows `loaded` while the ok
     // arm has to move it.
-    let mut types = match types::check(&loaded.stmts) {
+    let mut types = match types::check_prefixed(&loaded.stmts, loaded.std_prefix) {
         Ok(t) => t,
         Err(e) => return Err(structured_diag(e, &loaded)),
     };
@@ -2582,7 +2582,7 @@ fn check_file_capture(path: &std::path::Path) -> Result<module::Loaded, String> 
     if let Some(e) = climain_violation(&loaded.stmts, loaded.entry_prefix.as_deref()) {
         return Err(render_err(e, &loaded.spans, loaded.multi_module));
     }
-    let mut types = match types::check(&loaded.stmts) {
+    let mut types = match types::check_prefixed(&loaded.stmts, loaded.std_prefix) {
         Ok(t) => t,
         Err(e) => return Err(render_err(e, &loaded.spans, loaded.multi_module)),
     };

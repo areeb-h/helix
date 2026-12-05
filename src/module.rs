@@ -58,6 +58,11 @@ pub struct Loaded {
     /// none declared). The command line installs it while loading (`project_context`); an
     /// embedded runtime installs exactly this, refusing another (ADR 0069 D4).
     pub ceiling: Option<crate::pkg::Capabilities>,
+    /// When the first of several modules is a compiled-in std module, which one and how many
+    /// of `stmts` are its: the statements whose front end is a function of std's text alone,
+    /// done when Helix was built (src/stdimage/front.rs, ADR 0089). Its place is fixed — module 0,
+    /// prefix `m0$`, line offset 0 — whatever imports it.
+    pub std_prefix: Option<crate::stdimage::front::StdPrefix>,
 }
 
 /// Resolve a (global) error line to the file it belongs to and the line within that
@@ -503,6 +508,7 @@ fn assemble(loader: Loader) -> Result<Loaded, Diag> {
             multi_module: false,
             entry_prefix: None,
             ceiling: None,
+            std_prefix: None,
         });
     }
     // Modules are in post-order (each dependency before the module that imports it,
@@ -512,6 +518,7 @@ fn assemble(loader: Loader) -> Result<Loaded, Diag> {
     let mut out = Vec::new();
     let mut spans = Vec::with_capacity(loader.modules.len());
     let mut offset = 0usize;
+    let mut std_prefix = None;
     for idx in 0..loader.modules.len() {
         spans.push(Span {
             start_line: offset + 1,
@@ -526,12 +533,20 @@ fn assemble(loader: Loader) -> Result<Loaded, Diag> {
             e.into_diag(&loader.modules[idx].source, &loader.modules[idx].filename)
         })?;
         out.extend(stmts);
+        if idx == 0 {
+            let module = match &loader.modules[0].source {
+                Source::Std(i) => Some(*i),
+                Source::Text(text) => crate::stdimage::embedded_index(text),
+            };
+            let from_image = loader.modules[0].from_image;
+            std_prefix = module.map(|module| crate::stdimage::front::StdPrefix { module, len: out.len(), from_image });
+        }
         offset += loader.modules[idx].source.line_count();
     }
     // Post-order: dependencies first, ENTRY LAST — the same ordering the loop above
     // relies on for define-before-use.
     let entry_prefix = Some(format!("m{}", loader.modules.len() - 1));
-    Ok(Loaded { stmts: out, spans, multi_module: true, entry_prefix, ceiling: None })
+    Ok(Loaded { stmts: out, spans, multi_module: true, entry_prefix, ceiling: None, std_prefix })
 }
 
 struct Module {
@@ -550,6 +565,8 @@ struct Module {
     filename: String,
     /// See [`Span::key`].
     key: String,
+    /// Whether `stmts` were read from a compiled-in parse image (ADR 0070), not parsed.
+    from_image: bool,
 }
 
 /// Where module sources come from.
@@ -907,6 +924,7 @@ impl Loader {
             Source::Std(i) => crate::stdimage::parse_embedded(*i),
             Source::Text(text) => crate::stdimage::parse_of(text),
         };
+        let from_image = image.is_some();
         let mut stmts = match image {
             Some(stmts) => stmts,
             None => {
@@ -1310,6 +1328,7 @@ impl Loader {
             source: src,
             filename: fname,
             key,
+            from_image,
         });
         self.by_path.insert(canon, idx);
         Ok(idx)
