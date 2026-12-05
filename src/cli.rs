@@ -716,6 +716,23 @@ pub fn cli_jit_explain(args: &[String]) -> ExitCode {
 /// months of not doing. This searches names, signatures, docs AND notes, because the
 /// words a reader has ("repeated header", "group by") are rarely the names they need
 /// (`get_all`, `frequencies`).
+/// `helix lsp` — the language server, on the process's stdin and stdout (ADR 0078). The
+/// executable hands over the streams: the library reads no process state of its own.
+pub fn run_lsp(input: impl std::io::Read + Send + 'static, output: impl std::io::Write + Send) -> ExitCode {
+    #[cfg(feature = "lsp")]
+    {
+        // The checker recurses over the AST; it gets the stack `helix check` gives it.
+        run_on_big_stack(move || ExitCode::from(crate::lsp::serve(input, output) as u8))
+    }
+    #[cfg(not(feature = "lsp"))]
+    {
+        let _ = (input, output);
+        eprintln!("error: this build of helix has no language server");
+        eprintln!("help: it is in the default build; `cargo build --features lsp` adds it to another.");
+        ExitCode::FAILURE
+    }
+}
+
 pub fn cli_search(args: &[String]) -> ExitCode {
     let json = args.iter().skip(2).any(|a| a == "--json");
     let terms: Vec<&String> = args.iter().skip(2).filter(|a| !a.starts_with('-')).collect();
@@ -2676,7 +2693,7 @@ fn message_lint(
 /// The alternative is a tool that builds, installs, ships, and fails on its first real
 /// invocation — the argument is the same one that puts `helix check` in front of every
 /// run in the first place.
-fn climain_violation(
+pub(crate) fn climain_violation(
     stmts: &[ast::Stmt],
     entry_prefix: Option<&str>,
 ) -> Option<crate::error::HelixError> {
@@ -3159,6 +3176,15 @@ fn emit_test_json(passed: usize, failed: usize, doc_files_skipped: usize, ev: Ve
 /// reading, and a lint that cries wolf trains people to ignore lints. Never an
 /// error, never an exit-code change.
 fn lint_source(shown: &str, src: &str) -> Vec<String> {
+    lint_notes(src)
+        .into_iter()
+        .map(|(line, note)| if line == 0 { format!("{shown}: {note}") } else { format!("{shown}:{line}: {note}") })
+        .collect()
+}
+
+/// [`lint_source`]'s notes as `(line, note)`, the line 0 for a note about the whole file —
+/// for a caller that places them itself (the language server, ADR 0078).
+pub(crate) fn lint_notes(src: &str) -> Vec<(usize, String)> {
     use crate::ast::{BinOp, Expr};
     let mut notes: Vec<(usize, String)> = Vec::new();
     // Links of a `let … in let … in` chain already claimed by the note on its head, so one
@@ -3176,7 +3202,7 @@ fn lint_source(shown: &str, src: &str) -> Vec<String> {
         let mut shadow_seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
         for sh in crate::shadow::shadowed_calls(&stmts) {
             if shadow_seen.insert((format!("{:?}", sh.binder), sh.name.clone())) {
-                notes.push((sh.line, format!("{shown}:{}: {}", sh.line, sh.note())));
+                notes.push((sh.line, sh.note()));
             }
         }
         // Where a props record reaches a view node, so its literal keys can be held to what
@@ -3248,11 +3274,7 @@ fn lint_source(shown: &str, src: &str) -> Vec<String> {
                     for (k, v) in keys {
                         if let Some(problem) = crate::parser::prop_key_problem(k) {
                             let line = crate::visit::expr_pos(v).map(|(l, _)| l).filter(|l| *l > 0).unwrap_or(at);
-                            if line > 0 {
-                                notes.push((line, format!("{shown}:{line}: {problem}")));
-                            } else {
-                                notes.push((0, format!("{shown}: {problem}")));
-                            }
+                            notes.push((line, problem));
                         }
                     }
                 }
@@ -3284,7 +3306,7 @@ fn lint_source(shown: &str, src: &str) -> Vec<String> {
                             _ => None,
                         };
                         if let Some(b) = bad {
-                            notes.push((0, format!("{shown}: {b}.")));
+                            notes.push((0, format!("{b}.")));
                         }
                     }
                 }
@@ -3313,7 +3335,7 @@ fn lint_source(shown: &str, src: &str) -> Vec<String> {
                     for c in classes.split_whitespace() {
                         if crate::style::looks_like_utility(c) && !crate::style::is_utility(c) {
                             notes.push((0, format!(
-                                "{shown}: class `{c}` looks like a utility but produces no CSS — a misspelling, or one Helix \
+                                "class `{c}` looks like a utility but produces no CSS — a misspelling, or one Helix \
                                  does not have (`helix eval 'print(utility_css([\"{c}\"]))'` shows what a class makes). \
                                  If it is your own CSS class, ignore this."
                             )));
@@ -3334,21 +3356,25 @@ fn lint_source(shown: &str, src: &str) -> Vec<String> {
                         if matches!(args.first(),
                             Some(Expr::Call { name: n, args: a, .. }) if n == "dict" && a.is_empty())
                         {
-                            notes.push((*line, format!(
-                                "{shown}:{line}: `reduce(dict(), …)` — `to_dict()` builds a \
+                            notes.push((
+                                *line,
+                                "`reduce(dict(), …)` — `to_dict()` builds a \
                                  Dict from pairs. NOTE: to_dict is LAST-wins on duplicate \
                                  keys; a first-wins fold keeps its reduce."
-                            )));
+                                    .to_string(),
+                            ));
                         }
                     }
                     // `0 - x` / `0.0 - x` — the pre-autodiff-unary-minus idiom.
                     Expr::Binary { op: BinOp::Sub, left, line, .. }
                         if matches!(&**left, Expr::Int(0)) || matches!(&**left, Expr::Float(f) if *f == 0.0) =>
                     {
-                        notes.push((*line, format!(
-                            "{shown}:{line}: `0 - x` — unary minus (`-x`) works everywhere \
+                        notes.push((
+                            *line,
+                            "`0 - x` — unary minus (`-x`) works everywhere \
                              now, tracked values included."
-                        )));
+                                .to_string(),
+                        ));
                     }
                     // A `let` head past ~6 bindings: `do {{ }}` (or a `where`
                     // clause on the fn) reads better than a long preamble.
@@ -3380,7 +3406,7 @@ fn lint_source(shown: &str, src: &str) -> Vec<String> {
                                 .map(|(l, _)| l)
                                 .unwrap_or(1);
                             notes.push((at, format!(
-                                "{shown}:{at}: a `let` head with {n} bindings — `do {{ … }}` \
+                                "a `let` head with {n} bindings — `do {{ … }}` \
                                  (sequential bindings) or a `where` clause reads better past ~6."
                             )));
                         }
@@ -3425,7 +3451,7 @@ fn lint_source(shown: &str, src: &str) -> Vec<String> {
                             None => "the column its value spells".to_string(),
                         };
                         notes.push((*line, format!(
-                            "{shown}:{line}: `{k}` in this `{name}` key is a top-level String, \
+                            "`{k}` in this `{name}` key is a top-level String, \
                              so it defines {names}, not one called `{k}` — write `@{k}` for \
                              the column called `{k}` (ADR 0054)."
                         )));
@@ -3476,18 +3502,17 @@ fn lint_source(shown: &str, src: &str) -> Vec<String> {
             if !has_example {
                 let name = rest.split(['(', ' ']).next().unwrap_or("?");
                 notes.push((i + 1, format!(
-                    "{shown}:{}: `export fn {name}` has no `>>>` doc example — the house \
+                    "`export fn {name}` has no `>>>` doc example — the house \
                      standard is executable docs. The example must be on a `##` line: \
                      `helix test` reads only those, so a `>>>` under a plain `#` is a \
-                     comment nothing runs.",
-                    i + 1
+                     comment nothing runs."
                 )));
             }
         }
     }
     // Source order, numerically — a lexicographic sort put :10 before :1.
     notes.sort_by_key(|(l, _)| *l);
-    notes.into_iter().map(|(_, n)| n).collect()
+    notes
 }
 
 fn plural(n: usize) -> &'static str {

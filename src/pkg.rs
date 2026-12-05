@@ -838,8 +838,16 @@ fn cache_root() -> Result<PathBuf, HelixError> {
     if let Some(dir) = TEST_CACHE.with(|c| c.borrow().clone()) {
         return Ok(dir);
     }
+    helix_cache_dir().ok_or_else(|| err("could not determine a cache directory; set HELIX_CACHE".to_string()))
+}
+
+/// Helix's cache directory: `HELIX_CACHE`, else `$XDG_CACHE_HOME/helix/cache` (falling back to
+/// `$HOME/.cache/helix/cache`) on unix and `%LOCALAPPDATA%\helix\cache` on Windows. The
+/// download cache is its root; the language server keeps std's text under it (ADR 0078).
+#[cfg(any(feature = "http", feature = "lsp"))]
+pub(crate) fn helix_cache_dir() -> Option<PathBuf> {
     if let Some(dir) = crate::launch::var_os("HELIX_CACHE").filter(|d| !d.is_empty()) {
-        return Ok(PathBuf::from(dir));
+        return Some(PathBuf::from(dir));
     }
     let base = if cfg!(windows) {
         crate::launch::var_os("LOCALAPPDATA").map(PathBuf::from)
@@ -848,9 +856,7 @@ fn cache_root() -> Result<PathBuf, HelixError> {
             .map(PathBuf::from)
             .or_else(|| crate::launch::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
     };
-    let base = base
-        .ok_or_else(|| err("could not determine a cache directory; set HELIX_CACHE".to_string()))?;
-    Ok(base.join("helix").join("cache"))
+    base.map(|b| b.join("helix").join("cache"))
 }
 
 fn err(msg: String) -> HelixError {

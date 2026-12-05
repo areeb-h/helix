@@ -466,6 +466,213 @@ pub fn load_source(code: &str, name: &str, dir: &Path) -> Result<Loaded, Diag> {
     assemble(loader)
 }
 
+/// The modules under a file an editor holds open, loaded and rewritten once and kept between
+/// loads of the file (ADR 0078 D3): a keystroke reloads the file, not the standard library.
+#[cfg(feature = "lsp")]
+#[derive(Default)]
+pub struct EditorModules {
+    entry: PathBuf,
+    /// Every module but the entry, in the loader's order.
+    modules: Vec<Module>,
+    by_path: HashMap<PathBuf, usize>,
+    /// The statements of the first `rewritten` of them, rewritten, one after another.
+    stmts: Vec<Stmt>,
+    rewritten: usize,
+    /// Changes whenever `stmts` does.
+    generation: u64,
+}
+
+/// The file an editor holds open, loaded against [`EditorModules`]: its own statements, and
+/// where every module's lines are.
+#[cfg(feature = "lsp")]
+pub struct EditorLoad {
+    /// The entry's statements alone, rewritten.
+    pub stmts: Vec<Stmt>,
+    pub spans: Vec<Span>,
+    pub multi_module: bool,
+    pub entry_prefix: Option<String>,
+    pub entry_imports: Vec<(String, usize)>,
+    pub entry_selected: Vec<(String, usize)>,
+}
+
+#[cfg(feature = "lsp")]
+impl EditorModules {
+    /// The statements of every module under the entry, rewritten, in order.
+    pub fn stmts(&self) -> &[Stmt] {
+        &self.stmts
+    }
+
+    /// Which set of statements [`EditorModules::stmts`] holds: equal generations, equal statements.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The whole program, as [`load`] would answer it.
+    pub fn whole(&self, l: EditorLoad) -> Loaded {
+        let mut stmts = self.stmts.clone();
+        stmts.extend(l.stmts);
+        Loaded {
+            stmts,
+            spans: l.spans,
+            multi_module: l.multi_module,
+            entry_prefix: l.entry_prefix,
+            ceiling: None,
+        }
+    }
+
+    /// Whether every module kept is still the text it was loaded from. The standard library
+    /// compiled in cannot change while a process runs; a file on disk can.
+    fn current(&self, entry: &Path) -> bool {
+        self.entry == entry
+            && self.modules.iter().all(|m| {
+                m.filename.starts_with(EMBED_ROOT) || std::fs::read_to_string(&m.filename).is_ok_and(|t| t == m.source)
+            })
+    }
+
+    /// Forget every module, so the next load reads them again.
+    fn reset(&mut self, entry: &Path) {
+        self.entry = entry.to_path_buf();
+        self.modules.clear();
+        self.by_path.clear();
+        self.stmts.clear();
+        self.rewritten = 0;
+        self.generation += 1;
+    }
+}
+
+/// Load a program an editor holds open (ADR 0078): the entry's text is `code`, not what is on
+/// disk at `entry`, and everything else resolves exactly as `helix run entry` would resolve it
+/// — beside the entry, the project root, the search roots, std compiled in. A path that is
+/// not a file yet (a buffer never saved) loads as `helix eval` would, from its directory.
+/// The modules under it come from `kept` when they are the ones it loaded last time.
+#[cfg(feature = "lsp")]
+pub fn load_editor(entry: &Path, code: &str, kept: &mut EditorModules) -> Result<EditorLoad, Diag> {
+    let (mut loader, canon, key) = if entry.is_file() {
+        let ProjectContext { deps, root: project_root, from_manifest, ceiling: _ } = project_context(entry)?;
+        let canon = entry.canonicalize().unwrap_or_else(|_| entry.to_path_buf());
+        let mut roots = vec![project_root.clone()];
+        roots.extend(search_roots());
+        roots.push(PathBuf::from(EMBED_ROOT));
+        let loader = Loader {
+            roots,
+            deps,
+            project_root,
+            anchored_by_manifest: from_manifest,
+            store: Store::Overlay(canon.clone(), code.to_string()),
+            ..Loader::default()
+        };
+        let key = {
+            let root = loader.project_root.canonicalize().unwrap_or_else(|_| loader.project_root.clone());
+            canon
+                .strip_prefix(&root)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| entry.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "main.helix".into()))
+        };
+        (loader, canon, key)
+    } else {
+        // As `load_source` loads it.
+        let name = entry.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "main.helix".into());
+        let cwd = entry.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let canon = normalize(&cwd.join(&name));
+        let mut roots = vec![cwd.clone()];
+        roots.extend(search_roots());
+        roots.push(PathBuf::from(EMBED_ROOT));
+        let loader = Loader { roots, project_root: cwd, store: Store::Overlay(canon.clone(), code.to_string()), ..Loader::default() };
+        (loader, canon, name)
+    };
+    if !kept.current(&canon) {
+        kept.reset(&canon);
+    }
+    loader.modules = std::mem::take(&mut kept.modules);
+    loader.by_path = std::mem::take(&mut kept.by_path);
+    let loaded = loader.load_file(&canon, key, true);
+    // Every module the loader finished is whole, whether or not the entry loaded: keep them.
+    let entry_idx = loaded.as_ref().ok().copied();
+    let mut modules = loader.modules;
+    let entry_module = entry_idx.map(|i| modules.remove(i));
+    kept.by_path = loader.by_path;
+    if let Some(i) = entry_idx {
+        kept.by_path.retain(|_, v| *v != i);
+    }
+    kept.modules = modules;
+    let entry_module = match (loaded, entry_module) {
+        (Ok(_), Some(m)) => m,
+        (Err(d), _) => return Err(d),
+        (Ok(_), None) => return Err(Diag::from("error: the editor's load lost its entry module\n".to_string())),
+    };
+    // A module the entry no longer reaches would be checked as if it were imported: start
+    // again from nothing, as a new load would.
+    if reaches(&kept.modules, &entry_module) < kept.modules.len() {
+        kept.reset(&canon);
+        return load_editor(entry, code, kept);
+    }
+    let multi = !kept.modules.is_empty();
+    let mut all = std::mem::take(&mut kept.modules);
+    all.push(entry_module);
+    let result = (|| {
+        let mut spans = Vec::with_capacity(all.len());
+        let mut offset = 0usize;
+        let mut entry_stmts = Vec::new();
+        for (idx, m) in all.iter().enumerate() {
+            spans.push(Span { start_line: offset + 1, source: m.source.clone(), filename: m.filename.clone(), key: m.key.clone() });
+            let is_entry = idx == all.len() - 1;
+            if multi && (is_entry || idx >= kept.rewritten) {
+                let stmts = rewrite_module(&all, idx, offset).map_err(|mut e| {
+                    e.line = e.line.saturating_sub(offset);
+                    e.into_diag(&m.source, &m.filename)
+                })?;
+                if is_entry {
+                    entry_stmts = stmts;
+                } else {
+                    kept.stmts.extend(stmts);
+                    kept.rewritten = idx + 1;
+                    kept.generation += 1;
+                }
+            }
+            offset += m.source.lines().count();
+        }
+        Ok::<_, Diag>((spans, entry_stmts))
+    })();
+    // Pushed above, so always there; a load that somehow lost it says so rather than panics.
+    let Some(entry_module) = all.pop() else {
+        return Err(Diag::from("error: the editor's load lost its entry module\n".to_string()));
+    };
+    kept.modules = all;
+    let (spans, entry_stmts) = match result {
+        Ok(r) => r,
+        Err(d) => {
+            // A module that did not rewrite is loaded again next time, and so says so again.
+            if kept.rewritten < kept.modules.len() {
+                kept.reset(&canon);
+            }
+            return Err(d);
+        }
+    };
+    Ok(EditorLoad {
+        stmts: if multi { entry_stmts } else { entry_module.stmts },
+        spans,
+        multi_module: multi,
+        entry_prefix: multi.then(|| format!("m{}", kept.modules.len())),
+        entry_imports: entry_module.imports,
+        entry_selected: entry_module.selected,
+    })
+}
+
+/// How many of `modules` the module `from` reaches through its imports.
+#[cfg(feature = "lsp")]
+fn reaches(modules: &[Module], from: &Module) -> usize {
+    let mut seen = vec![false; modules.len()];
+    let mut todo: Vec<usize> = from.imports.iter().chain(&from.selected).map(|(_, i)| *i).collect();
+    while let Some(i) = todo.pop() {
+        if i < seen.len() && !seen[i] {
+            seen[i] = true;
+            todo.extend(modules[i].imports.iter().chain(&modules[i].selected).map(|(_, j)| *j));
+        }
+    }
+    seen.iter().filter(|s| **s).count()
+}
+
 /// Load a program whose modules come from a built program's archive, not the filesystem.
 ///
 /// The virtual project root is `""`, so every join the resolver performs reproduces the
@@ -619,6 +826,14 @@ pub static EMBEDDED: &[(&str, &str)] = &[
     // Exhaustive checking of rules (ADR 0065): `import std.model`.
     ("std/model.helix", include_str!("../std/model.helix")),
 ];
+
+/// The text of the std module compiled in at `key` (`std/ui.helix`), for a reader that is not
+/// the loader (the language server's go-to-definition, ADR 0078). The one place such a reader
+/// asks, so std's text being held another way changes this function and nothing that calls it.
+#[cfg(feature = "lsp")]
+pub fn embedded_text(key: &str) -> Option<std::borrow::Cow<'static, str>> {
+    EMBEDDED.iter().find(|(k, _)| *k == key).map(|(_, src)| std::borrow::Cow::Borrowed(*src))
+}
 
 /// The embedded source at `p`, when `p` is under [`EMBED_ROOT`].
 fn embedded(p: &Path) -> Option<&'static str> {

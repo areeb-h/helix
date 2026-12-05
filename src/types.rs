@@ -502,6 +502,48 @@ pub struct Checker {
     /// an absent field, as the form promises — with call-site specialization, a constructor's
     /// result is a known shape, and there absence is the normal case.
     literal_temps: FxHashSet<String>,
+    /// The editor's recorder (ADR 0078 D3), `None` in every run. When present, it is told the
+    /// type of every positioned expression this check synthesizes, and handed the whole
+    /// environment at one requested position. A recorder only: nothing it holds is read back
+    /// by the check, so a type, an error or the receiver map cannot depend on it.
+    probe: Option<Box<Probe>>,
+}
+
+/// What the language server asks the checker to record (ADR 0078 D3): the type of every
+/// positioned expression, by its `(line, col)` — the last synthesized at a position wins, which
+/// is the OUTERMOST of the nodes a desugaring put there — and, when `cursor` is set, the whole
+/// environment as it stood when the expression at `cursor` was reached.
+#[derive(Default)]
+pub struct Probe {
+    pub facts: FxHashMap<(usize, usize), Fact>,
+    /// The position whose scope is wanted (completion's "what is in scope here").
+    pub cursor: Option<(usize, usize)>,
+    /// Every name bound when the expression at `cursor` was reached, with its type.
+    pub scope: Option<Vec<(String, Type)>>,
+    /// The global lines facts are recorded for (an editor asks about one file, not the
+    /// standard library under it); every line when `None`.
+    pub lines: Option<std::ops::Range<usize>>,
+}
+
+/// One recorded expression.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "lsp"), allow(dead_code))]
+pub struct Fact {
+    /// The expression's type.
+    pub ty: Type,
+    /// For a call by name, the type the name had where it was called (a function's signature).
+    pub callee: Option<Type>,
+}
+
+/// What [`check_for_editor`] answers: every top-level statement's error (not only the first),
+/// what the probe recorded, and every name bound at the end of the program with its type.
+#[cfg(feature = "lsp")]
+pub struct EditorCheck {
+    pub errors: Vec<HelixError>,
+    pub probe: Probe,
+    pub globals: Vec<(String, Type)>,
+    /// The receiver map [`check`] answers, for the passes after it (the fold).
+    pub types: TypeMap,
 }
 
 /// A checked function's parameters and body (see [`Checker::fn_bodies`]).
@@ -546,6 +588,7 @@ impl Checker {
             recording: true,
             literal_temps: FxHashSet::default(),
             fn_globals: FxHashSet::default(),
+            probe: None,
         }
     }
 
@@ -874,7 +917,42 @@ impl Checker {
         }
     }
 
+    /// The type of `e`. With no probe (every run) this is [`Checker::synth_node`] and one
+    /// predictable branch; with one, the expression's type is recorded on the way out.
+    #[inline]
     fn synth(&mut self, e: &Expr) -> Result<Type, HelixError> {
+        if self.probe.is_none() {
+            return self.synth_node(e);
+        }
+        self.synth_probed(e)
+    }
+
+    /// [`Checker::synth`] with the editor's recorder present (ADR 0078 D3).
+    #[cold]
+    #[inline(never)]
+    fn synth_probed(&mut self, e: &Expr) -> Result<Type, HelixError> {
+        let at = e.position();
+        if let Some(p) = self.probe.as_deref_mut()
+            && p.cursor == Some(at)
+            && p.scope.is_none()
+        {
+            p.scope = Some(self.env.iter().map(|(k, t)| (k.clone(), t.clone())).collect());
+        }
+        let t = self.synth_node(e)?;
+        let wanted = |p: &Probe| p.lines.as_ref().is_none_or(|r| r.contains(&at.0));
+        if at != (0, 0) && self.recording && self.probe.as_deref().is_some_and(wanted) {
+            let callee = match e {
+                Expr::Call { name, .. } => self.env.get(name).cloned(),
+                _ => None,
+            };
+            if let Some(p) = self.probe.as_deref_mut() {
+                p.facts.insert(at, Fact { ty: t.clone(), callee });
+            }
+        }
+        Ok(t)
+    }
+
+    fn synth_node(&mut self, e: &Expr) -> Result<Type, HelixError> {
         match e {
             Expr::Int(_) => Ok(Type::Int),
             Expr::Float(_) => Ok(Type::Float),
@@ -1533,6 +1611,83 @@ pub fn check(program: &[Stmt]) -> Result<TypeMap, HelixError> {
     checked
 }
 
+/// The checker for an editor (ADR 0078 D3): [`check`]'s passes, with `probe` recording, and
+/// every top-level statement checked even after one fails — a failed statement's name is bound
+/// as `Unknown`, so one error does not cascade into the next statement's. Never used by a run.
+#[cfg(feature = "lsp")]
+pub fn check_for_editor(program: &[Stmt], probe: Probe) -> EditorCheck {
+    EditorBase::new(&[]).check(program, probe)
+}
+
+/// A checker that has checked the modules under an editor's file, kept so that each check of
+/// the file itself starts from it (ADR 0078 D3): the modules a file imports are checked once,
+/// not once a keystroke. The modules come first in a loaded program and never name the file's
+/// own names, so checking them, then the file, is checking the program.
+#[cfg(feature = "lsp")]
+pub struct EditorBase {
+    checker: Checker,
+    /// The modules' own errors.
+    pub errors: Vec<HelixError>,
+}
+
+#[cfg(feature = "lsp")]
+impl EditorBase {
+    pub fn new(modules: &[Stmt]) -> EditorBase {
+        let mut checker = Checker::new();
+        let mut errors: Vec<HelixError> = duplicate_fn(modules).into_iter().collect();
+        declare(&mut checker, modules);
+        exec_all(&mut checker, modules, &mut errors);
+        // The receiver map is keyed by the address of each expression, which a later check
+        // of other statements cannot use.
+        checker.types = TypeMap::default();
+        EditorBase { checker, errors }
+    }
+
+    /// Check `program` — the statements after the modules — as [`check_for_editor`] checks a
+    /// whole program.
+    pub fn check(&self, program: &[Stmt], probe: Probe) -> EditorCheck {
+        let c = &self.checker;
+        let mut checker = Checker {
+            env: c.env.clone(),
+            types: TypeMap::default(),
+            mut_globals: c.mut_globals.clone(),
+            fn_decls: c.fn_decls.clone(),
+            value_globals: c.value_globals.clone(),
+            deferred_globals: c.deferred_globals.clone(),
+            fn_globals: c.fn_globals.clone(),
+            fn_bodies: c.fn_bodies.clone(),
+            specialized: c.specialized.clone(),
+            specializing: FxHashSet::default(),
+            specializations: c.specializations,
+            recording: true,
+            literal_temps: c.literal_temps.clone(),
+            probe: Some(Box::new(probe)),
+        };
+        let mut errors: Vec<HelixError> = duplicate_fn(program).into_iter().collect();
+        declare(&mut checker, program);
+        exec_all(&mut checker, program, &mut errors);
+        let globals = checker.env.iter().map(|(k, t)| (k.clone(), t.clone())).collect();
+        let probe = checker.probe.take().map(|b| *b).unwrap_or_default();
+        EditorCheck { errors, probe, globals, types: checker.types }
+    }
+}
+
+/// Check every statement, collecting each one's error: a value that failed is bound as
+/// `Unknown`, so its uses are not reported again.
+#[cfg(feature = "lsp")]
+fn exec_all(checker: &mut Checker, program: &[Stmt], errors: &mut Vec<HelixError>) {
+    for s in program {
+        if let Err(e) = checker.exec_stmt(s) {
+            errors.push(e);
+            if let Stmt::Assign { name, .. } = s {
+                checker.value_globals.insert(name.clone());
+                checker.env.insert(name.clone(), Type::Unknown);
+            }
+        }
+    }
+    crate::parser::forget_loop_locals();
+}
+
 /// [`check`]'s driver, answering the checker itself: its `specializations` counter is what
 /// the test of the specialization's bound reads.
 fn check_program(program: &[Stmt]) -> Result<Checker, HelixError> {
@@ -1554,12 +1709,24 @@ fn check_program(program: &[Stmt]) -> Result<Checker, HelixError> {
     // function three lines above the one it defined (§1.59); with a different arity, an
     // arity error at a call, in the callee's module, on a comment line. The loader
     // namespaces each module's names, so only one file's own duplicates reach this.
+    if let Some(e) = duplicate_fn(program) {
+        return Err(e);
+    }
+    declare(&mut checker, program);
+    for s in program {
+        checker.exec_stmt(s)?;
+    }
+    Ok(checker)
+}
+
+/// A top-level `fn` defined twice in one file (see [`check_program`]).
+fn duplicate_fn(program: &[Stmt]) -> Option<HelixError> {
     let mut defined: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for s in program {
         if let Stmt::Func { name, line, col, .. } = s {
             if let Some(first) = defined.get(name.as_str()) {
                 let shown = crate::module::bare_name(name);
-                return Err(HelixError::new(
+                return Some(HelixError::new(
                     format!("`{shown}` is defined twice: first at {}, and again here", crate::module::describe_line(*first)),
                     *line,
                     *col,
@@ -1571,6 +1738,12 @@ fn check_program(program: &[Stmt]) -> Result<Checker, HelixError> {
             defined.insert(name.as_str(), *line);
         }
     }
+    None
+}
+
+/// Declare every top-level `fn`'s signature, and note every top-level value's name, before any
+/// statement is checked (see [`check_program`]).
+fn declare(checker: &mut Checker, program: &[Stmt]) {
     for s in program {
         if let Stmt::Func { name, params, defaults, ret, .. } = s
             && crate::registry::lookup(name).is_none()
@@ -1602,10 +1775,6 @@ fn check_program(program: &[Stmt]) -> Result<Checker, HelixError> {
             checker.deferred_globals.insert(name.clone());
         }
     }
-    for s in program {
-        checker.exec_stmt(s)?;
-    }
-    Ok(checker)
 }
 
 
