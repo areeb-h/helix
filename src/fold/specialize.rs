@@ -58,7 +58,7 @@
 //! `HELIX_NOSPECIALIZE=1` turns the pass off for an A/B, as `HELIX_NOFOLD=1` turns off the
 //! fold it rides on; `HELIX_FOLD_DUMP` prints what the pass made.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 
 use crate::ast::{BinOp, Expr, InterpPart, Stmt, TypeAnn};
@@ -273,7 +273,7 @@ struct MemoEntry {
 
 pub(crate) struct Specializer<'t> {
     types: &'t mut TypeMap,
-    funcs: HashMap<String, FnDef>,
+    funcs: FxHashMap<String, FnDef>,
     /// What each (function, knowledge) became, the depth it was made AT, and whether the
     /// ceiling CUT IT SHORT — whether any call beneath it was refused for depth. A clone cut
     /// short had less room than a shallower site would give it, so a request from one
@@ -282,7 +282,7 @@ pub(crate) struct Specializer<'t> {
     /// NOT cut short is what every site would get, and is never made twice: the first cut
     /// of this rule remade on depth alone, and the field build's harness kept 54 more clones
     /// — identical bodies under new names — for 8% more `check` and nothing at run time.
-    memo: HashMap<(String, Vec<Binding>), MemoEntry>,
+    memo: FxHashMap<(String, Vec<Binding>), MemoEntry>,
     /// Whether the clone being made has met the ceiling anywhere beneath it.
     truncated: bool,
     total: usize,
@@ -297,16 +297,16 @@ pub(crate) struct Specializer<'t> {
     /// recursion, and what it passes down is measured against this.
     building: Vec<(String, Vec<Binding>, usize)>,
     next_id: usize,
-    devirt: HashMap<(String, String), Option<String>>,
+    devirt: FxHashMap<(String, String), Option<String>>,
     /// The same, by the closure ITSELF. A spread copies a closure value, so for `P = M.on(db)`
     /// the field `P.sql` holds the very closure `M.sql` holds, and both calls become ONE
     /// function — no second copy, none of its clones made twice. The `Rc` is kept so the
     /// address stays that closure's for as long as it is a key.
-    devirt_by_closure: HashMap<usize, (Rc<FuncVal>, Option<String>)>,
+    devirt_by_closure: FxHashMap<usize, (Rc<FuncVal>, Option<String>)>,
     /// Closure-valued fields of top-level records BUILT AT RUN TIME, by record name, as the
     /// abstract evaluation of their initializers found them (`bound.rs`, §1.62). Filled on
     /// first use, and only once the binding's statement has been walked.
-    bound: HashMap<String, Vec<(String, Rc<FuncVal>)>>,
+    bound: FxHashMap<String, Vec<(String, Rc<FuncVal>)>>,
     /// Clones and devirtualized functions, to be appended to the program.
     pending: Vec<Stmt>,
     /// How many of `pending` the sandbox has been handed already.
@@ -317,13 +317,13 @@ pub(crate) struct Specializer<'t> {
     held: Vec<(String, Value)>,
     /// Top-level names that are globals inside a clone: the program's immutable bindings,
     /// and the ones this pass hoisted.
-    globals: HashSet<String>,
+    globals: FxHashSet<String>,
     enabled: bool,
 }
 
 impl<'t> Specializer<'t> {
     pub(crate) fn new(program: &[Stmt], types: &'t mut TypeMap, enabled: bool) -> Self {
-        let assigned: HashSet<&str> = program
+        let assigned: FxHashSet<&str> = program
             .iter()
             .flat_map(|s| match s {
                 Stmt::Assign { name, .. } => vec![name.as_str()],
@@ -333,14 +333,14 @@ impl<'t> Specializer<'t> {
         // A top-level immutable name is a global inside a clone: `grp = NOGROUP` then
         // `grp.by` folds through the held record. (One the sandbox turns out not to hold
         // folds nothing and costs nothing but a memo key of its own.)
-        let globals: HashSet<String> = program
+        let globals: FxHashSet<String> = program
             .iter()
             .flat_map(|s| match s {
                 Stmt::Assign { name, mutable: false, .. } => vec![name.clone()],
                 _ => Vec::new(),
             })
             .collect();
-        let mut funcs = HashMap::new();
+        let mut funcs = FxHashMap::default();
         for s in program {
             if let Stmt::Func { name, params, defaults, ret, body, line, col, .. } = s
                 && !assigned.contains(name.as_str())
@@ -367,7 +367,7 @@ impl<'t> Specializer<'t> {
         Specializer {
             types,
             funcs,
-            memo: HashMap::new(),
+            memo: FxHashMap::default(),
             total: 0,
             nodes: 0,
             budget: MAX_CLONE_NODES,
@@ -375,9 +375,9 @@ impl<'t> Specializer<'t> {
             truncated: false,
             building: Vec::new(),
             next_id: 1,
-            devirt: HashMap::new(),
-            devirt_by_closure: HashMap::new(),
-            bound: HashMap::new(),
+            devirt: FxHashMap::default(),
+            devirt_by_closure: FxHashMap::default(),
+            bound: FxHashMap::default(),
             pending: Vec::new(),
             handed: 0,
             hoisted: Vec::new(),
@@ -491,7 +491,7 @@ impl<'t> Specializer<'t> {
         for b in bound {
             env.shadow(b);
         }
-        let mut globals = HashSet::new();
+        let mut globals = FxHashSet::default();
         crate::visit::walk_expr(e, &mut |x| {
             if let Expr::Ident { name, .. } = x
                 && held(name)
@@ -713,7 +713,7 @@ impl<'t> Specializer<'t> {
         // without one (a frame, a closure over a closure) leaves the call as it is.
         let mut hoisted = Vec::new();
         let mut held = Vec::new();
-        let mut renames: HashMap<String, String> = HashMap::new();
+        let mut renames: FxHashMap<String, String> = FxHashMap::default();
         for (cname, cval) in fv.captured.iter() {
             let hname = format!("{name}${cname}");
             let mut budget = crate::fold::MAX_LITERAL_NODES;
@@ -1215,7 +1215,7 @@ impl<'t> Specializer<'t> {
 /// What is known of `e` under `env`; a top-level name outside `env` is a `Global` when the
 /// sandbox holds it (`globals`), and `Any` otherwise — a name that folds nothing keys
 /// nothing.
-fn binding_of(e: &Expr, env: &Env, globals: &HashSet<String>) -> Binding {
+fn binding_of(e: &Expr, env: &Env, globals: &FxHashSet<String>) -> Binding {
     match e {
         Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Missing => {
             Lit::from_expr(e).map(Binding::Lit).unwrap_or(Binding::Any)
@@ -1224,7 +1224,7 @@ fn binding_of(e: &Expr, env: &Env, globals: &HashSet<String>) -> Binding {
             if fields.len() > MAX_KEYS {
                 return Binding::Any;
             }
-            let mut seen: HashSet<&str> = HashSet::new();
+            let mut seen: FxHashSet<&str> = FxHashSet::default();
             for (k, _) in fields {
                 if !seen.insert(k.as_str()) {
                     return Binding::Any;
@@ -1266,7 +1266,7 @@ enum Seq {
 /// or a name, field or element the call site is known to have written an array literal
 /// for, whose elements are then `e[i]` — or the literal itself, where the call site wrote
 /// a scalar.
-fn sequence_literal(e: &Expr, env: &Env, globals: &HashSet<String>) -> Option<Vec<Expr>> {
+fn sequence_literal(e: &Expr, env: &Env, globals: &FxHashSet<String>) -> Option<Vec<Expr>> {
     let seq = match e {
         Expr::Array(xs) | Expr::Tuple(xs) => Some(xs),
         Expr::Ident { name, .. } => match env.literal_of(name) {
@@ -1296,7 +1296,7 @@ fn sequence_literal(e: &Expr, env: &Env, globals: &HashSet<String>) -> Option<Ve
     )
 }
 
-fn recv_kind(e: &Expr, env: &Env, globals: &HashSet<String>) -> Option<Seq> {
+fn recv_kind(e: &Expr, env: &Env, globals: &FxHashSet<String>) -> Option<Seq> {
     match e {
         Expr::Array(_) => Some(Seq::Array),
         Expr::Tuple(_) => Some(Seq::Tuple),
@@ -1310,7 +1310,7 @@ fn recv_kind(e: &Expr, env: &Env, globals: &HashSet<String>) -> Option<Seq> {
 }
 
 /// A tuple or array literal whose every element is safe (see `sequence_literal`).
-fn is_safe_sequence(e: &Expr, env: &Env, globals: &HashSet<String>) -> bool {
+fn is_safe_sequence(e: &Expr, env: &Env, globals: &FxHashSet<String>) -> bool {
     matches!(e, Expr::Array(_) | Expr::Tuple(_)) && sequence_literal(e, env, globals).is_some()
 }
 
@@ -1318,7 +1318,7 @@ fn is_safe_sequence(e: &Expr, env: &Env, globals: &HashSet<String>) -> bool {
 /// stands in: it cannot raise and has nothing to run — a literal, a name, a present key
 /// of a shaped value, an element the call site is known to have written, a tuple, array
 /// or record of those.
-fn is_safe(e: &Expr, env: &Env, globals: &HashSet<String>) -> bool {
+fn is_safe(e: &Expr, env: &Env, globals: &FxHashSet<String>) -> bool {
     match e {
         Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Missing | Expr::Ident { .. } => true,
         Expr::Field { recv, name, .. } => {
@@ -1337,7 +1337,7 @@ fn is_safe(e: &Expr, env: &Env, globals: &HashSet<String>) -> bool {
 
 /// `is_safe` outside any clone: a literal, a name, or a tuple, array or record of those.
 pub(crate) fn is_trivially_safe(e: &Expr) -> bool {
-    is_safe(e, &Env::new(), &HashSet::new())
+    is_safe(e, &Env::new(), &FxHashSet::default())
 }
 
 /// `[e1, …].map(f)` as the array of `f` applied to each: `f` is a one-parameter lambda or an
@@ -1416,7 +1416,7 @@ fn binds_it(name: &str) -> bool {
 /// The literal a receiver stands for, when a name is bound to one — by a `let`, or by the
 /// call site's array literal whose elements are all scalars — so a method on it can be
 /// evaluated as a method on the literal.
-fn literal_receiver(recv: &Expr, env: &Env, globals: &HashSet<String>) -> Option<Expr> {
+fn literal_receiver(recv: &Expr, env: &Env, globals: &FxHashSet<String>) -> Option<Expr> {
     if let Expr::Ident { name, .. } = recv
         && let Some(lit) = env.literal_of(name)
         && simplify::is_literal(lit)

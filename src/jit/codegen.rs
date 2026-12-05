@@ -2,7 +2,7 @@
 //! emits or finalizes native code; the eligibility analysis it consults lives
 //! ungated in `super::analysis`, so bytecode never differs across builds.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I8, I64};
@@ -86,10 +86,10 @@ pub fn build(
     let tail_loop = tail_loopable_set(&funcs);
     // All user-function names — so the f64 kernel's inline builtins (`sqrt`/`abs`/`min`/
     // `max`) are recognized only when not shadowed by a user function of the same name.
-    let user_fns: HashSet<&str> = funcs.iter().map(|f| f.name).collect();
+    let user_fns: FxHashSet<&str> = funcs.iter().map(|f| f.name).collect();
     // Eligible user functions, declared first so kernels and other functions can call
     // them. Kept alive for the kernel-compilation blocks below.
-    let mut fn_ids: HashMap<&str, FuncId> = HashMap::new();
+    let mut fn_ids: FxHashMap<&str, FuncId> = FxHashMap::default();
     if !int_eligible.is_empty() {
         for f in &funcs {
             if int_eligible.contains(f.name) {
@@ -125,7 +125,7 @@ pub fn build(
             builder.switch_to_block(entry);
             builder.seal_block(entry);
 
-            let mut vars: HashMap<&str, Variable> = HashMap::new();
+            let mut vars: FxHashMap<&str, Variable> = FxHashMap::default();
             for (i, (pname, _)) in f.params.iter().enumerate() {
                 let pv = builder.block_params(entry)[i];
                 let var = builder.declare_var(kind.cl_type());
@@ -220,7 +220,7 @@ pub fn build(
 
                 // Parameters first, then the captures — the order `tail_loop_captures`
                 // returned them in, which is the order the VM marshals.
-                let mut vars: HashMap<&str, Variable> = HashMap::new();
+                let mut vars: FxHashMap<&str, Variable> = FxHashMap::default();
                 let mut param_vars: Vec<Variable> = Vec::with_capacity(nparams);
                 for i in 0..total {
                     let pv = builder.block_params(entry)[i];
@@ -281,8 +281,8 @@ pub fn build(
     // (a `Float`-parameter callee inside a map body): the sigs to marshal by, and their ids.
     // A function can hold more than one READING (see `mixed_fn_readings`); both maps list
     // them in the same order, so a reading's index is its key in each.
-    let mut mixed_sigs: HashMap<&str, Vec<MixedSig>> = HashMap::new();
-    let mut mixed_ids: HashMap<&str, Vec<FuncId>> = HashMap::new();
+    let mut mixed_sigs: FxHashMap<&str, Vec<MixedSig>> = FxHashMap::default();
+    let mut mixed_ids: FxHashMap<&str, Vec<FuncId>> = FxHashMap::default();
     // The same signatures in the OWNED, name-keyed shape the map analyses take — the twin of
     // what the bytecode compiler computed via `mixed_fn_sigs`, so compile gate and build gate
     // are reading one table.
@@ -346,8 +346,8 @@ pub fn build(
             builder.seal_block(entry);
 
             // Params: raw i64 slots; Float ones are bitcast back to f64 (pure bit move).
-            let mut vars: HashMap<&str, Variable> = HashMap::new();
-            let mut env: HashMap<&str, NumKind> = HashMap::new();
+            let mut vars: FxHashMap<&str, Variable> = FxHashMap::default();
+            let mut env: FxHashMap<&str, NumKind> = FxHashMap::default();
             let mut param_vars: Vec<Variable> = Vec::with_capacity(f.params.len());
             for (j, (pname, _)) in f.params.iter().enumerate() {
                 let raw = builder.block_params(entry)[j];
@@ -648,7 +648,7 @@ pub fn build(
         return None;
     }
 
-    let mut by_name: HashMap<String, NativeFn> = HashMap::new();
+    let mut by_name: FxHashMap<String, NativeFn> = FxHashMap::default();
     for (name, kind, id, arity) in compiled {
         let ptr = module.get_finalized_function(id);
         let entry = by_name
@@ -672,7 +672,7 @@ pub fn build(
     }
 
     // name -> (entry point, the globals to marshal in order, real arity)
-    let cap_fns: HashMap<String, (*const u8, Vec<String>, usize)> = compiled_caps
+    let cap_fns: FxHashMap<String, (*const u8, Vec<String>, usize)> = compiled_caps
         .into_iter()
         .map(|(name, id, caps, arity)| {
             (name, (module.get_finalized_function(id), caps, arity))
@@ -751,12 +751,12 @@ fn fusion_eligible(k: &crate::bytecode::FusedKernel, fns: &impl FnNames, user_fn
         // `bodies_eligible`. Scalar (1 body) over `{pa, pb}`; tuple (N>1) over the f64 slots
         // `{$acc0…, pb}` (the array element `pb` is `f64`).
         FusionSink::Reduce { pa, pb, bodies, float: true } if bodies.len() == 1 => {
-            float_reduce_body_eligible(&bodies[0], pa, pb, &HashSet::<&str>::new(), user_fns)
+            float_reduce_body_eligible(&bodies[0], pa, pb, &FxHashSet::<&str>::default(), user_fns)
         }
         FusionSink::Reduce { pb, bodies, float: true, .. } => {
             let n = bodies.len();
             (2..=MAX_ACC_SLOTS).contains(&n) && {
-                let mut binders: HashMap<&str, NumKind> = HashMap::new();
+                let mut binders: FxHashMap<&str, NumKind> = FxHashMap::default();
                 for &slot in ACC_IDENTS.iter().take(n) {
                     binders.insert(slot, NumKind::Float);
                 }
@@ -775,7 +775,7 @@ fn fusion_eligible(k: &crate::bytecode::FusedKernel, fns: &impl FnNames, user_fn
 fn define_fused_kernels(
     module: &mut JITModule,
     kernels: &[crate::bytecode::FusedKernel],
-    fn_ids: &HashMap<&str, FuncId>,
+    fn_ids: &FxHashMap<&str, FuncId>,
     eligible: &impl FnNames,
     user_fns: &impl FnNames,
     host: &HostFns,
@@ -806,7 +806,7 @@ fn define_fused_kernels(
                 && k.stages.is_empty()
                 && match &k.sink {
                     crate::bytecode::FusionSink::Reduce { pa, pb, bodies, .. } => {
-                        let mut binders: HashMap<&str, NumKind> = HashMap::new();
+                        let mut binders: FxHashMap<&str, NumKind> = FxHashMap::default();
                         binders.insert(pa.as_str(), NumKind::Float);
                         binders.insert(pb.as_str(), NumKind::Int);
                         infer_f64_typed(&bodies[0], &binders, user_fns) == Some(NumKind::Float)
@@ -859,7 +859,7 @@ fn define_array_kernels(
     kernels: &[crate::bytecode::ArrayKernel],
     tag: &str,
     shape: KernelShape,
-    fn_ids: &HashMap<&str, FuncId>,
+    fn_ids: &FxHashMap<&str, FuncId>,
     eligible: &impl FnNames,
     user_fns: &impl FnNames,
     elem_kind: NumKind,
@@ -873,7 +873,7 @@ fn define_array_kernels(
     float_caps: bool,
     // The mixed specializations a kernel body may CALL, and their codegen identities.
     msigs: &MixedSigTable,
-    mixed_ids: &HashMap<&str, Vec<FuncId>>,
+    mixed_ids: &FxHashMap<&str, Vec<FuncId>>,
     host: &HostFns,
 ) -> Vec<Option<FuncId>> {
     let mut ids: Vec<Option<FuncId>> = Vec::with_capacity(kernels.len());
@@ -1048,7 +1048,7 @@ fn define_array_kernels(
 /// very Rust functions the walker applies (`crate::jit::ffi`), so a kernel's answer is the
 /// interpreter's answer bit for bit. Threaded to every typed lowering through its context.
 struct HostFns {
-    unary: HashMap<&'static str, FuncId>,
+    unary: FxHashMap<&'static str, FuncId>,
     pow: FuncId,
 }
 
@@ -1058,7 +1058,7 @@ impl HostFns {
         sig1.call_conv = c_abi(module);
         sig1.params.push(AbiParam::new(F64));
         sig1.returns.push(AbiParam::new(F64));
-        let mut unary: HashMap<&'static str, FuncId> = HashMap::new();
+        let mut unary: FxHashMap<&'static str, FuncId> = FxHashMap::default();
         for (name, _) in crate::jit::JIT_HOST_UNARY {
             let id = module.declare_function(&format!("jit_host_{name}"), Linkage::Import, &sig1).ok()?;
             unary.insert(name, id);
@@ -1222,7 +1222,7 @@ fn define_scan_loop<'a>(
     bctx: &mut FunctionBuilderContext,
     fid: FuncId,
     rl: &'a crate::bytecode::ReduceLoop,
-    fn_ids: &HashMap<&'a str, FuncId>,
+    fn_ids: &FxHashMap<&'a str, FuncId>,
 ) -> Option<()> {
     ctx.func.signature.call_conv = c_abi(module);
     for _ in 0..5 {
@@ -1251,7 +1251,7 @@ fn define_scan_loop<'a>(
     // Bind the binders and the hoisted capture loads. Insertion order matters for nothing —
     // codegen resolves by name — but the caps' SLOT order is the stored capture order, which
     // the build gate proved identical to what the VM pushes.
-    let mut vars: HashMap<&'a str, Variable> = HashMap::new();
+    let mut vars: FxHashMap<&'a str, Variable> = FxHashMap::default();
     for (i, cap) in rl.captures.iter().enumerate() {
         let v = b.ins().load(I64, MemFlagsData::trusted(), caps_ptr, (i * 8) as i32);
         let cv = b.declare_var(I64);
@@ -1311,7 +1311,7 @@ fn define_reduce_loop(
     bctx: &mut FunctionBuilderContext,
     fid: FuncId,
     rl: &crate::bytecode::ReduceLoop,
-    fn_ids: &HashMap<&str, FuncId>,
+    fn_ids: &FxHashMap<&str, FuncId>,
     mixed: &MixedTables,
     host: &HostFns,
 ) -> Option<()> {
@@ -1454,7 +1454,7 @@ fn define_reduce_loop(
             b.def_var(m, zero); // partials start at the additive identity; `init` is added at exit
         }
         let pb_var = b.declare_var(I64); // rebound to `x+d` before lowering `term`
-        let mut vars: HashMap<&str, Variable> = HashMap::new();
+        let mut vars: FxHashMap<&str, Variable> = FxHashMap::default();
         vars.insert(rl.pb.as_str(), pb_var);
         for (j, cap) in rl.captures.iter().enumerate() {
             if let Some(&cv) = cap_vars.get(j) {
@@ -1554,7 +1554,7 @@ fn define_reduce_loop(
 
     b.switch_to_block(body_blk);
     b.seal_block(body_blk);
-    let mut vars: HashMap<&str, Variable> = HashMap::new();
+    let mut vars: FxHashMap<&str, Variable> = FxHashMap::default();
     if scalar {
         vars.insert(rl.pa.as_str(), acc_vars[0]);
     } else {
@@ -1579,7 +1579,7 @@ fn define_reduce_loop(
     if float {
         // f64 fold over the i64 counter `pb`: typed per-node (roots are `f64`, eligibility-
         // guaranteed). Scalar binds `pa`; a tuple binds the `$acc{k}` slots. `vars` is unused.
-        let mut binders: HashMap<&str, (Variable, NumKind)> = HashMap::new();
+        let mut binders: FxHashMap<&str, (Variable, NumKind)> = FxHashMap::default();
         if scalar {
             binders.insert(rl.pa.as_str(), (acc_vars[0], NumKind::Float));
         } else {
@@ -1591,7 +1591,7 @@ fn define_reduce_loop(
         // ArrayF64 captures (v1b float dot-product): each `cap_var` holds the packed f64-array
         // base pointer; the `Index` arm reads `arr[pb]` from it. Scalar float reduces only;
         // empty for the capture-free scalar/tuple float folds.
-        let mut arrays: HashMap<&str, Variable> = HashMap::new();
+        let mut arrays: FxHashMap<&str, Variable> = FxHashMap::default();
         for (j, cap) in rl.captures.iter().enumerate() {
             if let Some(&cv) = cap_vars.get(j) {
                 match cap.kind {
@@ -1692,13 +1692,13 @@ fn define_array_kernel<'a>(
     fid: FuncId,
     k: &'a crate::bytecode::ArrayKernel,
     shape: KernelShape,
-    fn_ids: &HashMap<&'a str, FuncId>,
+    fn_ids: &FxHashMap<&'a str, FuncId>,
     elem_kind: NumKind,
     mixed_root: Option<NumKind>,
     value_scalars: bool,
     float_caps: bool,
     msigs: &MixedSigTable,
-    mixed_ids: &HashMap<&str, Vec<FuncId>>,
+    mixed_ids: &FxHashMap<&str, Vec<FuncId>>,
     host: &HostFns,
 ) -> Option<()> {
     // Element + capture values are `i64` (map over an `Int` array) or `f64` (map over a
@@ -1833,7 +1833,7 @@ fn define_array_kernel<'a>(
     let elem_var = b.declare_var(elem_ty);
     b.def_var(elem_var, elem);
 
-    let mut vars: HashMap<&'a str, Variable> = HashMap::new();
+    let mut vars: FxHashMap<&'a str, Variable> = FxHashMap::default();
     vars.insert(k.binder.as_str(), elem_var);
     // Bind each captured variable to its pre-hoisted entry-block load (loop-invariant;
     // `caps[j]` is `i64` for an `Int` kernel, `f64` for a `Float` one — the VM coerces).
@@ -1890,7 +1890,7 @@ fn define_array_kernel<'a>(
             // The `ScalarValue` caps ride as `f64` in this kernel — hand their names to the
             // typed codegen so its `Ident` arm types them `Float` (the prologue loaded them
             // F64). In the value-scalar variant EVERY capture rides that way.
-            let f64_scalars: HashSet<&str> = if promote_caps {
+            let f64_scalars: FxHashSet<&str> = if promote_caps {
                 k.captures.iter().map(|c| c.name.as_str()).collect()
             } else {
                 k.captures
@@ -2001,7 +2001,7 @@ fn define_fused_kernel<'a>(
     bctx: &mut FunctionBuilderContext,
     fid: FuncId,
     k: &'a crate::bytecode::FusedKernel,
-    fn_ids: &HashMap<&'a str, FuncId>,
+    fn_ids: &FxHashMap<&'a str, FuncId>,
     host: &HostFns,
     int_src: bool,
 ) -> Option<()> {
@@ -2128,13 +2128,13 @@ fn define_fused_kernel<'a>(
     for stage in &k.stages {
         match stage {
             FusionStage::Map { binder, body: bexpr } => {
-                let mut vars: HashMap<&'a str, Variable> = HashMap::new();
+                let mut vars: FxHashMap<&'a str, Variable> = FxHashMap::default();
                 vars.insert(binder.as_str(), cur_var);
                 let nv = gen_value(&mut b, bexpr, &mut vars, fn_ids, module, NumKind::Int);
                 b.def_var(cur_var, nv);
             }
             FusionStage::Filter { binder, body: bexpr } => {
-                let mut vars: HashMap<&'a str, Variable> = HashMap::new();
+                let mut vars: FxHashMap<&'a str, Variable> = FxHashMap::default();
                 vars.insert(binder.as_str(), cur_var);
                 let keep = gen_cond(&mut b, bexpr, &mut vars, fn_ids, module, NumKind::Int, None);
                 let accept = b.create_block();
@@ -2161,12 +2161,12 @@ fn define_fused_kernel<'a>(
             if float_tuple {
                 // N `f64` slots → N components, typed per-node over `{$acc0…(Float), pb(Float
                 // element)}`, computed from the OLD slots then assigned.
-                let mut binders: HashMap<&str, (Variable, NumKind)> = HashMap::new();
+                let mut binders: FxHashMap<&str, (Variable, NumKind)> = FxHashMap::default();
                 for (k2, &v) in acc_vars.iter().enumerate() {
                     binders.insert(ACC_IDENTS[k2], (v, NumKind::Float));
                 }
                 binders.insert(pb.as_str(), (cur_var, NumKind::Float));
-                let no_arrays: HashMap<&str, Variable> = HashMap::new();
+                let no_arrays: FxHashMap<&str, Variable> = FxHashMap::default();
                 // No poison and no mixed table: this shape admits no user call at all (its
                 // analysis `infer_f64_typed` guards its call arm on `!user_fns.contains`).
                 let mut cx = F64Ctx {
@@ -2185,7 +2185,7 @@ fn define_fused_kernel<'a>(
                 }
             } else if tuple_reduce {
                 // N slots → N components, computed from the OLD slots then assigned.
-                let mut vars: HashMap<&'a str, Variable> = HashMap::new();
+                let mut vars: FxHashMap<&'a str, Variable> = FxHashMap::default();
                 for (k2, &v) in acc_vars.iter().enumerate() {
                     vars.insert(ACC_IDENTS[k2], v);
                 }
@@ -2202,12 +2202,12 @@ fn define_fused_kernel<'a>(
                 // element)}` — the same lowering the tuple form uses, and the twin of the
                 // `infer_f64_typed` gate that admitted the body, so the transcendentals, `**`,
                 // `let` and negation compile here too. No poison: the gate admits no `/`.
-                let mut binders: HashMap<&str, (Variable, NumKind)> = HashMap::new();
+                let mut binders: FxHashMap<&str, (Variable, NumKind)> = FxHashMap::default();
                 binders.insert(pa.as_str(), (sink_var, NumKind::Float));
                 // The element is an Int in the Int-source twin: the typed lowering promotes it
                 // exactly where the interpreter's `arith` does.
                 binders.insert(pb.as_str(), (cur_var, if int_src { NumKind::Int } else { NumKind::Float }));
-                let no_arrays: HashMap<&str, Variable> = HashMap::new();
+                let no_arrays: FxHashMap<&str, Variable> = FxHashMap::default();
                 let mut cx = F64Ctx {
                     binders: &mut binders,
                     arrays: &no_arrays,
@@ -2220,7 +2220,7 @@ fn define_fused_kernel<'a>(
                 let (nacc, _) = gen_f64_typed(&mut b, &bodies[0], &mut cx);
                 b.def_var(sink_var, nacc);
             } else {
-                let mut vars: HashMap<&'a str, Variable> = HashMap::new();
+                let mut vars: FxHashMap<&'a str, Variable> = FxHashMap::default();
                 vars.insert(pa.as_str(), sink_var);
                 vars.insert(pb.as_str(), cur_var);
                 let nacc = gen_value(&mut b, &bodies[0], &mut vars, fn_ids, module, NumKind::Int);
@@ -2288,8 +2288,8 @@ struct TailLoop<'p> {
 fn gen_tail<'a>(
     b: &mut FunctionBuilder,
     e: &'a Expr,
-    vars: &mut HashMap<&'a str, Variable>,
-    fn_ids: &HashMap<&str, FuncId>,
+    vars: &mut FxHashMap<&'a str, Variable>,
+    fn_ids: &FxHashMap<&str, FuncId>,
     module: &mut JITModule,
     kind: NumKind,
     tl: &TailLoop,
@@ -2391,8 +2391,8 @@ fn shift_guard(b: &mut FunctionBuilder, rv: ClValue, poison: Block) {
 fn gen_value_env<'a>(
     b: &mut FunctionBuilder,
     e: &'a Expr,
-    vars: &HashMap<&'a str, Variable>,
-    env: &HashMap<&'a str, NumKind>,
+    vars: &FxHashMap<&'a str, Variable>,
+    env: &FxHashMap<&'a str, NumKind>,
     module: &mut JITModule,
     tl: &MixedTail,
 ) -> (ClValue, NumKind) {
@@ -2637,8 +2637,8 @@ fn gen_value_env<'a>(
 fn gen_cond_env<'a>(
     b: &mut FunctionBuilder,
     e: &'a Expr,
-    vars: &HashMap<&'a str, Variable>,
-    env: &HashMap<&'a str, NumKind>,
+    vars: &FxHashMap<&'a str, Variable>,
+    env: &FxHashMap<&'a str, NumKind>,
     module: &mut JITModule,
     tl: &MixedTail,
 ) -> ClValue {
@@ -2713,11 +2713,11 @@ struct MixedTail<'p> {
     poison_ptr: ClValue,
     /// The mixed siblings this body may call (all declared before any body is
     /// defined, so a later function can call an earlier one — `escape` → `step`).
-    sigs: &'p HashMap<&'p str, Vec<MixedSig>>,
+    sigs: &'p FxHashMap<&'p str, Vec<MixedSig>>,
     /// Their codegen identities, keyed by the same names and listed by the same reading
     /// index — parallel to `sigs`, which is id-free so its inference can also run at
     /// bytecode-compile time.
-    ids: &'p HashMap<&'p str, Vec<FuncId>>,
+    ids: &'p FxHashMap<&'p str, Vec<FuncId>>,
     /// The host functions a body may call: the transcendentals and `**`.
     host: &'p HostFns,
 }
@@ -2730,8 +2730,8 @@ struct MixedTail<'p> {
 fn gen_tail_mixed<'a>(
     b: &mut FunctionBuilder,
     e: &'a Expr,
-    vars: &mut HashMap<&'a str, Variable>,
-    env: &mut HashMap<&'a str, NumKind>,
+    vars: &mut FxHashMap<&'a str, Variable>,
+    env: &mut FxHashMap<&'a str, NumKind>,
     module: &mut JITModule,
     tl: &MixedTail,
 ) {
@@ -2811,8 +2811,8 @@ fn gen_tail_mixed<'a>(
 fn gen_value<'a>(
     b: &mut FunctionBuilder,
     e: &'a Expr,
-    vars: &mut HashMap<&'a str, Variable>,
-    fn_ids: &HashMap<&str, FuncId>,
+    vars: &mut FxHashMap<&'a str, Variable>,
+    fn_ids: &FxHashMap<&str, FuncId>,
     module: &mut JITModule,
     kind: NumKind,
 ) -> ClValue {
@@ -2983,8 +2983,8 @@ fn gen_match<'a>(
     b: &mut FunctionBuilder,
     scrutinee: &'a Expr,
     arms: &'a [crate::ast::MatchArm],
-    vars: &mut HashMap<&'a str, Variable>,
-    fn_ids: &HashMap<&str, FuncId>,
+    vars: &mut FxHashMap<&'a str, Variable>,
+    fn_ids: &FxHashMap<&str, FuncId>,
     module: &mut JITModule,
     kind: NumKind,
 ) -> ClValue {
@@ -3032,7 +3032,7 @@ fn gen_match<'a>(
     b.use_var(rvar)
 }
 
-fn restore_var<'a>(vars: &mut HashMap<&'a str, Variable>, name: &'a str, prev: Option<Variable>) {
+fn restore_var<'a>(vars: &mut FxHashMap<&'a str, Variable>, name: &'a str, prev: Option<Variable>) {
     match prev {
         Some(p) => {
             vars.insert(name, p);
@@ -3051,8 +3051,8 @@ fn gen_arm_cond<'a>(
     sv: ClValue,
     pattern: &'a crate::ast::Pattern,
     guard: &'a Option<Expr>,
-    vars: &mut HashMap<&'a str, Variable>,
-    fn_ids: &HashMap<&str, FuncId>,
+    vars: &mut FxHashMap<&'a str, Variable>,
+    fn_ids: &FxHashMap<&str, FuncId>,
     module: &mut JITModule,
 ) -> ClValue {
     use crate::ast::Pattern;
@@ -3097,7 +3097,7 @@ fn gen_arm_cond<'a>(
 /// pointer). Bundled so the walker's signature stays readable.
 struct MixedCallCtx<'c> {
     sigs: &'c MixedSigTable,
-    ids: &'c HashMap<&'c str, Vec<FuncId>>,
+    ids: &'c FxHashMap<&'c str, Vec<FuncId>>,
     poison_cell: cranelift_codegen::ir::StackSlot,
 }
 
@@ -3106,7 +3106,7 @@ struct MixedCallCtx<'c> {
 /// there is a `FunctionBuilder`, which is inside the builder, not at its call site.
 struct MixedTables<'c> {
     sigs: &'c MixedSigTable,
-    ids: &'c HashMap<&'c str, Vec<FuncId>>,
+    ids: &'c FxHashMap<&'c str, Vec<FuncId>>,
 }
 
 /// Everything [`gen_value_typed`] threads through its recursion unchanged. Bundled for the
@@ -3114,16 +3114,16 @@ struct MixedTables<'c> {
 /// seven identical arguments at each one buries the single argument that actually differs.
 struct TypedCtx<'a, 'c> {
     /// Kernel-local Cranelift variables, keyed by the name the body uses.
-    vars: &'c HashMap<&'a str, Variable>,
+    vars: &'c FxHashMap<&'a str, Variable>,
     /// The map/filter binder — the element, never a capture.
     binder: &'c str,
     /// The binder's kind: `Int` (an `i64` element — every Int-source family) or `Float` (the
     /// Floats-source typed map, whose element is an `f64`).
     binder_kind: NumKind,
     /// Captures the prologue loaded as `F64`, so the `Ident` arm types them `Float`.
-    f64_scalars: &'c HashSet<&'a str>,
+    f64_scalars: &'c FxHashSet<&'a str>,
     /// Monomorphized user functions this kernel may call directly.
-    fn_ids: &'c HashMap<&'a str, FuncId>,
+    fn_ids: &'c FxHashMap<&'a str, FuncId>,
     module: &'c mut JITModule,
     mixed: &'c MixedCallCtx<'c>,
     /// The kernel's poison accumulator (`i64`, 0 = clean). The raising-rounder arm ORs 1 into
@@ -3576,8 +3576,8 @@ fn gen_cond_typed<'a>(
 fn gen_cond<'a>(
     b: &mut FunctionBuilder,
     e: &'a Expr,
-    vars: &mut HashMap<&'a str, Variable>,
-    fn_ids: &HashMap<&str, FuncId>,
+    vars: &mut FxHashMap<&'a str, Variable>,
+    fn_ids: &FxHashMap<&str, FuncId>,
     module: &mut JITModule,
     kind: NumKind,
     // The f64 FILTER's NaN accumulator. The interpreter RAISES on a NaN operand in an
@@ -3665,13 +3665,13 @@ struct F64Ctx<'a, 'c> {
     /// two-lifetimed exactly like [`TypedCtx`]'s `vars`, for the same reason: a `let`
     /// local's name is borrowed from the BODY being lowered, not from the kernel's
     /// capture tables.
-    binders: &'c mut HashMap<&'a str, (Variable, NumKind)>,
+    binders: &'c mut FxHashMap<&'a str, (Variable, NumKind)>,
     /// `ArrayF64` capture bases, for `arr[counter]` in the dot-product kernel.
-    arrays: &'c HashMap<&'a str, Variable>,
+    arrays: &'c FxHashMap<&'a str, Variable>,
     /// The kernel's `i8` poison accumulator, when it carries one.
     poison: Option<Variable>,
     /// Monomorphized `i64` user functions this kernel may call directly.
-    fn_ids: &'c HashMap<&'a str, FuncId>,
+    fn_ids: &'c FxHashMap<&'a str, FuncId>,
     module: &'c mut JITModule,
     /// Present only when the kernel carries poison — see the call arm.
     mixed: Option<&'c MixedCallCtx<'c>>,
@@ -3959,8 +3959,8 @@ fn gen_builtin_f64<'a>(
     b: &mut FunctionBuilder,
     name: &str,
     args: &'a [Expr],
-    vars: &mut HashMap<&'a str, Variable>,
-    fn_ids: &HashMap<&str, FuncId>,
+    vars: &mut FxHashMap<&'a str, Variable>,
+    fn_ids: &FxHashMap<&str, FuncId>,
     module: &mut JITModule,
 ) -> ClValue {
         match name {
@@ -3994,8 +3994,8 @@ fn gen_builtin_i64<'a>(
     b: &mut FunctionBuilder,
     name: &str,
     args: &'a [Expr],
-    vars: &mut HashMap<&'a str, Variable>,
-    fn_ids: &HashMap<&str, FuncId>,
+    vars: &mut FxHashMap<&'a str, Variable>,
+    fn_ids: &FxHashMap<&str, FuncId>,
     module: &mut JITModule,
 ) -> ClValue {
     match name {

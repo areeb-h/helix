@@ -22,7 +22,7 @@
 //! its arithmetic/boolean helpers (`interp::eval_binary`, `eval_unary`, …), so
 //! the VM can never silently disagree with the reference interpreter.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use crate::ast::{BinOp, Expr, InterpPart, Stmt, UnOp};
 use crate::value::Value;
@@ -380,10 +380,10 @@ pub struct Compiler {
     /// User functions the JIT can compile to pure `i64` natives — so a kernel/fused body
     /// may *call* them. Computed once (identically to `jit::build`) so the compile-time
     /// guard decision matches what the JIT will actually compile.
-    jit_fns: std::rc::Rc<std::collections::HashSet<String>>,
+    jit_fns: std::rc::Rc<rustc_hash::FxHashSet<String>>,
     /// The names in `func_names`, as a set — what the kernel analyses ask "is this callee
     /// the user's own?" of. Pushed to only through [`Compiler::push_func_name`].
-    user_fns: std::rc::Rc<std::collections::HashSet<String>>,
+    user_fns: std::rc::Rc<rustc_hash::FxHashSet<String>>,
     /// User functions that get a MIXED specialization, with their parameter kinds and return
     /// kind. The names alone are not enough to type a call inside a mixed map body — a
     /// `Float`-parameter callee needs its signature — so this carries them. Same
@@ -442,7 +442,7 @@ pub(crate) fn take_heads_for(body: &Expr, p: &str) -> Vec<String> {
         }
     };
     let mut idents = 0usize;
-    let mut reads: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut reads: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
     let mut rebound = false;
     let mut heads: Vec<String> = Vec::new();
     let mut in_lambda: Vec<String> = Vec::new();
@@ -617,7 +617,7 @@ pub fn compile_with_types(program: &[Stmt], types: Option<crate::types::TypeMap>
     #[cfg(test)]
     assert_eq!(
         *c.user_fns,
-        c.func_names.iter().cloned().collect::<std::collections::HashSet<_>>(),
+        c.func_names.iter().cloned().collect::<rustc_hash::FxHashSet<_>>(),
         "`user_fns` drifted from `func_names`"
     );
     let funcs: Vec<Chunk> = (0..c.funcs.len())

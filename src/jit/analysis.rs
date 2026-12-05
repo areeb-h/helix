@@ -4,7 +4,7 @@
 //! only whether a native kernel answers the guard differs.
 #![cfg_attr(not(feature = "jit"), allow(dead_code))]
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ast::{BinOp, Expr, Stmt, TypeAnn, UnOp};
 use crate::bytecode::{Capture, CaptureKind, IndexBound};
@@ -13,23 +13,23 @@ use super::{FnDef, NumKind, MAX_ARITY};
 
 /// The function names an analysis asks about — whether a call's callee is the user's own
 /// (`user_fns`) or one the JIT compiles (`fns`) — and the one question it asks of them.
-/// The JIT builds a `HashSet<&str>` from the program once; the bytecode compiler keeps
-/// a `HashSet<String>` that grows as it defines functions, shared through an `Rc` with
-/// each kernel site, where it used to collect a fresh `HashSet<&str>` of every function
+/// The JIT builds a `FxHashSet<&str>` from the program once; the bytecode compiler keeps
+/// a `FxHashSet<String>` that grows as it defines functions, shared through an `Rc` with
+/// each kernel site, where it used to collect a fresh `FxHashSet<&str>` of every function
 /// name per comprehension — a twentieth of a `std.ui` program's start-up.
 pub trait FnNames {
     fn contains(&self, name: &str) -> bool;
 }
 
-impl FnNames for HashSet<&str> {
+impl FnNames for FxHashSet<&str> {
     fn contains(&self, name: &str) -> bool {
-        HashSet::contains(self, name)
+        FxHashSet::contains(self, name)
     }
 }
 
-impl FnNames for HashSet<String> {
+impl FnNames for FxHashSet<String> {
     fn contains(&self, name: &str) -> bool {
-        HashSet::contains(self, name)
+        FxHashSet::contains(self, name)
     }
 }
 
@@ -52,7 +52,7 @@ impl<T: FnNames> FnNames for std::rc::Rc<T> {
 /// or reduce body may *call* them. Computed identically at bytecode-compile time (to
 /// decide whether to emit a guard) and at JIT-build time (to compile the kernel), so the
 /// two always agree. Platform-independent (only codegen is x86-64-gated).
-pub fn int_eligible_fns(program: &[Stmt]) -> std::collections::HashSet<String> {
+pub fn int_eligible_fns(program: &[Stmt]) -> rustc_hash::FxHashSet<String> {
     let funcs: Vec<FnDef> = program
         .iter()
         .filter_map(|s| match s {
@@ -67,7 +67,7 @@ pub fn int_eligible_fns(program: &[Stmt]) -> std::collections::HashSet<String> {
 /// JIT-eligible functions in `fns` — what `define_reduce_loop`/`define_fused_kernel` can
 /// lower. `fns` is empty for a self-contained body.
 pub fn reduce_loop_eligible(body: &Expr, pa: &str, pb: &str, fns: &impl FnNames) -> bool {
-    let mut locals: HashSet<&str> = HashSet::new();
+    let mut locals: FxHashSet<&str> = FxHashSet::default();
     locals.insert(pa);
     locals.insert(pb);
     value_eligible(body, fns, &locals, NumKind::Int)
@@ -94,7 +94,7 @@ pub fn reduce_loop_captures(
     pb: &str,
     fns: &impl FnNames,
 ) -> Option<IndexedCaptures> {
-    let mut locals: HashSet<&str> = HashSet::new();
+    let mut locals: FxHashSet<&str> = FxHashSet::default();
     locals.insert(pa);
     locals.insert(pb);
     let mut caps: Vec<Capture> = Vec::new();
@@ -191,7 +191,7 @@ fn relabel_value_scalars(caps: &mut [Capture], bounds: &[IndexBound], synth: &[(
 fn value_eligible_cap_indexed(
     e: &Expr,
     eligible: &impl FnNames,
-    locals: &HashSet<&str>,
+    locals: &FxHashSet<&str>,
     pb: &str,
     caps: &mut Vec<Capture>,
     bounds: &mut Vec<IndexBound>,
@@ -357,7 +357,7 @@ fn value_eligible_cap_indexed(
 fn cond_eligible_cap_indexed(
     e: &Expr,
     eligible: &impl FnNames,
-    locals: &HashSet<&str>,
+    locals: &FxHashSet<&str>,
     pb: &str,
     caps: &mut Vec<Capture>,
     bounds: &mut Vec<IndexBound>,
@@ -387,7 +387,7 @@ pub(crate) fn float_reduce_body_eligible<'e>(
     e: &'e Expr,
     pa: &str,
     pb: &str,
-    locals: &HashSet<&'e str>,
+    locals: &FxHashSet<&'e str>,
     user_fns: &impl FnNames,
 ) -> bool {
     // THE TYPED ANALYSIS, over `{pa, pb}` as Floats — the same pair (`infer_f64_typed` /
@@ -400,7 +400,7 @@ pub(crate) fn float_reduce_body_eligible<'e>(
     // be admitted for a lowering that compared a float against an `i64`. The gate and the
     // lowering are one analysis now, so no admitted shape can fail to build.
     let _ = locals; // every caller passes the empty set; `let` locals are scoped inside
-    let mut binders: HashMap<&str, NumKind> = HashMap::new();
+    let mut binders: FxHashMap<&str, NumKind> = FxHashMap::default();
     binders.insert(pa, NumKind::Float);
     binders.insert(pb, NumKind::Float);
     infer_f64_typed(e, &binders, user_fns) == Some(NumKind::Float)
@@ -412,7 +412,7 @@ pub(crate) fn float_reduce_body_eligible<'e>(
 /// dispatch and falls back otherwise.)
 pub fn reduce_jit_f64_body(init: &Expr, body: &Expr, pa: &str, pb: &str, user_fns: &impl FnNames) -> Option<Expr> {
     if init_admits_scalar_f64(init)
-        && float_reduce_body_eligible(body, pa, pb, &HashSet::<&str>::new(), user_fns)
+        && float_reduce_body_eligible(body, pa, pb, &FxHashSet::<&str>::default(), user_fns)
     {
         Some(body.clone())
     } else {
@@ -430,7 +430,7 @@ fn infer_reduce_f64_kind<'e>(
     e: &'e Expr,
     pa: &str,
     pb: &str,
-    locals: &HashMap<&'e str, NumKind>,
+    locals: &FxHashMap<&'e str, NumKind>,
     fns: &impl FnNames,
     user_fns: &impl FnNames,
     msigs: &MixedSigTable,
@@ -598,7 +598,7 @@ fn f64_range_body_eligible(
     user_fns: &impl FnNames,
     msigs: &MixedSigTable,
 ) -> bool {
-    infer_reduce_f64_kind(body, pa, pb, &HashMap::new(), fns, user_fns, msigs)
+    infer_reduce_f64_kind(body, pa, pb, &FxHashMap::default(), fns, user_fns, msigs)
         == Some(NumKind::Float)
 }
 
@@ -682,7 +682,7 @@ fn infer_f64_indexed<'e>(
     e: &'e Expr,
     pa: &str,
     pb: &str,
-    locals: &HashMap<&'e str, MixT>,
+    locals: &FxHashMap<&'e str, MixT>,
     out: &mut IndexedOut,
     fns: &impl FnNames,
     user_fns: &impl FnNames,
@@ -1004,7 +1004,7 @@ pub fn reduce_jit_f64_range_captures(
         return None;
     }
     let mut out = IndexedOut::default();
-    if infer_f64_indexed(body, pa, pb, &HashMap::new(), &mut out, fns, user_fns)
+    if infer_f64_indexed(body, pa, pb, &FxHashMap::default(), &mut out, fns, user_fns)
         == Some(MixT::GFloat)
         // Non-empty, NOT "contains an array". Requiring an array capture kept this path from
         // competing with the capture-free `reduce_jit_f64_range_body` — but it also meant a body
@@ -1034,7 +1034,7 @@ pub fn reduce_jit_f64_range_captures(
 /// `binders` (the `f64` accumulator slots `$acc0…` plus the element/counter `pb`), or `None`
 /// if it falls outside the eligible shape. The N-binder generalization of
 /// [`infer_reduce_f64_kind`] — same promotion rules; used for f64 tuple/record accumulators.
-pub(crate) fn infer_f64_typed(e: &Expr, binders: &HashMap<&str, NumKind>, user_fns: &impl FnNames) -> Option<NumKind> {
+pub(crate) fn infer_f64_typed(e: &Expr, binders: &FxHashMap<&str, NumKind>, user_fns: &impl FnNames) -> Option<NumKind> {
     match e {
         Expr::Int(_) => Some(NumKind::Int),
         Expr::Float(_) => Some(NumKind::Float),
@@ -1099,7 +1099,7 @@ pub(crate) fn infer_f64_typed(e: &Expr, binders: &HashMap<&str, NumKind>, user_f
         // `gen_f64_typed`'s `Let` arm relies on that. Admitted so the array-source float
         // reduce, which the untyped gate used to admit with a `let`, keeps that shape.
         Expr::Let { bindings, body, .. } => {
-            let mut inner: HashMap<&str, NumKind> = binders.iter().map(|(k, v)| (*k, *v)).collect();
+            let mut inner: FxHashMap<&str, NumKind> = binders.iter().map(|(k, v)| (*k, *v)).collect();
             for (n, v) in bindings {
                 if inner.contains_key(n.as_str()) {
                     return None;
@@ -1290,7 +1290,7 @@ fn check_slot_bodies(
 ) -> Option<Vec<Expr>> {
     let n = comps.len();
     let names: Vec<String> = (0..n).map(acc_ident).collect();
-    let mut locals: HashSet<&str> = HashSet::new();
+    let mut locals: FxHashSet<&str> = FxHashSet::default();
     for nm in &names {
         locals.insert(nm.as_str());
     }
@@ -1316,7 +1316,7 @@ fn check_slot_bodies_f64(
 ) -> Option<Vec<Expr>> {
     let n = comps.len();
     let bodies: Vec<Expr> = comps.iter().map(|c| subst_acc(c, pa, n, fields)).collect();
-    let mut binders: HashMap<&str, NumKind> = HashMap::new();
+    let mut binders: FxHashMap<&str, NumKind> = FxHashMap::default();
     for &slot in ACC_IDENTS.iter().take(n) {
         binders.insert(slot, NumKind::Float);
     }
@@ -1427,7 +1427,7 @@ pub(crate) fn bodies_eligible(pa: &str, pb: &str, bodies: &[Expr], fns: &impl Fn
         return false;
     }
     let names: Vec<String> = (0..n).map(acc_ident).collect();
-    let mut locals: HashSet<&str> = HashSet::new();
+    let mut locals: FxHashSet<&str> = FxHashSet::default();
     for nm in &names {
         locals.insert(nm.as_str());
     }
@@ -1458,7 +1458,7 @@ pub(crate) fn reduce_bodies_eligible(
                 &rl.bodies[0],
                 &rl.pa,
                 &rl.pb,
-                &HashMap::new(),
+                &FxHashMap::default(),
                 &mut out,
                 fns,
                 user_fns,
@@ -1499,7 +1499,7 @@ pub(crate) fn reduce_bodies_eligible(
         if !(2..=MAX_ACC_SLOTS).contains(&n) {
             return false;
         }
-        let mut binders: HashMap<&str, NumKind> = HashMap::new();
+        let mut binders: FxHashMap<&str, NumKind> = FxHashMap::default();
         for &slot in ACC_IDENTS.iter().take(n) {
             binders.insert(slot, NumKind::Float);
         }
@@ -1517,7 +1517,7 @@ pub(crate) fn reduce_bodies_eligible(
         if rl.captures.iter().any(|c| c.kind == CaptureKind::ArrayF64) {
             return false;
         }
-        let mut locals: HashSet<&str> = HashSet::new();
+        let mut locals: FxHashSet<&str> = FxHashSet::default();
         locals.insert(rl.pa.as_str());
         locals.insert(rl.pb.as_str());
         let mut caps: Vec<Capture> = Vec::new();
@@ -1546,7 +1546,7 @@ pub(crate) fn reduce_bodies_eligible(
 /// True if a `map` body is a pure `i64` value expression over its single binder (calling
 /// only `fns`) — the same shape as a reduce body, lowered to a per-element kernel.
 pub fn map_kernel_eligible(body: &Expr, binder: &str, fns: &impl FnNames) -> bool {
-    let mut locals: HashSet<&str> = HashSet::new();
+    let mut locals: FxHashSet<&str> = FxHashSet::default();
     locals.insert(binder);
     value_eligible(body, fns, &locals, NumKind::Int)
 }
@@ -1560,7 +1560,7 @@ pub const MAX_CAPTURES: usize = 8;
 /// or `None` if the body is ineligible (a float literal, `/`, a non-eligible call, …) or
 /// captures more than [`MAX_CAPTURES`]. Same i64-closed rules as `value_eligible(Int)`.
 pub fn map_kernel_captures(body: &Expr, binder: &str, fns: &impl FnNames) -> Option<Vec<String>> {
-    let mut locals: HashSet<&str> = HashSet::new();
+    let mut locals: FxHashSet<&str> = FxHashSet::default();
     locals.insert(binder);
     let mut caps: Vec<String> = Vec::new();
     if value_eligible_cap(body, fns, &locals, &mut caps) && caps.len() <= MAX_CAPTURES {
@@ -1591,7 +1591,7 @@ pub fn map_kernel_captures_indexed(
     binder: &str,
     fns: &impl FnNames,
 ) -> Option<IndexedCaptures> {
-    let mut locals: HashSet<&str> = HashSet::new();
+    let mut locals: FxHashSet<&str> = FxHashSet::default();
     locals.insert(binder);
     let mut caps: Vec<Capture> = Vec::new();
     let mut bounds: Vec<IndexBound> = Vec::new();
@@ -2657,7 +2657,7 @@ fn mixt_cond_ok(
     }
 }
 
-fn value_eligible_cap(e: &Expr, eligible: &impl FnNames, locals: &HashSet<&str>, caps: &mut Vec<String>) -> bool {
+fn value_eligible_cap(e: &Expr, eligible: &impl FnNames, locals: &FxHashSet<&str>, caps: &mut Vec<String>) -> bool {
     match e {
         Expr::Int(_) => true,
         // Float literals need the (dormant) f64 specialization; not this i64 kernel.
@@ -2726,7 +2726,7 @@ fn value_eligible_cap(e: &Expr, eligible: &impl FnNames, locals: &HashSet<&str>,
     }
 }
 
-fn cond_eligible_cap(e: &Expr, eligible: &impl FnNames, locals: &HashSet<&str>, caps: &mut Vec<String>) -> bool {
+fn cond_eligible_cap(e: &Expr, eligible: &impl FnNames, locals: &FxHashSet<&str>, caps: &mut Vec<String>) -> bool {
     match e {
         // `and`/`or` in condition position (see `cond_eligible`); recurse through the
         // capture-collecting twin so captured names inside the operands are still found.
@@ -2760,7 +2760,7 @@ pub fn filter_kernel_eligible(
     binder: &str,
     fns: &impl FnNames,
 ) -> Option<Vec<Capture>> {
-    let mut locals: HashSet<&str> = HashSet::new();
+    let mut locals: FxHashSet<&str> = FxHashSet::default();
     locals.insert(binder);
     let mut names: Vec<String> = Vec::new();
     if cond_eligible_cap(body, fns, &locals, &mut names) && names.len() <= MAX_CAPTURES {
@@ -2835,7 +2835,7 @@ fn cond_eligible_f64(
     }
 }
 
-pub(crate) fn eligible_set<'a>(funcs: &[FnDef<'a>], kind: NumKind) -> HashSet<&'a str> {
+pub(crate) fn eligible_set<'a>(funcs: &[FnDef<'a>], kind: NumKind) -> FxHashSet<&'a str> {
     // Exclude every function on a recursion *cycle* — directly self-recursive OR
     // mutually recursive. A JIT'd function recurses on the native stack with no
     // depth guard, so unbounded recursion (a missing base case) would overflow the
@@ -2852,7 +2852,7 @@ pub(crate) fn eligible_set<'a>(funcs: &[FnDef<'a>], kind: NumKind) -> HashSet<&'
     // hazard above does not apply to them.
     let recursive = recursive_funcs(funcs);
     let tail_loop = tail_loopable_set(funcs);
-    let mut eligible: HashSet<&str> = funcs
+    let mut eligible: FxHashSet<&str> = funcs
         .iter()
         .filter(|f| {
             f.params.len() <= MAX_ARITY
@@ -2876,7 +2876,7 @@ pub(crate) fn eligible_set<'a>(funcs: &[FnDef<'a>], kind: NumKind) -> HashSet<&'
         let mut changed = false;
         for f in funcs {
             if snapshot.contains(f.name) {
-                let locals: HashSet<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
+                let locals: FxHashSet<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
                 if !value_eligible(f.body, &snapshot, &locals, kind) {
                     eligible.remove(f.name);
                     changed = true;
@@ -2898,10 +2898,10 @@ pub(crate) fn eligible_set<'a>(funcs: &[FnDef<'a>], kind: NumKind) -> HashSet<&'
 /// cycle to be written. Today the parser's define-before-use rule makes mutual
 /// recursion unrepresentable, so this currently coincides with the direct
 /// self-call test — but the JIT no longer *depends* on that front-end policy.
-pub(crate) fn recursive_funcs<'a>(funcs: &[FnDef<'a>]) -> HashSet<&'a str> {
+pub(crate) fn recursive_funcs<'a>(funcs: &[FnDef<'a>]) -> FxHashSet<&'a str> {
     let n = funcs.len();
     let adj = call_graph(funcs);
-    let mut recursive = HashSet::new();
+    let mut recursive = FxHashSet::default();
     for i in 0..n {
         // Reachability: can function i reach itself through call edges?
         let mut seen = vec![false; n];
@@ -3166,7 +3166,7 @@ fn on_mutual_cycle(i: usize, adj: &[Vec<usize>]) -> bool {
 /// bindings after it and for the body; an arm's pattern names are in scope for its guard
 /// and body). First-appearance order, no duplicates: the order IS the parameter order of
 /// the compiled specialization, so it must be deterministic.
-fn free_idents<'a>(e: &'a Expr, bound: &HashSet<&'a str>, out: &mut Vec<&'a str>) {
+fn free_idents<'a>(e: &'a Expr, bound: &FxHashSet<&'a str>, out: &mut Vec<&'a str>) {
     match e {
         Expr::Ident { name, .. } => {
             let n = name.as_str();
@@ -3237,7 +3237,7 @@ fn free_idents<'a>(e: &'a Expr, bound: &HashSet<&'a str>, out: &mut Vec<&'a str>
 /// capture set to close over.
 pub(crate) fn tail_loop_captures<'a>(
     funcs: &[FnDef<'a>],
-    eligible: &HashSet<&'a str>,
+    eligible: &FxHashSet<&'a str>,
     kind: NumKind,
 ) -> Vec<(&'a str, Vec<&'a str>)> {
     let tail_loop = tail_loopable_set(funcs);
@@ -3248,7 +3248,7 @@ pub(crate) fn tail_loop_captures<'a>(
         if !tail_loop.contains(f.name) || eligible.contains(f.name) || f.params.len() > MAX_ARITY {
             continue;
         }
-        let params: HashSet<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
+        let params: FxHashSet<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
         let mut caps = Vec::new();
         free_idents(f.body, &params, &mut caps);
         // No free names → it was rejected for some other reason (a `/`, a Float, an
@@ -3283,7 +3283,7 @@ pub(crate) fn tail_loop_captures<'a>(
     out
 }
 
-pub(crate) fn tail_loopable_set<'a>(funcs: &[FnDef<'a>]) -> HashSet<&'a str> {
+pub(crate) fn tail_loopable_set<'a>(funcs: &[FnDef<'a>]) -> FxHashSet<&'a str> {
     let adj = call_graph(funcs);
     funcs
         .iter()
@@ -3323,7 +3323,7 @@ pub(crate) struct MixedSig {
 /// [`mixed_fn_readings`] produces them (index = reading, the same index `build` keys its
 /// `FuncId`s by). A call site picks the reading whose parameter kinds EQUAL its argument
 /// kinds ([`mixed_reading`]); there is never promotion at the boundary.
-pub type MixedSigTable = std::collections::HashMap<String, Vec<(Vec<NumKind>, NumKind)>>;
+pub type MixedSigTable = rustc_hash::FxHashMap<String, Vec<(Vec<NumKind>, NumKind)>>;
 
 /// The reading of `name` compiled for exactly the argument kinds `kinds`: its index in the
 /// table and its result kind. `None` when the function has no mixed form, or none for these
@@ -3340,7 +3340,7 @@ pub(crate) fn mixed_reading(msigs: &MixedSigTable, name: &str, kinds: &[NumKind]
 /// The same choice over the in-build table (`MixedSig`s keyed by borrowed names), which
 /// [`infer_typed_env`] and the mixed-body codegen read.
 pub(crate) fn sig_reading<'s>(
-    sigs: &'s HashMap<&str, Vec<MixedSig>>,
+    sigs: &'s FxHashMap<&str, Vec<MixedSig>>,
     name: &str,
     kinds: &[NumKind],
 ) -> Option<(usize, &'s MixedSig)> {
@@ -3359,9 +3359,9 @@ pub fn mixed_fn_sigs(program: &[Stmt]) -> MixedSigTable {
     let int_eligible = eligible_set(&funcs, NumKind::Int);
     let tail_loop = tail_loopable_set(&funcs);
     let recursive = recursive_funcs(&funcs);
-    let user_fns: HashSet<&str> = funcs.iter().map(|f| f.name).collect();
-    let mut sigs: HashMap<&str, Vec<MixedSig>> = HashMap::new();
-    let mut out = std::collections::HashMap::new();
+    let user_fns: FxHashSet<&str> = funcs.iter().map(|f| f.name).collect();
+    let mut sigs: FxHashMap<&str, Vec<MixedSig>> = FxHashMap::default();
+    let mut out = rustc_hash::FxHashMap::default();
     for f in &funcs {
         let readings = mixed_fn_readings(f, &tail_loop, &recursive, &int_eligible, &sigs, &user_fns);
         if readings.is_empty() {
@@ -3399,8 +3399,8 @@ pub fn mixed_fn_sigs(program: &[Stmt]) -> MixedSigTable {
 /// (tail positions handle those).
 fn infer_typed_env(
     e: &Expr,
-    env: &HashMap<&str, NumKind>,
-    sigs: &HashMap<&str, Vec<MixedSig>>,
+    env: &FxHashMap<&str, NumKind>,
+    sigs: &FxHashMap<&str, Vec<MixedSig>>,
     user_fns: &impl FnNames,
 ) -> Option<NumKind> {
     match e {
@@ -3513,8 +3513,8 @@ fn infer_typed_env(
 /// Mirrored exactly by [`gen_cond_env`].
 fn cond_typed_ok(
     e: &Expr,
-    env: &HashMap<&str, NumKind>,
-    sigs: &HashMap<&str, Vec<MixedSig>>,
+    env: &FxHashMap<&str, NumKind>,
+    sigs: &FxHashMap<&str, Vec<MixedSig>>,
     user_fns: &impl FnNames,
 ) -> bool {
     match e {
@@ -3543,10 +3543,10 @@ fn cond_typed_ok(
 /// is what makes one static specialization faithful to the dynamically-typed interpreter.
 fn mixed_tail_ret_kind<'a>(
     e: &'a Expr,
-    env: &mut HashMap<&'a str, NumKind>,
+    env: &mut FxHashMap<&'a str, NumKind>,
     self_name: &str,
     param_kinds: &[NumKind],
-    sigs: &HashMap<&str, Vec<MixedSig>>,
+    sigs: &FxHashMap<&str, Vec<MixedSig>>,
     user_fns: &impl FnNames,
 ) -> Option<Option<NumKind>> {
     match e {
@@ -3610,7 +3610,7 @@ fn mixed_tail_ret_kind<'a>(
 /// division (never `i64`-closed — see `value_eligible_cap`), or a parameter already known to be
 /// `Float`. Used only to PROPOSE kinds in [`infer_param_kinds`]; the proposal is then validated,
 /// so a wrong answer here costs a missed specialization, never a wrong one.
-fn subtree_forces_float(e: &Expr, float_params: &HashSet<&str>) -> bool {
+fn subtree_forces_float(e: &Expr, float_params: &FxHashSet<&str>) -> bool {
     match e {
         Expr::Float(_) => true,
         Expr::Int(_) => false,
@@ -3634,7 +3634,7 @@ fn subtree_forces_float(e: &Expr, float_params: &HashSet<&str>) -> bool {
 }
 
 /// Collect the parameter names occurring anywhere in `e`.
-fn params_in<'a>(e: &'a Expr, params: &HashSet<&'a str>, out: &mut HashSet<&'a str>) {
+fn params_in<'a>(e: &'a Expr, params: &FxHashSet<&'a str>, out: &mut FxHashSet<&'a str>) {
     match e {
         Expr::Ident { name, .. } => {
             if params.contains(name.as_str()) {
@@ -3666,10 +3666,10 @@ fn params_in<'a>(e: &'a Expr, params: &HashSet<&'a str>, out: &mut HashSet<&'a s
 fn gather_kind_evidence<'a>(
     e: &'a Expr,
     self_name: &str,
-    params: &HashSet<&'a str>,
+    params: &FxHashSet<&'a str>,
     order: &[&'a str],
-    float: &mut HashSet<&'a str>,
-    int: &mut HashSet<&'a str>,
+    float: &mut FxHashSet<&'a str>,
+    int: &mut FxHashSet<&'a str>,
 ) -> bool {
     match e {
         // A self-call ties argument j to parameter j — the strongest signal in a
@@ -3698,7 +3698,7 @@ fn gather_kind_evidence<'a>(
             right,
             ..
         } => {
-            let mut here = HashSet::new();
+            let mut here = FxHashSet::default();
             params_in(left, params, &mut here);
             params_in(right, params, &mut here);
             int.extend(here);
@@ -3719,7 +3719,7 @@ fn gather_kind_evidence<'a>(
             ..
         } => {
             if subtree_forces_float(left, float) || subtree_forces_float(right, float) {
-                let mut here = HashSet::new();
+                let mut here = FxHashSet::default();
                 params_in(left, params, &mut here);
                 params_in(right, params, &mut here);
                 float.extend(here);
@@ -3735,7 +3735,7 @@ fn gather_kind_evidence<'a>(
             op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, left, right, ..
         } => {
             if subtree_forces_float(e, float) {
-                let mut here = HashSet::new();
+                let mut here = FxHashSet::default();
                 params_in(left, params, &mut here);
                 params_in(right, params, &mut here);
                 float.extend(here);
@@ -3748,7 +3748,7 @@ fn gather_kind_evidence<'a>(
         }
         // An index is an integer.
         Expr::Index { recv, index, .. } => {
-            let mut here = HashSet::new();
+            let mut here = FxHashSet::default();
             params_in(index, params, &mut here);
             int.extend(here);
             if !gather_kind_evidence(recv, self_name, params, order, float, int)
@@ -3815,12 +3815,12 @@ fn gather_kind_evidence<'a>(
 /// it so the plain `i64` loop keeps the function.
 fn infer_param_kinds<'a>(f: &'a FnDef) -> Option<Vec<NumKind>> {
     let order: Vec<&'a str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
-    let params: HashSet<&'a str> = order.iter().copied().collect();
+    let params: FxHashSet<&'a str> = order.iter().copied().collect();
     if params.len() != order.len() {
         return None; // duplicate parameter names — not a shape to reason about
     }
-    let mut float: HashSet<&'a str> = HashSet::new();
-    let mut int: HashSet<&'a str> = HashSet::new();
+    let mut float: FxHashSet<&'a str> = FxHashSet::default();
+    let mut int: FxHashSet<&'a str> = FxHashSet::default();
     // Seed from whatever WAS annotated, so a partly-annotated signature is honoured exactly.
     for (n, ann) in f.params {
         match ann {
@@ -3855,10 +3855,10 @@ fn infer_param_kinds<'a>(f: &'a FnDef) -> Option<Vec<NumKind>> {
 
 pub(crate) fn mixed_fn_sig(
     f: &FnDef,
-    tail_loop: &HashSet<&str>,
-    recursive: &HashSet<&str>,
-    int_eligible: &HashSet<&str>,
-    sigs: &HashMap<&str, Vec<MixedSig>>,
+    tail_loop: &FxHashSet<&str>,
+    recursive: &FxHashSet<&str>,
+    int_eligible: &FxHashSet<&str>,
+    sigs: &FxHashMap<&str, Vec<MixedSig>>,
     user_fns: &impl FnNames,
 ) -> Option<(u16, Vec<NumKind>, Option<NumKind>)> {
     // Recursive functions qualify only in the tail-loopable shape; NON-recursive ones
@@ -3934,7 +3934,7 @@ pub(crate) fn mixed_fn_sig(
         // the three guards that decision was taken to delete.
         if f.params.iter().all(|(_, a)| a.is_none()) {
             let fkinds = vec![NumKind::Float; f.params.len()];
-            let mut fenv: HashMap<&str, NumKind> =
+            let mut fenv: FxHashMap<&str, NumKind> =
                 f.params.iter().map(|(n, _)| (n.as_str(), NumKind::Float)).collect();
             // A body that cannot be read as f64 declines here exactly as it would have
             // before — this adds a reading, it does not weaken one.
@@ -3947,7 +3947,7 @@ pub(crate) fn mixed_fn_sig(
         }
         return None;
     }
-    let mut env: HashMap<&str, NumKind> =
+    let mut env: FxHashMap<&str, NumKind> =
         f.params.iter().zip(&kinds).map(|((n, _), &k)| (n.as_str(), k)).collect();
     let ret = mixed_tail_ret_kind(f.body, &mut env, f.name, &kinds, sigs, user_fns)?;
     Some((mask, kinds, ret))
@@ -3985,10 +3985,10 @@ pub(crate) fn mixed_fn_sig(
 /// plain `i64` specialization, which every caller tries first.
 pub(crate) fn mixed_fn_readings(
     f: &FnDef,
-    tail_loop: &HashSet<&str>,
-    recursive: &HashSet<&str>,
-    int_eligible: &HashSet<&str>,
-    sigs: &HashMap<&str, Vec<MixedSig>>,
+    tail_loop: &FxHashSet<&str>,
+    recursive: &FxHashSet<&str>,
+    int_eligible: &FxHashSet<&str>,
+    sigs: &FxHashMap<&str, Vec<MixedSig>>,
     user_fns: &impl FnNames,
 ) -> Vec<(u16, Vec<NumKind>, Option<NumKind>)> {
     let mut out: Vec<(u16, Vec<NumKind>, Option<NumKind>)> = Vec::new();
@@ -4008,7 +4008,7 @@ pub(crate) fn mixed_fn_readings(
     if out.iter().any(|(_, k, _)| *k == ikinds) {
         return out;
     }
-    let mut ienv: HashMap<&str, NumKind> =
+    let mut ienv: FxHashMap<&str, NumKind> =
         f.params.iter().map(|(n, _)| (n.as_str(), NumKind::Int)).collect();
     if let Some(iret) = mixed_tail_ret_kind(f.body, &mut ienv, f.name, &ikinds, sigs, user_fns) {
         out.push((0, ikinds, iret));
@@ -4049,7 +4049,7 @@ fn jit_float_builtin_arity(name: &str) -> Option<usize> {
 }
 
 
-fn value_eligible(e: &Expr, eligible: &impl FnNames, locals: &HashSet<&str>, kind: NumKind) -> bool {
+fn value_eligible(e: &Expr, eligible: &impl FnNames, locals: &FxHashSet<&str>, kind: NumKind) -> bool {
     match e {
         Expr::Int(_) => true,
         // A float literal is only representable in the `f64` specialization.
@@ -4133,7 +4133,7 @@ fn match_eligible(
     scrutinee: &Expr,
     arms: &[crate::ast::MatchArm],
     eligible: &impl FnNames,
-    locals: &HashSet<&str>,
+    locals: &FxHashSet<&str>,
     kind: NumKind,
 ) -> bool {
     use crate::ast::Pattern;
@@ -4169,7 +4169,7 @@ fn match_eligible(
     })
 }
 
-fn cond_eligible(e: &Expr, eligible: &impl FnNames, locals: &HashSet<&str>, kind: NumKind) -> bool {
+fn cond_eligible(e: &Expr, eligible: &impl FnNames, locals: &FxHashSet<&str>, kind: NumKind) -> bool {
     match e {
         // `and`/`or` are widenable ONLY in condition position (an `if`/filter/guard
         // condition is forced to `Bool`). Each side must itself be a condition, so every
