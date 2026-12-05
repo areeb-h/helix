@@ -72,7 +72,8 @@ on Helix main `12132fe`:
    *Fixed*: the row wraps.
 6. **The rm starter does not load on Helix main.** It uses `ui.request` and `ui.simulate` (host
    requests, ADR 0071), which main reverted after `34c9929`; rust-mobile pins `34c9929`.
-   *Where:* the pin; a repin now costs rust-mobile its share sheet (see Consequences).
+   *Where:* the pin; a repin now costs rust-mobile its share sheet and its device example (see
+   Consequences).
 
 ## Decision
 
@@ -172,13 +173,18 @@ states its measured cost (`bench/embed/run.py startup` and `events`, callgrind, 
 
 ### D5 — What the runtime owes the renderers
 
-1. **Stable identity across frames (done, this ADR).** A node is matched to the node it was by
-   its *slot*: where it was written in its parent's children. `{if c then <X/>}` and `{xs.map(…)}`
-   are each one slot, whether they hold nothing, one node or many, so a conditional element that
-   comes or goes is an `insert` or a `remove`, and the siblings after it are left alone — the
-   field among them, with its focus, caret, IME composition and Android view. This is React's
-   rule (a `false` child keeps its place). Children whose slots are each a single node keep
-   today's positional diff exactly, so their frames are byte for byte what they were; keyed
+1. **Stable identity across frames (done, this ADR).** When a parent's unkeyed children change
+   in number, the diff matches them from both ends: the children that are the same thing from
+   the front (both text, or elements with the same tag and `key`; form fields also with the same
+   `id`, `name` and messages), then, at the first that is not, the run that is the same from the
+   back; only the children between are diffed by position, inserted or removed. A conditional
+   element that comes or goes is an `insert` or a `remove`, and the siblings after it are left
+   alone — the field among them, with its focus, caret, IME composition and Android view.
+   Children whose number is unchanged take today's positional diff exactly, so their frames are
+   byte for byte what they were, and that path does nothing it did not do before. When the
+   number changed, the front run is diffed as it is matched (the tag and key are compared once,
+   as before), the back run is looked for once, nothing is allocated, and with nothing matching
+   at the back the frames are again exactly the positional diff's. Keyed
    children (`data-key`, all unique) are matched by key as before. Nothing changes on the wire.
 2. **Focus and selection preserved (renderers, using 1).** A renderer that must rebuild the focused
    node (its tag or key changed) moves focus, value and selection to the node with the same `key`
@@ -186,8 +192,10 @@ states its measured cost (`bench/embed/run.py startup` and `events`, callgrind, 
    The runtime does not carry focus in frames: focus is the person's, held by the renderer
    (ADR 0055 D6), and identity is what lets the renderer hold it.
 3. **Insets and the keyboard (the page's half done).** The page script scrolls the focused
-   field into view, as far as it takes, when the window or the visual viewport gets shorter
-   (notes-2: a field under a 300 px keyboard). Planned: the environment report gains `keyboard` (the soft
+   field into view, as far as it takes, when the window or the visual viewport changes size
+   (notes-2: a field under a 300 px keyboard). It does it in the environment report's handler,
+   which already runs on a resize, and the script is no longer than before (start-up hashes it:
+   its length is start-up time). Planned: the environment report gains `keyboard` (the soft
    keyboard's height in CSS px, `0` when closed) and `text_scale` (the platform's font scale), so
    an app can lay out around the keyboard and the suite can assert on large text; renderers keep
    the focused field visible when the keyboard opens (`visible: "focused"`). Additive fields of
@@ -202,6 +210,28 @@ states its measured cost (`bench/embed/run.py startup` and `events`, callgrind, 
    when an event arrived for a node no longer on screen. These are notes on `Stream::Err` and in
    the scenario's `diagnostics`; nothing in a release build.
 
+## Measured
+
+On the release layout (`bench/perf/profile.toml` from ADR 0079: fat LTO, one codegen unit),
+against main `a1b2e7c`, five alternating rounds, medians of callgrind's instructions:
+
+| | base | D5.1 (the diff) | D5.3 (the page script) |
+|---|---:|---:|---:|
+| events, gallery tab switch (3) | 30.92–31.07 M | −0.063 to −0.077% | −0.006 to +0.001% |
+| events, stopwatch (4) | 405–467 k | −0.035 to +0.057% | −0.019 to −0.013% |
+| start-up, stopwatch / gallery / clock | 143.0 / 415.7 / 138.0 M | +0.0055 / +0.0006 / +0.0028% | +0.0014 / −0.0035 / +0.0040% |
+| frames | | identical | identical but for the script's hash |
+
+Base's own rounds range over 0.02% on start-up (stopwatch: 143,000,900 to 143,034,021) and
+0.1% on a stopwatch event (lap: 460,627 to 461,157), so what is not below base is within
+that; callgrind's dumps say where each number moved. D5.1's diff code (the view's functions,
+the iterators inlined into them and the drops of what they build) is 238,070 instructions
+*fewer* over the gallery's tab switches, because comparing the front run's tags and keys once
+let the attribute diff become a function of its own; it is +187 over all of the stopwatch's
+events (about 12 an event), and that window as a whole is 2,880 fewer. It changes no start-up
+function (the view's code at start-up: +0, +0, −98). D5.3 moves no view or start-up function:
+the script is the same length, so hashing it costs the same.
+
 ## Consequences
 
 - Both repositories test the product a person uses: an interaction that breaks in either half
@@ -209,14 +239,19 @@ states its measured cost (`bench/embed/run.py startup` and `events`, callgrind, 
   renderer).
 - The headless runner joins Helix's gate. It costs one embedded app per scenario, run one at a
   time (one app per process, ADR 0069), a few seconds in all.
-- The slot diff changes the frames of apps whose conditional children come and go: fewer
+- The two-ended match changes the frames of apps whose conditional children come and go: fewer
   operations (an `insert` instead of a `replace` of every later sibling). The stopwatch fixture
-  and every frame test are unchanged; the cost is in the commit that makes it.
+  and every frame test are unchanged. Neither runtime fix may make a program slower or its
+  start-up longer: every number is below base or inside base's own rounds, and Measured says
+  where each moved, the one cost in changed code included (D5.1: 187 instructions over the
+  stopwatch's events, in a window that is 2,880 fewer).
 - rust-mobile pins `34c9929`, which has host requests and lacks this ADR's fixes. Taking them
-  means repinning to a main that, until host requests return, has no `ui.request` and
-  `ui.simulate`: the starter's share button and `checks()` would not load. So rust-mobile takes
-  the runners now (they need nothing new from Helix) and the runtime fixes when host requests are
-  back on main, or with a cherry-pick of D5.1 onto its pin.
+  means repinning to main, which has no `ui.request` and `ui.simulate` until host requests
+  return (ADR 0087 D). The starter can lose its share button and the `checks()` that simulate
+  it; rust-mobile's `examples/device` cannot, being made of host requests (share, clipboard,
+  haptics, notifications and their permission), and its device check exercises each one. No
+  cherry-pick onto the pin: that forks the runtime. Until the repin, rust-mobile runs the
+  runners (they need nothing new from Helix; the starter's scenarios pass on the pin).
 - "Every button" with `results` holds an app's controls to what each must do, not only to doing
   something: in rust-mobile it reproduced a toast action that lost its value (Undo got
   `missing`) and a Retry that sent Undo's message, both fixed there with the scenario that
@@ -227,9 +262,15 @@ states its measured cost (`bench/embed/run.py startup` and `events`, callgrind, 
 
 - **Carrying focus and selection in frames.** The runtime would echo state the renderer already
   holds, a round trip behind the person, and fight the keyboard; identity is enough.
-- **A smarter positional diff** (trim a common prefix and suffix by tag). It guesses: two `<p>`
-  siblings, one removed, align on the wrong one and rebuild the field after them. Slots are what
-  the program wrote, so there is nothing to guess.
+- **Slots** (each child remembers where it was written in its parent, so `{if c then <X/>}` is
+  one place whether it holds a node or none, React's rule). It is exact, but every node carries
+  its slot from the view to the diff: on the bench profile it cost 0.2–0.6% of instructions per
+  event and 0.06% of the gallery's start-up, for every app on every frame, to help the frames
+  where a child comes or goes. The two-ended match gets the same frames for this suite's cases
+  and costs nothing where the number of children is unchanged. Where it guesses (two `<p>`
+  siblings, one removed, can align on the wrong one) it rewrites a paragraph's text, never a
+  field: a field is only the same as an element with its tag, `key`, `id`, `name` and event
+  names.
 - **Requiring a `key` on every field.** It would fix 1 only where people remember, and say
   nothing to the person whose keystrokes vanished.
 - **Pixel screenshots as the assertion.** They catch layout changes but not focus, and they break
