@@ -413,7 +413,7 @@ const MATH_UNARY_FLOAT: &[&str] = &[
 /// is not cloned or moved between `types::check` and `bytecode::compile`.
 pub type TypeMap = FxHashMap<*const Expr, Type>;
 
-pub struct Checker {
+pub struct Checker<'p> {
     env: FxHashMap<String, Type>,
     /// Accumulated receiver types (see [`TypeMap`]).
     types: TypeMap,
@@ -466,9 +466,12 @@ pub struct Checker {
     fn_globals: FxHashSet<String>,
     /// Every checked `fn`'s parameters and body, for CALL-SITE SPECIALIZATION (field build,
     /// 1.44): a call whose arguments are informative re-types the body with them, so an
-    /// argument-dependent shape — `fn mk(s) = {c: s.columns}` — reaches the call site. Kept
-    /// behind an `Rc` so a specialization borrows nothing from the checker it mutates.
-    fn_bodies: FxHashMap<String, std::rc::Rc<FnBody>>,
+    /// argument-dependent shape — `fn mk(s) = {c: s.columns}` — reaches the call site. A
+    /// body of the program being checked is read where it is (the program outlives the
+    /// check, and nothing changes it during one); a checker that outlives what it checked
+    /// (a REPL's, line by line) keeps a copy, behind an `Rc`. Either way a specialization
+    /// borrows nothing from the checker it mutates.
+    fn_bodies: FxHashMap<String, Body<'p>>,
     /// Specializations already computed, by function and argument-type tuple: the precise
     /// return type, or `None` when the body did not type under those arguments (the
     /// definition's permissive answer stands — specialization adds precision, never a
@@ -503,23 +506,32 @@ pub struct Checker {
     literal_temps: FxHashSet<String>,
 }
 
-/// A checked function's parameters and body (see [`Checker::fn_bodies`]).
+/// A checked function's parameters and body, copied (see [`Checker::fn_bodies`]).
 pub struct FnBody {
     params: Vec<(String, Option<TypeAnn>)>,
     body: Expr,
+}
+
+/// Where a checked function's parameters and body are (see [`Checker::fn_bodies`]).
+#[derive(Clone)]
+enum Body<'p> {
+    /// Its `fn` statement, in the program being checked.
+    In(&'p Stmt),
+    /// A copy.
+    Kept(std::rc::Rc<FnBody>),
 }
 
 /// The most specializations one `check` runs. Each is one body typing; a real program uses
 /// a handful, so the cap only ever trips on adversarial input.
 const SPECIALIZATION_BUDGET: usize = 2_000;
 
-impl Default for Checker {
+impl Default for Checker<'_> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Checker {
+impl<'p> Checker<'p> {
     pub fn new() -> Self {
         let mut env = FxHashMap::default();
         for (name, _, _) in crate::interp::SEEDED_CONSTANTS {
@@ -554,7 +566,15 @@ impl Checker {
         self.env.keys().cloned().collect()
     }
 
+    /// Check one top-level statement, of a program this checker does not outlive or not:
+    /// a `fn`'s body is copied for specialization (see [`Checker::fn_bodies`]).
     pub fn exec_stmt(&mut self, s: &Stmt) -> Result<(), HelixError> {
+        self.exec(s, None)
+    }
+
+    /// [`Checker::exec_stmt`]; `own` is `s` itself when it is a statement of the program
+    /// being checked, whose `fn` body is then read where it is rather than copied.
+    fn exec(&mut self, s: &Stmt, own: Option<&'p Stmt>) -> Result<(), HelixError> {
         match s {
             Stmt::Assign { name, mutable, value, line, col, .. } => {
                 if name.starts_with("$rec") && matches!(value, Expr::Record(_)) {
@@ -578,7 +598,7 @@ impl Checker {
                 line,
                 col,
                 ..
-            } => self.check_func(name, params, defaults, ret, body, *line, *col),
+            } => self.check_func(name, params, defaults, ret, body, *line, *col, own),
             Stmt::Expr(e) => {
                 self.synth(e)?;
                 Ok(())
@@ -626,6 +646,7 @@ impl Checker {
         body: &Expr,
         line: usize,
         col: usize,
+        own: Option<&'p Stmt>,
     ) -> Result<(), HelixError> {
         // A body that is EXACTLY a call to this function with its own parameters
         // unchanged recurses forever, whatever it is called with. The shape shows up
@@ -702,7 +723,10 @@ impl Checker {
         // Keep the body for call-site specialization (field build, 1.44).
         self.fn_bodies.insert(
             name.to_string(),
-            std::rc::Rc::new(FnBody { params: params.to_vec(), body: body.clone() }),
+            match own {
+                Some(s) => Body::In(s),
+                None => Body::Kept(std::rc::Rc::new(FnBody { params: params.to_vec(), body: body.clone() })),
+            },
         );
         // Store the final signature (inferred return if not annotated).
         let final_ret = ret_ann.unwrap_or(body_t);
@@ -790,6 +814,11 @@ impl Checker {
             return None;
         }
         let fb = self.fn_bodies.get(name)?.clone();
+        let (fb_params, fb_body): (&[(String, Option<TypeAnn>)], &Expr) = match &fb {
+            Body::In(Stmt::Func { params, body, .. }) => (params, body),
+            Body::Kept(k) => (&k.params, &k.body),
+            Body::In(_) => return None,
+        };
         let mut bind: Vec<Type> = Vec::with_capacity(params.len());
         let mut informative = false;
         for (i, p) in params.iter().enumerate() {
@@ -800,7 +829,7 @@ impl Checker {
             // had to choose which mistake to catch). A closed annotation keeps itself:
             // `x: Any` is the opt-out (a laundering `fn launder(x: Any) = x` stays a
             // laundering), and `x: Int` already says everything a call could.
-            let refines = fb.params.get(i).is_some_and(|(_, ann)| match ann {
+            let refines = fb_params.get(i).is_some_and(|(_, ann)| match ann {
                 None => true,
                 Some(a) => matches!(
                     a,
@@ -834,7 +863,7 @@ impl Checker {
         self.specializing.insert(name.to_string());
         let was_recording = self.recording;
         self.recording = false;
-        let result = self.type_body(name, &fb.params, &bind, &fb.body);
+        let result = self.type_body(name, fb_params, &bind, fb_body);
         self.recording = was_recording;
         self.specializing.remove(name);
         let out = match result {
@@ -959,7 +988,11 @@ impl Checker {
                 )
                 .hint(crate::parser::loop_local_hint(name, *line, *col).unwrap_or_default())),
                 None => {
-                    let names: Vec<&str> = self.env.keys().map(|s| s.as_str()).collect();
+                    // In order, so a tie between two near names is broken by the names
+                    // themselves, not by the map's history (a checker restored from std's
+                    // image has the same names inserted in another order).
+                    let mut names: Vec<&str> = self.env.keys().map(|s| s.as_str()).collect();
+                    names.sort_unstable();
                     let err = HelixError::new(format!("`{}` is not defined", name), *line, *col);
                     // No fallback: the old one told people to `assign it first, e.g.
                     // `None = ...``, which is advice to define a variable named `None`
@@ -1498,6 +1531,7 @@ impl Checker {
 }
 
 
+mod image;
 mod signatures;
 use signatures::*;
 
@@ -1532,10 +1566,48 @@ pub fn check(program: &[Stmt]) -> Result<TypeMap, HelixError> {
     checked
 }
 
+/// [`check`], for a program whose first module may be a compiled-in std module: std's half
+/// is read from its front-end image when this build has one (src/stdimage/front.rs, ADR 0089),
+/// and the program's own statements are checked from there. The same check, and the same
+/// receiver types, as [`check`]'s: the tests hold the two to each other.
+pub fn check_prefixed(program: &[Stmt], std: Option<crate::stdimage::front::StdPrefix>) -> Result<TypeMap, HelixError> {
+    let restored = std
+        .filter(|p| p.len <= program.len())
+        .and_then(|p| Some((p.len, crate::stdimage::front::image(p)?)))
+        .and_then(|(k, mut r)| Some((k, Checker::from_image(&mut r, &program[..k])?)));
+    let Some((k, mut checker)) = restored else {
+        return check(program);
+    };
+    let checked = checker.check_module(&program[k..]).map(|()| checker.types);
+    crate::parser::forget_loop_locals();
+    checked
+}
+
+/// Check `std`, a compiled-in module's statements as the first module of a program, on its
+/// own, and write the checker's state into its front-end image (src/stdimage/front.rs).
+#[cfg(test)]
+pub(crate) fn write_std_image(std: &[Stmt], w: &mut crate::stdimage::front::Writer) -> Result<(), HelixError> {
+    let checker = check_program(std)?;
+    crate::parser::forget_loop_locals();
+    checker.write_image(w, std);
+    Ok(())
+}
+
 /// [`check`]'s driver, answering the checker itself: its `specializations` counter is what
 /// the test of the specialization's bound reads.
-fn check_program(program: &[Stmt]) -> Result<Checker, HelixError> {
+fn check_program(program: &[Stmt]) -> Result<Checker<'_>, HelixError> {
     let mut checker = Checker::new();
+    checker.check_module(program)?;
+    Ok(checker)
+}
+
+impl<'p> Checker<'p> {
+/// Check `program`'s statements after those already checked: declare its top-level names,
+/// then check each statement in order. A whole program is one module of it; a program whose
+/// first module is compiled-in std is checked from where std's own check left the checker
+/// (src/stdimage/front.rs), since nothing std's statements check can name what follows them.
+fn check_module(&mut self, program: &'p [Stmt]) -> Result<(), HelixError> {
+    let checker = self;
     // Declare every top-level `fn` before checking any body, so a body may reference a peer
     // defined below it (`fn even` calling `fn odd`) without the checker rejecting the file
     // ahead of the engines. Only the SIGNATURE is declared here; bodies are checked in order
@@ -1602,9 +1674,10 @@ fn check_program(program: &[Stmt]) -> Result<Checker, HelixError> {
         }
     }
     for s in program {
-        checker.exec_stmt(s)?;
+        checker.exec(s, Some(s))?;
     }
-    Ok(checker)
+    Ok(())
+}
 }
 
 

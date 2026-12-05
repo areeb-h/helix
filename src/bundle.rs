@@ -316,7 +316,7 @@ fn build_with(
     })?;
 
     // Type-check up front: a standalone exe that only fails when run would be a trap.
-    let mut types = crate::types::check(&loaded.stmts).map_err(|mut e| {
+    let mut types = crate::types::check_prefixed(&loaded.stmts, loaded.std_prefix).map_err(|mut e| {
         let (src, filename, local) = crate::module::locate(&loaded.spans, e.line);
         e.line = local;
         crate::shadow::refine_not_callable(&mut e, src);

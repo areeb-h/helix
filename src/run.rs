@@ -41,7 +41,7 @@ pub(crate) fn run_source(code: &str, filename: &str) -> ExitCode {
         // it, kept honest rather than left blank.
         key: filename.to_string(),
     }];
-    match run_program(&mut program, &spans, false) {
+    match run_program(&mut program, &spans, false, None) {
         Ok(()) => ExitCode::SUCCESS,
         Err(rendered) => {
             eprint!("{}", rendered);
@@ -124,6 +124,7 @@ pub(crate) fn run_entry(
         crate::capability::install_ceiling_exactly(loaded.ceiling.clone())?;
     }
     let entry_prefix = loaded.entry_prefix.clone();
+    let std_prefix = loaded.std_prefix;
     let mut stmts = loaded.stmts;
     // The borrow of `stmts` ends with this match, so the call it produces can be pushed
     // afterwards. (`drop(sig)` to release it early is what clippy's `drop_non_drop`
@@ -175,7 +176,7 @@ pub(crate) fn run_entry(
     tape::begin_program(&loaded.spans, argv);
     // Errors render against the spans the loader produced, so a cross-module error
     // points at the dependency's own source and line (not the entry file).
-    let ran = run_program_then(&mut stmts, &loaded.spans, loaded.multi_module, ready);
+    let ran = run_program_then(&mut stmts, &loaded.spans, loaded.multi_module, std_prefix, ready);
     if ran.is_ok() && tape::replay_never_started() {
         // Nothing was compared, so nothing may be reported as matching (a corpus would count
         // the session as passing).
@@ -221,16 +222,23 @@ pub(crate) fn strip_mangling(s: &str) -> String {
 
 /// Type-check and run an already-loaded program. On failure returns the rendered,
 /// caret-annotated error (with namespacing prefixes stripped for multi-file runs).
-pub(crate) fn run_program(program: &mut Vec<ast::Stmt>, spans: &[module::Span], multi: bool) -> Result<(), String> {
-    run_program_then(program, spans, multi, &mut || {})
+pub(crate) fn run_program(
+    program: &mut Vec<ast::Stmt>,
+    spans: &[module::Span],
+    multi: bool,
+    std: Option<crate::stdimage::front::StdPrefix>,
+) -> Result<(), String> {
+    run_program_then(program, spans, multi, std, &mut || {})
 }
 
 /// [`run_program`], calling `ready` after the checks and the compile, just before the engine
-/// runs the program (see [`run_entry`]).
+/// runs the program (see [`run_entry`]). `std`: where the program's first module is
+/// compiled-in std, whose front end was done when Helix was built (src/stdimage/front.rs).
 pub(crate) fn run_program_then(
     program: &mut Vec<ast::Stmt>,
     spans: &[module::Span],
     multi: bool,
+    std: Option<crate::stdimage::front::StdPrefix>,
     ready: &mut dyn FnMut(),
 ) -> Result<(), String> {
     // Publish "which file is this line in?" for `source_path`, which a builtin cannot work
@@ -240,7 +248,7 @@ pub(crate) fn run_program_then(
     );
     // The inferred receiver types feed the compiler so it can route
     // receiver-polymorphic methods (DataFrame/Tensor column-verbs) correctly.
-    let mut types = types::check(program).map_err(|e| render_err(e, spans, multi))?;
+    let mut types = types::check_prefixed(program, std).map_err(|e| render_err(e, spans, multi))?;
     // A pure call with literal arguments is evaluated now, once, and replaced by its value
     // (ADR 0050), and a call is specialized for what its site knows (ADR 0051) — after the
     // checker, so it typed the call the programmer wrote and a type error outranks a raise
