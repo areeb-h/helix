@@ -37,6 +37,7 @@ measures every change, on the code as it ships, finely enough to see a 0.1% star
 | `memory` | DHAT, system-allocator host: the start, and the start + ~100 events | total bytes, total blocks, peak bytes; per event bytes and blocks | the first frames' hash |
 | `vm` | `bench/general`'s 9 programs and 5 from `examples/`, on the JIT, the VM and the tree-walker | instructions per program per engine | sha-256 of stdout |
 | `kernels` | `bench/kernels` k1–k9 at a reduced N (stdin), three engines | instructions per kernel per engine | sha-256 of stdout |
+| `parallel` | the JIT's parallel path: k1 and k4 at 10× N, four threads | instructions over all threads | sha-256 of stdout |
 
 A wrong check fails the job whatever the numbers say: a benchmark that computes something else
 measures nothing. Wall time is never gated: shared runners vary by tens of percent.
@@ -56,12 +57,13 @@ as `cargo build --release` makes it. One invocation would unify the library's fe
 first version of this gate did, and its `jit` numbers were the VM's to 0.01% (the executable had
 no JIT). `measure` now refuses a `helix` whose `has_feature("jit")` is not true.
 
-Measured build times on the runners (cold dependency cache in brackets):
+Measured build times on the runners (four runs each; the dependencies cached by
+`rust-cache`, Helix and the hosts always built):
 
-| runner | hosts | helix | both, at once |
-|---|---:|---:|---:|
-| x86-64 | ⟨⟩ | ⟨⟩ | ⟨⟩ |
-| arm64 | ⟨⟩ | ⟨⟩ | ⟨⟩ |
+| runner | hosts, then helix (one after the other) | hosts and helix at once |
+|---|---:|---:|
+| x86-64 (`ubuntu-latest`) | 275 s + 368 s = 643 s | 187–238 s |
+| arm64 (`ubuntu-24.04-arm`) | 240 s + 312 s = 552 s | 128–206 s |
 
 That is within CI's budget, so thin LTO was not needed: the gate measures exactly the layout
 that ships. Measuring the layout matters: with 16 codegen units an edit that did not touch the

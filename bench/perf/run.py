@@ -60,10 +60,10 @@ KERNEL_N = {
     "k9_matmul_naive": 24,
 }
 # The kernels whose JIT code takes the parallel path (measured: the only ones whose count moves
-# when threads are on), at 10x the work, so the instructions spent splitting it (which change
+# when threads are on), at 10x the work (k4: 100x), so the instructions spent splitting it (which change
 # with which thread steals what) are a smaller part of the total. The JIT only: the VM and the
 # walker have no parallel path, and at this size they would take minutes under callgrind.
-PARALLEL_KERNELS = {"k1_dot": 2000000, "k4_allpairs": 950}
+PARALLEL_KERNELS = {"k1_dot": 2000000, "k4_allpairs": 3000}
 
 # Valgrind hides AVX-512, so every runner takes the AVX2 paths; these pin what glibc derives
 # from the cache sizes a CPU reports (where `memcpy` switches to `rep movsb` or to non-temporal
