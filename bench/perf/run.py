@@ -202,7 +202,8 @@ def m_events(c, app):
     f = os.path.join(work, "frames.jsonl")
     class A: pass
     a = A(); a.out = work
-    dumps, _ = callgrind([exe, E.event_app(a, app), "--events", E.EVENTS[app], "--cycles", "4", "--settle-ms", "300", "--frames-out", f], EVENT_POINTS, work, "e")
+    dumps, stdout = callgrind([exe, E.event_app(a, app), "--events", E.EVENTS[app], "--cycles", "4", "--settle-ms", "300",
+                               "--frame-timeout-ms", "60000", "--frames-out", f], EVENT_POINTS, work, "e")
     check = frames_digest(f, app in TIME_APPS)
     # Each event: the dump cut at its frame, after the one cut at its send (send -> frame).
     events, prev, k = [], None, -1
@@ -214,7 +215,9 @@ def m_events(c, app):
             events.append({"k": k, "msg": msgs[k % len(msgs)], "cycle": k // len(msgs), "send": d["ir"], "file": d["file"]})
         prev = t
     if len(events) != 4 * len(msgs):
-        raise RuntimeError(f"events-{app}: {len(events)} events measured, not {4 * len(msgs)}")
+        kinds = [trig(d) for d in dumps]
+        tail = stdout.decode(errors="replace").splitlines()[-8:]
+        raise RuntimeError(f"events-{app}: {len(events)} events measured, not {4 * len(msgs)}; cuts {kinds}; host said {tail}")
     out = {}
     for m in msgs:
         later = [e for e in events if e["msg"] == m and e["cycle"] > 0]
@@ -256,7 +259,8 @@ def m_memory(c, app):
     cycles = max(1, 100 // n)
     f = os.path.join(work, "frames.jsonl")
     e = E.dhat(a, [exe, E.event_app(a, app), "--events", E.EVENTS[app], "--cycles", str(cycles), "--frames-out", f], f"{app}-events")
-    check = frames_digest(f, app in TIME_APPS)
+    lines = open(f, "rb").read().split(b"\n")[: 1 + n]
+    check = sha(re.sub(rb"[0-9]", b"#", b"\n".join(lines)) if app in TIME_APPS else b"\n".join(lines))
     k = cycles * n
     return {
         f"memory/{app}/start-bytes": {"value": s["total_bytes"], "check": check},
