@@ -5,6 +5,11 @@ next steps, WebSockets, OpenAPI, TLS and per-request deadlines. Scheduled in
 [road-to-1.0.md](road-to-1.0.md) ("The web and network track"). Each part gets its own ADR before
 it is built.
 
+**2026-12-05:** W2–W7 are scheduled in milestone 3b (road-to-1.0.md), on the connected design:
+routes are typed values that carry their contracts and failures ([ADR 0084](adr/0084-contracts.md)
+§6, [ADR 0085](adr/0085-checked-failures.md) §7), so the "with the proposed syntax" sketch below
+is superseded by them where they differ.
+
 ## What exists
 
 - **Client** (`http_get`, `http_post`, `http_request`, `http_stream`; ureq 3 over rustls): pooled

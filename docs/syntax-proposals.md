@@ -10,9 +10,9 @@ Several come from building a real app this month (the rust-mobile calculator).
 
 | # | Proposal | Fixes | Cost |
 |---|---|---|---|
-| S1 | Tagged unions, exhaustive `match` | untyped states and messages | checker, patterns |
-| S2 | Literal union types | strings with a fixed set of values | checker |
-| S3 | Record types with defaults | field typos, scattered `init` | checker, constructor |
+| S1 | Tagged unions, exhaustive `match` — **designed, [ADR 0080](adr/0080-declared-types.md)–[0081](adr/0081-exhaustive-match.md) (proposed)** | untyped states and messages | checker, patterns |
+| S2 | Literal union types — **designed, [ADR 0080](adr/0080-declared-types.md) (proposed)** | strings with a fixed set of values | checker |
+| S3 | Record types with defaults — **designed, [ADR 0080](adr/0080-declared-types.md) (proposed)** | field typos, scattered `init` | checker, constructor |
 | S4 | Nested record update | `{...m, a: {...m.a, b: v}}` noise | parser (desugar) |
 | S5 | `try … else` | load-or-default boilerplate | parser (desugar) |
 | S6 | Trailing blocks for children | bracket-heavy UI code | parser, careful rule |
@@ -21,7 +21,7 @@ Several come from building a real app this month (the rust-mobile calculator).
 | S9 | `fn f(x) { … }` block bodies | `= do { … }` ceremony | parser (desugar) |
 | S10 | Small gaps: `t.0`, `..=`, `x in xs` — **built, [ADR 0073](adr/0073-positions-inclusive-ranges-membership.md)** | papercuts | parser |
 | S11 | Destructuring in parameters | `fn area(r) = r.w * r.h` noise | parser (desugar) |
-| S12 | Generic annotations | `Array[Int]` unwritable | parser, checker |
+| S12 | Generic annotations — **designed, [ADR 0080](adr/0080-declared-types.md) (proposed)** | `Array[Int]` unwritable | parser, checker |
 | S13-S22 | [The zero-cost tier](#further-the-zero-cost-tier) | checked, then erased | none at run time |
 | S23 | [`while` loops](#s23-while) | loops of unknown length written as recursion | parser (desugar, ADR 0066 phase 2) |
 
@@ -233,8 +233,8 @@ gallery before it lands. Several *remove* runtime work (S21, S20).
 | S13 | Units of measure | check | Rust needs a crate (`uom`), Go and PHP have none |
 | S14 | Tensor shapes in types | check | none of the three check shapes |
 | S15 | DataFrame schemas: a misspelt column is a check error | check | Eloquent and Polars find it at run time |
-| S16 | One query syntax for arrays of records and DataFrames | parse | three syntaxes elsewhere |
-| S17 | Injection-safe tagged strings: `sql"…"`, `html"…"` | parse | Laravel's raw queries and Go's `fmt.Sprintf` SQL |
+| S16 | One query syntax for arrays of records and DataFrames — **extended to database tables, [ADR 0086](adr/0086-typed-data.md)** | parse | three syntaxes elsewhere |
+| S17 | Injection-safe tagged strings: `sql"…"`, `html"…"` — **`sql"…"` is typed data's raw form, [ADR 0086](adr/0086-typed-data.md)** | parse | Laravel's raw queries and Go's `fmt.Sprintf` SQL |
 | S18 | Patterns in function heads | parse | Rust and Go need a `match`/`switch` |
 | S19 | `match` lambdas | parse | — |
 | S20 | Declared effects (`pure fn`), checked | check | none of the three |
