@@ -343,6 +343,10 @@ def fingerprint():
                 info[key] = m.group(1).strip()
     except OSError:
         pass
+    try:
+        info["caches"] = ",".join(open(f"/sys/devices/system/cpu/cpu0/cache/index{i}/size").read().strip() for i in range(4))
+    except OSError:
+        pass
     v = subprocess.run(["valgrind", "--version"], capture_output=True, text=True).stdout.strip()
     info["valgrind"] = v
     return info

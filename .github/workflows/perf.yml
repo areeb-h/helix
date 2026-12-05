@@ -63,6 +63,8 @@ jobs:
             . -> target/perfgate-cli
       - name: Build (the release profile's layout, symbols kept; the hosts, then the helix executable)
         run: python3 bench/perf/run.py build --target-dir target/perfgate
+      - name: The same cache sizes on every runner (for faer's GEMM, which reads them from /sys)
+        run: sudo bash bench/perf/pin-caches.sh
       - name: Measure
         if: env.MODE != 'noise'
         run: python3 bench/perf/run.py measure --bin-dir target/perfgate/perfgate --group ${{ matrix.groups }} --out perf.json
