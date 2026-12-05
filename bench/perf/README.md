@@ -12,6 +12,7 @@ not depend on how busy the runner is.
 | `stop` (in `events`) | `App::stop` after them | instructions to the end | stopped |
 | `idle` | stopwatch and clock, 8 s each | the stopwatch's wake-ups (exactly 0); the clock's cheapest timer round | the clock woke 6–12 times |
 | `memory` | DHAT on the system allocator | bytes, blocks, peak: the start, and per event | the frames' hash |
+| `check` | the front end of the stopwatch, the gallery, `files` and rust-mobile's starter (`bench/embed/apps/starter`): the load, check, fold and compile a run does (`helix jit-explain`) | instructions in the check, the fold, and the rewrite and compile, each cut at its function; each app's three are a noise group of their own, as each app's events are | the diagnostics (`helix check --json`) and the kernel sites offered the JIT |
 | `vm` | `bench/general` and 5 of `examples/`, on the JIT, the VM and the tree-walker | instructions per program per engine | stdout's hash |
 | `kernels` | `bench/kernels` k1–k9 at a reduced N, three engines | the same | stdout's hash |
 | `parallel` | the JIT's parallel path: k1 and k4, larger, four threads | instructions over all threads | stdout's hash |

@@ -19,6 +19,7 @@ library only). Nothing needs the network.
 | `host/src/minimal.rs` → `minimal-host` | `docs/embedding.md`'s minimal host, for the size experiments. |
 | `profile.toml` | The one profile every measurement uses (`embedbench`: opt-level 3, no LTO, 16 codegen units, symbols kept, `panic = "unwind"`). |
 | `apps/clock.helix` | The smallest app with a standing `ui.every(1000, "tick")`, for the idle measurement. |
+| `apps/starter/` | rust-mobile's starter (`templates/app/app.helix`, at rust-mobile `1cd3373`) and the `rm` library it imports (`ui/rm.helix`, `ui/rm_style.helix`), formatted by `helix fmt`: an app as an agent begins one, for the performance gate's `check` group. |
 | `events/*.jsonl` | The events sent: stopwatch start/lap/stop/reset, a gallery tab switch three ways round. |
 | `run.py` | Builds, runs, reads callgrind's dumps, writes JSON under `target/embed-perf/results/`. |
 

@@ -327,8 +327,51 @@ def m_program(c, group, name, cwd, args, engine, stdin=None, threads="1"):
     return {f"{group}/{name}/{engine}": {"value": sum(d["ir"] for d in dumps), "check": sha(stdout), "self": top}}
 
 
+# The front end, by stage (ADR 0087's `check` group): the apps a person starts, each loaded,
+# checked, folded and compiled exactly as a run does it (`helix jit-explain` runs that pipeline
+# and stops before anything runs). The starter is rust-mobile's `templates/app`, with the `rm`
+# library it imports beside it. There is no invoice app yet (docs/research/invoice-app-plan.md
+# is its plan), so it is not here.
+CHECK_APPS = {
+    "stopwatch": (ROOT, "examples/apps/stopwatch.helix"),
+    "gallery": (ROOT, "examples/apps/gallery.helix"),
+    "files": (ROOT, "examples/apps/files.helix"),
+    "starter": (os.path.join(ROOT, "bench", "embed", "apps", "starter"), "app.helix"),
+}
+# Where callgrind cuts: entering the checker, and leaving the checker, the fold and the
+# compile. The parts between are the stages: the check; the fold (and the few instructions
+# between the two calls); the receiver-directed rewrite and the bytecode compile. Each is a
+# function of its own in the shipped layout (`run.py` refuses a binary where one is not).
+CHECK_FNS = ["helix::types::check", "helix::fold::fold_program", "helix::bytecode::compile_with_types"]
+CHECK_POINTS = [("before", "*" + CHECK_FNS[0])] + [("after", "*" + f) for f in CHECK_FNS]
+
+
+def m_check(c, app):
+    """The front end of one app, by stage, in instructions, beside a hash of what it decided:
+    the diagnostics `helix check --json` reports and the kernel sites the compile offered the
+    JIT (what `jit-explain` prints), so a front end that skipped work or decided otherwise
+    fails the check whatever its numbers say."""
+    cwd, path = CHECK_APPS[app]
+    work = os.path.join(c.out, f"check-{app}")
+    dumps, stdout = callgrind([c.bin("helix"), "jit-explain", path], CHECK_POINTS, work, "c",
+                              env=env_with({"HELIX_NOJIT": "1"}), cwd=cwd)
+    # The dumps in order: up to the check (the load), the check, the fold, the compile, the rest.
+    cuts = [d["trigger"] for d in dumps]
+    want = [f"--dump-{k}={f.lstrip('*')}" for k, f in CHECK_POINTS] + ["Program termination"]
+    if cuts != want:
+        raise RuntimeError(f"check-{app}: cut at {cuts}, not {want}")
+    diag = subprocess.run([c.bin("helix"), "check", "--json", path], capture_output=True, env=env_with(), cwd=cwd)
+    doc = json.loads(diag.stdout)
+    decided = json.dumps([[f["file"], f["ok"], f["diagnostics"]] for f in doc["files"]], sort_keys=True).encode()
+    check = sha(decided + b"\n" + stdout)
+    return {f"check/{app}/{stage}": {"value": d["ir"], "check": check, "self": top_self([d["file"]])}
+            for stage, d in zip(["check", "fold", "compile"], dumps[1:4])}
+
+
 def tasks(groups, arch):
     t = []
+    if "check" in groups:
+        t += [(m_check, (app,)) for app in CHECK_APPS]
     if "startup" in groups:
         t += [(m_startup, (app,)) for app in ["stopwatch", "clock", "gallery"]]
     if "events" in groups:
@@ -391,9 +434,21 @@ def check_jit(exe):
         sys.exit(f"error: {exe} has no JIT (has_feature(\"jit\") said {out!r}): the `jit` numbers would be the VM's")
 
 
+def check_stages(exe):
+    """The `check` group cuts at the front end's three functions: each must be a function of
+    its own in the binary, or callgrind would cut nowhere (or, inlined, somewhere else)."""
+    names = subprocess.run(["nm", "--demangle", exe], capture_output=True, text=True).stdout
+    found = {line.split(" ", 2)[-1] for line in names.splitlines()}
+    missing = [f for f in CHECK_FNS if f not in found]
+    if missing:
+        sys.exit(f"error: {exe} has no {', '.join(missing)} (inlined or renamed?): the `check` group cuts there")
+
+
 def measure(bin_dir, groups, jobs, arch, work=None):
     if set(groups) & {"startup", "events", "idle"}:
         check_points(os.path.join(bin_dir, "embed-bench"))
+    if "check" in groups:
+        check_stages(os.path.join(bin_dir, "helix"))
     if set(groups) & {"vm", "kernels", "parallel"}:
         check_jit(os.path.join(bin_dir, "helix"))
     if work:
@@ -679,12 +734,13 @@ def cmd_update(a):
 
 
 def group_of(k):
-    """The group a number's threshold comes from: start-up, an app's events, stop, idle,
-    memory, and the programs and kernels by engine (the JIT's numbers move more than the VM's
-    and the walker's, and would otherwise widen theirs)."""
+    """The group a number's threshold comes from: start-up, an app's events, an app's front
+    end, stop, idle, memory, and the programs and kernels by engine (the JIT's numbers move
+    more than the VM's and the walker's, and would otherwise widen theirs; the starter's front
+    end moves more than the other apps')."""
     arch, rest = ("aarch64/", k[len("aarch64/"):]) if k.startswith("aarch64/") else ("", k)
     parts = rest.split("/")
-    if parts[0] == "events":
+    if parts[0] in ("events", "check"):
         return arch + "/".join(parts[:2])
     if parts[0] in ("vm", "kernel", "parallel"):
         return arch + parts[0] + "/*/" + parts[-1]
@@ -710,7 +766,7 @@ def main():
     ap.add_argument("--lto", default="fat", choices=["fat", "thin"])
     ap.add_argument("--bin-dir", default=os.path.join(ROOT, "target", "perfgate", "perfgate"))
     ap.add_argument("--out", default="perf.json")
-    ap.add_argument("--group", default="startup,events,idle,memory,vm,kernels")
+    ap.add_argument("--group", default="startup,events,idle,memory,check,vm,kernels")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--arch", default=platform.machine())
     ap.add_argument("--runs", type=int, default=5)
