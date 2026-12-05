@@ -85,10 +85,10 @@ pub struct Interp {
     /// which keeps its address from being reused by a different body (a REPL frees old
     /// statements) — a stale entry would license a take the analysis never proved.
     take_cache: FxHashMap<usize, (Rc<Expr>, TakeHeads)>,
-    fold_mut_names: std::collections::HashSet<String>,
+    fold_mut_names: rustc_hash::FxHashSet<String>,
     /// Every top-level name the program binds — what a frame verb's resolver must tell from
     /// a column's name when the sandbox does not hold it (`fold_unknown_name`).
-    fold_top_names: std::collections::HashSet<String>,
+    fold_top_names: rustc_hash::FxHashSet<String>,
 }
 
 /// Result of running a statement: the value (for REPL auto-printing) and
@@ -335,8 +335,8 @@ impl Interp {
             fold_mode: false,
             take_heads: Rc::new(Vec::new()),
             take_cache: FxHashMap::default(),
-            fold_mut_names: std::collections::HashSet::new(),
-            fold_top_names: std::collections::HashSet::new(),
+            fold_mut_names: rustc_hash::FxHashSet::default(),
+            fold_top_names: rustc_hash::FxHashSet::default(),
         }
     }
 
@@ -349,12 +349,12 @@ impl Interp {
     }
 
     /// The top-level `mut` names a sandbox refuses to write.
-    pub(crate) fn set_fold_mut_names(&mut self, names: std::collections::HashSet<String>) {
+    pub(crate) fn set_fold_mut_names(&mut self, names: rustc_hash::FxHashSet<String>) {
         self.fold_mut_names = names;
     }
 
     /// Every top-level name the program binds (ADR 0050; see `fold_unknown_name`).
-    pub(crate) fn set_fold_top_names(&mut self, names: std::collections::HashSet<String>) {
+    pub(crate) fn set_fold_top_names(&mut self, names: rustc_hash::FxHashSet<String>) {
         self.fold_top_names = names;
     }
 

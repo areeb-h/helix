@@ -34,14 +34,14 @@
 
 use crate::ast::{Expr, InterpPart, Stmt};
 use crate::types::{Type, TypeMap};
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 /// Rewrite every method call whose receiver's proven type rules the method reading out
 /// into the free call it is. Runs once, after `types::check`, on the AST every engine
 /// and the JIT will consume — so all of them see the same program.
 pub fn resolve_by_type(program: &mut [Stmt], types: &TypeMap) {
-    let mut fns = HashSet::new();
-    let mut globals = HashSet::new();
+    let mut fns = FxHashSet::default();
+    let mut globals = FxHashSet::default();
     for s in program.iter() {
         match s {
             Stmt::Func { name, .. } => {
@@ -57,19 +57,19 @@ pub fn resolve_by_type(program: &mut [Stmt], types: &TypeMap) {
     for s in program.iter_mut() {
         match s {
             Stmt::Func { params, body, .. } => {
-                let bound: HashSet<String> = params.iter().map(|(p, _)| p.clone()).collect();
+                let bound: FxHashSet<String> = params.iter().map(|(p, _)| p.clone()).collect();
                 walk(body, &cx, &bound);
             }
-            Stmt::Assign { value, .. } => walk(value, &cx, &HashSet::new()),
-            Stmt::Expr(e) => walk(e, &cx, &HashSet::new()),
+            Stmt::Assign { value, .. } => walk(value, &cx, &FxHashSet::default()),
+            Stmt::Expr(e) => walk(e, &cx, &FxHashSet::default()),
             Stmt::Import { .. } => {}
         }
     }
 }
 
 struct Cx<'a> {
-    fns: HashSet<String>,
-    globals: HashSet<String>,
+    fns: FxHashSet<String>,
+    globals: FxHashSet<String>,
     types: &'a TypeMap,
 }
 
@@ -77,7 +77,7 @@ struct Cx<'a> {
 /// checker left it when its own call is decided. A rewrite moves exactly one node — the
 /// receiver, out of its `Box` and into the new call's arguments — and that node's type is
 /// the one fact this pass has already consumed.
-fn walk(e: &mut Expr, cx: &Cx, bound: &HashSet<String>) {
+fn walk(e: &mut Expr, cx: &Cx, bound: &FxHashSet<String>) {
     match e {
         Expr::Int(_)
         | Expr::Float(_)
@@ -193,7 +193,7 @@ fn walk(e: &mut Expr, cx: &Cx, bound: &HashSet<String>) {
 
 /// The free-call reading of a method node, when the receiver's proven type leaves no
 /// other. `None` means "keep the method node and let the engines decide".
-fn call_reading(e: &mut Expr, cx: &Cx, bound: &HashSet<String>) -> Option<Expr> {
+fn call_reading(e: &mut Expr, cx: &Cx, bound: &FxHashSet<String>) -> Option<Expr> {
     let Expr::Method { recv, name, args, named, ufcs, line, col } = e else {
         return None;
     };

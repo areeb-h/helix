@@ -21,7 +21,7 @@ type FuncSig<'a> = (&'a str, &'a [(String, Option<crate::ast::TypeAnn>)], &'a Ex
 /// This is the static half of the automatic "under the hood" cache; the VM gates at
 /// runtime on every argument being `Int` or `Float`. Floats key by `to_bits` (see
 /// `MemoArg`), which is what makes them safe rather than merely allowed.
-pub fn memoizable_fns(program: &[Stmt]) -> HashSet<String> {
+pub fn memoizable_fns(program: &[Stmt]) -> FxHashSet<String> {
     let funcs: Vec<FuncSig> = program
         .iter()
         .filter_map(|s| match s {
@@ -31,7 +31,7 @@ pub fn memoizable_fns(program: &[Stmt]) -> HashSet<String> {
         .collect();
 
     // Names of mutable top-level bindings.
-    let mut mutable: HashSet<&str> = HashSet::new();
+    let mut mutable: FxHashSet<&str> = FxHashSet::default();
     for s in program {
         if let Stmt::Assign { name, mutable: true, .. } = s {
             mutable.insert(name.as_str());
@@ -53,11 +53,11 @@ pub fn memoizable_fns(program: &[Stmt]) -> HashSet<String> {
     // `let`/lambda binding, a top-level lambda value — invokes a runtime VALUE the
     // analysis cannot see through; note the parser folds `(g)()` into a plain
     // `Call { name: "g" }`, so this is how dynamic calls most often appear.
-    let known_fns: HashSet<&str> = funcs.iter().map(|&(n, _, _)| n).collect();
+    let known_fns: FxHashSet<&str> = funcs.iter().map(|&(n, _, _)| n).collect();
     let dynamic_call = |n: &str| -> bool {
         !known_fns.contains(n) && crate::registry::lookup(n).is_none()
     };
-    let mut impure: HashSet<&str> = HashSet::new();
+    let mut impure: FxHashSet<&str> = FxHashSet::default();
     loop {
         let mut changed = false;
         for &(name, _, body) in &funcs {
@@ -82,9 +82,9 @@ pub fn memoizable_fns(program: &[Stmt]) -> HashSet<String> {
     // Reads-a-mutable-global, **transitively** (its own fixpoint, mirroring
     // purity): a function that reaches a mutable global through a callee is not a
     // function of its arguments alone, so it must not be memoized.
-    let mut reads_mut: HashSet<&str> = HashSet::new();
+    let mut reads_mut: FxHashSet<&str> = FxHashSet::default();
     for &(name, params, body) in &funcs {
-        let bound: HashSet<&str> = params.iter().map(|(p, _)| p.as_str()).collect();
+        let bound: FxHashSet<&str> = params.iter().map(|(p, _)| p.as_str()).collect();
         if reads_mutable(body, &bound, &mutable) {
             reads_mut.insert(name);
         }
@@ -103,7 +103,7 @@ pub fn memoizable_fns(program: &[Stmt]) -> HashSet<String> {
         }
     }
 
-    let mut result = HashSet::new();
+    let mut result = FxHashSet::default();
     for &(name, _, body) in &funcs {
         if !impure.contains(name)
             && !reads_mut.contains(name)
@@ -195,7 +195,7 @@ fn count_self_calls_into(e: &Expr, name: &str, n: &mut usize) {
 
 /// True if the expression reads a mutable global that isn't shadowed by a
 /// parameter or `let` binding (which would make it not a pure function of args).
-fn reads_mutable(e: &Expr, bound: &HashSet<&str>, mutable: &HashSet<&str>) -> bool {
+fn reads_mutable(e: &Expr, bound: &FxHashSet<&str>, mutable: &FxHashSet<&str>) -> bool {
     match e {
         Expr::Ident { name, .. } => {
             mutable.contains(name.as_str()) && !bound.contains(name.as_str())

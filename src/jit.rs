@@ -36,7 +36,7 @@
 //! says so, and `build` declines everywhere else. See that function for the list and
 //! for what each entry rests on.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 
 use crate::ast::Expr;
@@ -304,12 +304,12 @@ impl NativeFn {
 pub struct Jit {
     #[cfg(feature = "jit")]
     _module: JITModule,
-    by_name: HashMap<String, NativeFn>,
+    by_name: FxHashMap<String, NativeFn>,
     /// Tail loops compiled with the globals they read appended as trailing `i64`
     /// parameters: name -> (entry point, those globals in parameter order, real arity).
     /// Dispatched only from the VM's `CallFn`, which resolves the names to global slots
     /// once and declines if any of them is not an `Int` at call time.
-    cap_fns: HashMap<String, (*const u8, Vec<String>, usize)>,
+    cap_fns: FxHashMap<String, (*const u8, Vec<String>, usize)>,
     /// Native `extern "C" fn(i64,i64,i64)->i64` reduce loops, indexed by the
     /// `loop_idx` of [`crate::bytecode::Op::TryJitReduce`]. `None` for a site that
     /// the JIT declined (kept as a slot so indices stay aligned with the compiler).

@@ -46,7 +46,7 @@ mod simplify;
 mod specialize;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 
 use crate::ast::{BinOp, Expr, InterpPart, Stmt};
@@ -160,11 +160,11 @@ pub(super) struct Sandbox {
     /// Top-level immutable bindings the program has made so far and the sandbox has not
     /// evaluated: name → the index of the statement that binds it, in the program's prefix
     /// (`done` below).
-    pending: HashMap<String, usize>,
+    pending: FxHashMap<String, usize>,
     /// Callees the sandbox abandoned — for impurity, a write, a frame, the depth or the
     /// budget — by the label `candidate_label` gives them: not tried again in this program,
     /// so a benchmark's `fib(30)` costs one abandoned attempt, not one per call.
-    futile: HashSet<String>,
+    futile: FxHashSet<String>,
     /// The nodes of the sandbox's copies of the program's lambda bodies. A copy outlives
     /// the copying — the walker's closures hold it — so it is given the checker's types of
     /// the body it was copied from, and those are forgotten when the sandbox is.
@@ -184,7 +184,7 @@ pub(super) enum Outcome {
 impl Sandbox {
     fn new(program: &[Stmt], sp: &mut Specializer) -> Self {
         let mut interp = Interp::sandbox();
-        let muts: HashSet<String> = program
+        let muts: FxHashSet<String> = program
             .iter()
             .flat_map(|s| match s {
                 Stmt::Assign { name, mutable: true, .. } => vec![name.clone()],
@@ -194,7 +194,7 @@ impl Sandbox {
         interp.set_fold_mut_names(muts);
         // Every top-level name the program binds — what a frame verb's resolver must tell
         // from a column's name when the sandbox does not hold it.
-        let tops: HashSet<String> = program
+        let tops: FxHashSet<String> = program
             .iter()
             .flat_map(|s| match s {
                 Stmt::Assign { name, .. } => vec![name.clone()],
@@ -204,7 +204,7 @@ impl Sandbox {
         interp.set_fold_top_names(tops);
         // Every top-level `fn` the runtime hoists — one shadowed by a top-level assignment
         // is not hoisted there and is not a function here (a definition evaluates nothing).
-        let assigned: HashSet<&str> = program
+        let assigned: FxHashSet<&str> = program
             .iter()
             .flat_map(|s| match s {
                 Stmt::Assign { name, .. } => vec![name.as_str()],
@@ -214,8 +214,8 @@ impl Sandbox {
         let mut sb = Sandbox {
             interp,
             program_fuel: FUEL_PER_PROGRAM,
-            pending: HashMap::new(),
-            futile: HashSet::new(),
+            pending: FxHashMap::default(),
+            futile: FxHashSet::default(),
             typed_copies: Vec::new(),
         };
         for s in program {
