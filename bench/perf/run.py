@@ -116,6 +116,10 @@ def top_self(files, n=60):
 def env_with(extra=None):
     env = dict(os.environ)
     env["GLIBC_TUNABLES"] = GLIBC_TUNABLES
+    # mimalloc returns freed memory to the OS after a delay measured in wall time, so how much
+    # purging a run did depended on how fast valgrind ran it (the `stop` numbers moved up to
+    # 0.5%). Never purging makes the work the same in every run.
+    env["MIMALLOC_PURGE_DELAY"] = "-1"
     for k in ["HELIX_NOJIT", "HELIX_NOVM", "HELIX_CAP", "HELIX_RECORD", "HELIX_REPLAY"]:
         env.pop(k, None)
     env.update(extra or {})
@@ -302,9 +306,10 @@ def m_memory(c, app):
 def m_program(c, group, name, cwd, args, engine, stdin=None):
     work = os.path.join(c.out, f"{group}-{name}-{engine}")
     dumps, stdout = callgrind([c.bin("helix")] + args, [], work, "p", env=env_with(ENGINES[engine]), cwd=cwd, stdin=stdin)
+    top = top_self([d["file"] for d in dumps])
     for f in os.listdir(work):
         os.remove(os.path.join(work, f))
-    return {f"{group}/{name}/{engine}": {"value": sum(d["ir"] for d in dumps), "check": sha(stdout)}}
+    return {f"{group}/{name}/{engine}": {"value": sum(d["ir"] for d in dumps), "check": sha(stdout), "self": top}}
 
 
 def tasks(groups, arch):
@@ -382,7 +387,9 @@ def measure(bin_dir, groups, jobs, arch, work=None):
             results.update(r)
             print(f"  {name}{args[:2]}: {', '.join(f'{k}={v['value']:,}' for k, v in r.items())}", flush=True)
     prefix = "" if arch == "x86_64" else f"{arch}/"
-    return {"fingerprint": fingerprint(), "seconds": round(time.time() - t0),
+    fp = fingerprint()
+    print("runner: " + ", ".join(f"{k} {v}" for k, v in fp.items()), flush=True)
+    return {"fingerprint": fp, "seconds": round(time.time() - t0),
             "metrics": {prefix + k: v for k, v in sorted(results.items())}}
 
 
@@ -448,6 +455,11 @@ def cmd_noise(a):
     # The same, one line per number in full, for reading back from a log (artifacts may not be).
     for k, v in out.items():
         print("NOISE\t" + "\t".join([k, json.dumps(v["values"]), v["check"]]))
+    # Where each number's cost is, per run (top 25 functions): what moved, when one did.
+    for k in out:
+        for i, r in enumerate(runs):
+            if "self" in r["metrics"].get(k, {}):
+                print("SELF\t" + "\t".join([k, str(i), json.dumps(r["metrics"][k]["self"][:25])]))
 
 
 # --- The baseline. ---------------------------------------------------------------------------

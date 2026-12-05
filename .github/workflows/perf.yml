@@ -19,6 +19,9 @@ on:
       runs:
         description: "noise: how many runs"
         default: "3"
+      base:
+        description: "check: the commit whose baseline this one is held to (default: the merge base with main)"
+        default: ""
 
 permissions:
   contents: read
@@ -68,10 +71,12 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
           BASE_REF: ${{ github.base_ref }}
+          BASE_INPUT: ${{ github.event.inputs.base }}
         run: |
           # A pull request: where it branched. A push: the branch's previous tip, so a push of
           # several commits answers for every baseline line they changed together.
-          if [ -n "$BASE_REF" ]; then base=$(git merge-base HEAD "origin/$BASE_REF")
+          if [ -n "$BASE_INPUT" ]; then base=$(git rev-parse "$BASE_INPUT^{commit}")
+          elif [ -n "$BASE_REF" ]; then base=$(git merge-base HEAD "origin/$BASE_REF")
           elif [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then base=$BEFORE
           else base=$(git merge-base HEAD origin/main); fi
           echo "BASE=$base" >> "$GITHUB_ENV"
