@@ -533,6 +533,11 @@ def cmd_check(a):
     old = read_baseline(a.base_baseline) if a.base_baseline else {}
     lines, fails, reports, accepted, ab = [], [], [], [], set()
     measured = res["metrics"]
+    # A number is reported above its group's noise (the largest spread in the group), as its
+    # threshold is set from it: its own six runs alone are too few to call a smaller move news.
+    gnoise = {}
+    for k, r in base.items():
+        gnoise[group_of(k)] = max(gnoise.get(group_of(k), 0.0), r["noise"])
     for k, m in sorted(measured.items()):
         b = base.get(k)
         if not b:
@@ -551,19 +556,19 @@ def cmd_check(a):
             ab.add(group_to_measure(k))
             fails.append(f"{k}: {b['value']:,.0f} -> {m['value']:,} ({d:+.3f}%, fail at ±{b['fail']}%)"
                          + (": faster, so lower the baseline (`update --why \"faster: ...\"`)" if d < 0 else ""))
-        elif abs(d) > b["noise"] and b["noise"] > 0:
+        elif abs(d) > gnoise[group_of(k)] and gnoise[group_of(k)] > 0:
             status = "report"
-            reports.append(f"{k}: {d:+.3f}% (noise {b['noise']}%)")
+            reports.append(f"{k}: {d:+.3f}% (the group's noise {gnoise[group_of(k)]}%, fail at ±{b['fail']}%)")
         lines.append(f"| `{k}` | {b['value']:,.0f} | {m['value']:,} | {d:+.3f}% | ±{b['fail']}% | {status} |")
     arch_of = lambda k: k.split("/")[0] if k.startswith("aarch64/") else ""
-    group_of = lambda k: k.split("/")[1] if k.startswith("aarch64/") else k.split("/")[0]
-    here = {(arch_of(k), group_of(k)) for k in measured}
+    top_of = lambda k: k.split("/")[1] if k.startswith("aarch64/") else k.split("/")[0]
+    here = {(arch_of(k), top_of(k)) for k in measured}
     for k in base:
-        if k not in measured and (arch_of(k), group_of(k)) in here:
+        if k not in measured and (arch_of(k), top_of(k)) in here:
             fails.append(f"{k}: in the baseline but not measured")
     # Every line the commit changed: its kind, and that the change has a reason of its own.
     for k, b in base.items():
-        if (arch_of(k), group_of(k)) not in here:
+        if (arch_of(k), top_of(k)) not in here:
             continue
         o = old.get(k)
         if o and o["value"] == b["value"] and o["check"] == b["check"]:

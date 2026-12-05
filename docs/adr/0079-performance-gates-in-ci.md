@@ -104,8 +104,11 @@ own group. The runner's CPU and the cache sizes it reports are printed with ever
 
 Each number's noise is the spread (max − min, over the median) of six runs on two runners
 (three each, `noise` mode, the same commit). A number **fails at 3× its group's largest
-spread, and never under 0.05%**; it is **reported** above its own noise. Groups: start-up,
-each app's events, stop, idle, memory, and the programs and kernels by engine.
+spread, and never under 0.05%**, and is **reported** (a warning and a line in the summary) when
+it moves more than that spread. Groups: start-up, each app's events, stop, idle, memory, and
+the programs and kernels by engine. (Reporting above each number's own spread was tried first:
+six runs are too few to know one number's spread, and the first green run warned about seven
+numbers that had moved by less than their group's.)
 
 Measured at `7ba2b15` (main `a1b2e7c` plus the gate), x86-64 on AMD EPYC 7763 and 9V74
 runners, arm64 on two Arm runners (CPU parts `0xd49`, `0xd84`). Earlier runs on an Intel

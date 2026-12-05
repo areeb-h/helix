@@ -54,5 +54,5 @@ python3 bench/perf/run.py update --results perf.json --why "faster: …" --only 
 ```
 
 `update` rewrites the named lines (value and check; `fail` stays 3x the group's measured
-spread, never under 0.05%). Every accepted `why` is listed in the job summary. Anything above a
-number's own noise but inside its threshold is reported there too, as a warning.
+spread, never under 0.05%). Every accepted `why` is listed in the job summary. A number that moved
+more than its group's noise but less than its threshold is reported there too, as a warning.
