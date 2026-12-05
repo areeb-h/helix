@@ -23,6 +23,24 @@ embed-bench <app.helix> [options]   run an app through helix::embed and measure 
                           callgrind and DHAT; with --repeat 2, the second start in a process)
 ";
 
+// Where the performance gate's callgrind cuts its dumps (bench/perf/run.py): a start, a frame
+// handed to the host, an event sent. The host's own functions, never inlined, so they exist in a
+// build laid out as the release profile lays it out (fat LTO, one codegen unit), where the
+// library's own `App::start` or `on_frame` closure may be inlined into their callers. Each body
+// differs, so no two are merged into one symbol.
+#[inline(never)]
+pub fn mark_start() {
+    std::hint::black_box(1u32);
+}
+#[inline(never)]
+pub fn mark_frame() {
+    std::hint::black_box(2u32);
+}
+#[inline(never)]
+pub fn mark_send() {
+    std::hint::black_box(3u32);
+}
+
 pub fn run() {
     let args = Args::parse(USAGE);
     let t_read = Instant::now();
@@ -44,6 +62,7 @@ pub fn run() {
         let mut seen = 0u64;
         let exit_at_first = exit_at_first && rep + 1 == repeat;
         let on_frame = move |frame: &str| {
+            mark_frame();
             // On the runtime's thread, at the moment the frame is handed over.
             let at = Instant::now();
             if seen == 0 && exit_at_first {
@@ -54,6 +73,7 @@ pub fn run() {
             let _ = tx.send((frame.to_string(), at));
         };
         let t0 = Instant::now();
+        mark_start();
         let app = match App::start(Config { ..Config::new(Program::source(name.clone(), text.clone()), on_frame) }) {
             Ok(app) => app,
             Err(e) => die(&format!("the app did not start: {e}")),
@@ -81,6 +101,7 @@ pub fn run() {
                 }
                 let event = Event::from_json(ev).unwrap_or_else(|e| die(&format!("bad event {ev}: {e}")));
                 let t = Instant::now();
+                mark_send();
                 if app.send(event).is_err() {
                     die("the app ended while events were being sent");
                 }

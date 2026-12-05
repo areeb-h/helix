@@ -27,6 +27,9 @@ jobs:
           git worktree add ../base 936d537
           git worktree add ../opt1 origin/claude/std-text-lazy
           git -C ../opt1 log --oneline -1
+          # The measuring host's markers (bench/perf), into both trees' copies of the host.
+          cp bench/embed/host/src/bench.rs ../base/bench/embed/host/src/bench.rs
+          cp bench/embed/host/src/bench.rs ../opt1/bench/embed/host/src/bench.rs
       - name: Build both
         run: |
           for t in base opt1; do

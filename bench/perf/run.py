@@ -65,6 +65,39 @@ GLIBC_TUNABLES = ("glibc.cpu.x86_rep_movsb_threshold=8192:glibc.cpu.x86_rep_stos
                   "glibc.cpu.x86_non_temporal_threshold=0x300000")
 
 
+# Where callgrind cuts: the measuring host's own markers (bench/embed/host/src/bench.rs), which a
+# fat-LTO build keeps, and the loop's wait in the library.
+P_START = "*bench::mark_start"
+P_FRAME = "*bench::mark_frame"
+P_SEND = "*bench::mark_send"
+P_WAIT = E.WAIT
+START_POINTS = [("before", P_START), ("before", P_FRAME)]
+EVENT_POINTS = [("before", P_SEND), ("before", P_FRAME), ("before", P_WAIT)]
+
+
+def trig(d):
+    t = d["trigger"]
+    for name, key in [("mark_start", "start"), ("mark_frame", "frame"), ("mark_send", "send"), ("Link>::wait", "wait")]:
+        if name in t:
+            return key
+    return "end"
+
+
+def start_total(dumps):
+    """`App::start` to the first frame: the dumps after the one cut at the start marker, up to
+    the one cut at the first frame."""
+    total, counting = 0, False
+    for d in dumps:
+        t = trig(d)
+        if counting:
+            total += d["ir"]
+            if t == "frame":
+                return total
+        if t == "start":
+            counting = True
+    raise RuntimeError("no start and frame in the dumps: are the markers in the binary?")
+
+
 def env_with(extra=None):
     env = dict(os.environ)
     env["GLIBC_TUNABLES"] = GLIBC_TUNABLES
@@ -108,7 +141,7 @@ def cmd_build(a):
 
 class Ctx:
     def __init__(self, bin_dir, work):
-        self.bin_dir = bin_dir
+        self.bin_dir = os.path.abspath(bin_dir)
         self.out = work  # bench/embed's helpers write here (the notimer stopwatch)
 
     def bin(self, name):
@@ -148,8 +181,8 @@ TIME_APPS = {"stopwatch", "clock"}
 def m_startup(c, app):
     work = os.path.join(c.out, f"startup-{app}")
     exe = c.bin("embed-bench")
-    dumps, _ = callgrind([exe, E.APPS[app], "--exit-at-first-frame"], [("before", E.START), ("before", E.FRAME)], work, "s")
-    ir = E.start_totals(dumps)[0]
+    dumps, _ = callgrind([exe, E.APPS[app], "--exit-at-first-frame"], START_POINTS, work, "s")
+    ir = start_total(dumps)
     # The first frame, from a run outside valgrind (an exit at the first frame writes none).
     f = os.path.join(work, "frames.jsonl")
     t = time.time()
@@ -169,26 +202,28 @@ def m_events(c, app):
     f = os.path.join(work, "frames.jsonl")
     class A: pass
     a = A(); a.out = work
-    dumps, _ = callgrind([exe, E.event_app(a, app), "--events", E.EVENTS[app], "--cycles", "4", "--settle-ms", "300", "--frames-out", f], E.EVENT_POINTS, work, "e")
-    cl = E.classify_event_dumps(dumps, msgs)
+    dumps, _ = callgrind([exe, E.event_app(a, app), "--events", E.EVENTS[app], "--cycles", "4", "--settle-ms", "300", "--frames-out", f], EVENT_POINTS, work, "e")
     check = frames_digest(f, app in TIME_APPS)
+    # Each event: the dump cut at its frame, after the one cut at its send (send -> frame).
+    events, prev, k = [], None, -1
+    for d in dumps:
+        t = trig(d)
+        if t == "send":
+            k += 1
+        if prev == "send" and t == "frame":
+            events.append({"k": k, "msg": msgs[k % len(msgs)], "cycle": k // len(msgs), "send": d["ir"], "file": d["file"]})
+        prev = t
+    if len(events) != 4 * len(msgs):
+        raise RuntimeError(f"events-{app}: {len(events)} events measured, not {4 * len(msgs)}")
     out = {}
-    per = {}
-    for e in cl["events"]:
-        if e["cycle"] > 0:
-            per.setdefault(e["msg"], []).append(e["send"])
-    files = {}
-    for e in cl["events"]:
-        if e["cycle"] > 0:
-            files.setdefault(e["msg"], []).append((e["send"], e["send_file"]))
-    for m, xs in per.items():
-        med = statistics.median(xs)
-        rep = min(files[m], key=lambda t: abs(t[0] - med))[1]
+    for m in msgs:
+        later = [e for e in events if e["msg"] == m and e["cycle"] > 0]
+        med = statistics.median(e["send"] for e in later)
+        rep = min(later, key=lambda e: abs(e["send"] - med))["file"]
         top = sorted(E.self_costs(rep).items(), key=lambda kv: -kv[1])[:60]
         out[f"events/{app}/{m}"] = {"value": int(med), "check": check, "self": top}
-    stop = [v["ir"] for k, v in cl["other"].items() if k.endswith("-> Program termination")]
-    if stop:
-        out[f"stop/{app}"] = {"value": stop[0], "check": "exit:stopped"}
+    if trig(dumps[-1]) == "end":
+        out[f"stop/{app}"] = {"value": dumps[-1]["ir"], "check": "exit:stopped"}
     return out
 
 
@@ -196,19 +231,17 @@ def m_idle(c, app):
     """An idle app's wake-ups and what one costs: the loop's rounds over 8 s, from dumps at each
     entry to its wait. The stopwatch (no timer) must not wake; the clock wakes once a second."""
     work = os.path.join(c.out, f"idle-{app}")
-    dumps, out = callgrind([c.bin("embed-bench"), E.APPS[app], "--idle", "8"], E.EVENT_POINTS, work, "i")
-    rounds, prev = [], None
+    dumps, out = callgrind([c.bin("embed-bench"), E.APPS[app], "--idle", "8"], EVENT_POINTS, work, "i")
+    # A round is wait -> wait, possibly cut in two by a frame.
+    merged, acc, prev = [], 0, None
     for d in dumps:
-        t = E.short_trigger(d["trigger"])
-        if prev in ("before Link>::wait", "before FRAME") and t in ("before Link>::wait", "before FRAME"):
-            rounds.append((t, d["ir"]))
+        t = trig(d)
+        if prev in ("wait", "frame") and t in ("wait", "frame"):
+            acc += d["ir"]
+            if t == "wait":
+                merged.append(acc)
+                acc = 0
         prev = t
-    merged, acc = [], 0
-    for t, ir in rounds:
-        acc += ir
-        if t == "before Link>::wait":
-            merged.append(acc)
-            acc = 0
     merged = merged[1:]  # the first is the first frame's
     if app == "stopwatch":
         return {"idle/stopwatch/wakeups": {"value": len(merged), "check": "exact"}}
@@ -281,7 +314,17 @@ def fingerprint():
     return info
 
 
+def check_points(exe):
+    """Every dump point must be a function in the binary, or callgrind never cuts there."""
+    names = subprocess.run(["nm", "--demangle", exe], capture_output=True, text=True).stdout
+    missing = [p for p in ["bench::mark_start", "bench::mark_frame", "bench::mark_send", P_WAIT] if p not in names]
+    if missing:
+        sys.exit(f"error: {exe} has no {', '.join(missing)} (inlined or renamed?): callgrind would not cut there")
+
+
 def measure(bin_dir, groups, jobs, arch, work=None):
+    if set(groups) & {"startup", "events", "idle"}:
+        check_points(os.path.join(bin_dir, "embed-bench"))
     if work:
         os.makedirs(work, exist_ok=True)
     c = Ctx(bin_dir, work or tempfile.mkdtemp(prefix="perfgate-"))
