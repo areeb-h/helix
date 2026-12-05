@@ -2536,6 +2536,7 @@ fn check_file_structured(path: &std::path::Path) -> Result<module::Loaded, modul
         let rendered = e.render(src, filename);
         return Err(module::Diag { rendered, filename: Some(filename.to_string()), err: Some(e) });
     }
+    publish_file_lines(&loaded);
     // The loaded graph is handed back so `--lint` can walk the imports (`lint_units`);
     // the combinator form could not, because the error arm borrows `loaded` while the ok
     // arm has to move it.
@@ -2577,8 +2578,16 @@ fn structured_diag(mut e: HelixError, loaded: &module::Loaded) -> module::Diag {
     module::Diag { rendered, filename: Some(filename.to_string()), err: Some(e) }
 }
 
+/// Say which file each global line is in, as a run does before it checks: a message that names
+/// another line (`defined twice: first at …`) then names its file and its own line, not the
+/// line of a flattened program the reader never sees.
+fn publish_file_lines(loaded: &module::Loaded) {
+    module::set_file_lines(loaded.spans.iter().map(|s| (s.start_line, s.filename.clone())).collect());
+}
+
 fn check_file_capture(path: &std::path::Path) -> Result<module::Loaded, String> {
     let mut loaded = module::load(path)?;
+    publish_file_lines(&loaded);
     if let Some(e) = climain_violation(&loaded.stmts, loaded.entry_prefix.as_deref()) {
         return Err(render_err(e, &loaded.spans, loaded.multi_module));
     }
