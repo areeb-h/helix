@@ -8978,7 +8978,7 @@ fn no_new_panicking_calls_on_user_reachable_paths() {
         // under the same invariant, proven at the site.
         // 66 -> 65: `Op::UpdateRecord` reads its base where it sits on the stack and
         // overwrites it, so its `stack.pop().unwrap()` is gone.
-        ("src/vm.rs", 65),
+        ("src/vm.rs", 64),
         ("src/bytecode.rs", 1),
         ("src/bytecode/comprehensions.rs", 0),
         ("src/bytecode/ops.rs", 0),
