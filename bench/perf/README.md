@@ -44,9 +44,6 @@ not to the file, unless the change is one of these, named first in the line's `w
 
 - `faster:` a number went down. Lower the baseline in the same commit, so the gain is kept.
 - `fix:` a correctness or security fix that costs. Say what it fixes.
-- `untouched:` the same-runner A/B shows the movement comes from code the commit did not
-  change (a layout shift). The job runs that A/B whenever a line says so and prints the
-  functions whose own cost moved; name them in the `why`.
 - `new:` a number measured for the first time.
 
 ```bash

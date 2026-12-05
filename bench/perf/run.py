@@ -487,11 +487,11 @@ def cmd_noise(a):
 # --- The baseline. ---------------------------------------------------------------------------
 
 # A line: metric, value, noise (the measured run-to-run spread, %), fail (%), check, why. A
-# `why` names its kind: `new:` (a number first measured), `faster:` (it went down), `fix:` (a
-# correctness or security fix that costs), or `untouched:` (the same-runner A/B shows the
-# movement comes from code the commit did not change). Nothing else lets a number go up.
+# `why` names its kind: `new:` (a number first measured), `faster:` (it went down) or `fix:` (a
+# correctness or security fix that costs). Nothing else lets a number go up: the gate measures the
+# layout that ships, so an instruction more anywhere is one more for every user.
 FIELDS = ["metric", "value", "noise", "fail", "check", "why"]
-KINDS_UP = ("fix:", "untouched:")
+KINDS_UP = ("fix:",)
 
 
 def read_baseline(path):
@@ -513,8 +513,7 @@ def read_baseline(path):
 HEADER = """# The performance gate's baseline (ADR 0079; bench/perf/README.md). Tab-separated:
 # metric, value, noise (run-to-run spread, %), fail (%: 3x the group's noise, at least 0.05),
 # check (hash of the frames or the output), why. A number may go up only with a `why` of kind
-# `fix:` (a correctness or security fix) or `untouched:` (shown by the same-runner A/B to come
-# from code the commit did not change); down with `faster:`; a new one is `new:`.
+# `fix:` (a correctness or security fix); down with `faster:`; a new one is `new:`.
 """
 
 
@@ -590,8 +589,6 @@ def cmd_check(a):
             fails.append(f"{k}: the baseline changed ({o['value'] if o else 'new'} -> {b['value']:,.0f}) without an accepted `why`: {why!r}")
         else:
             accepted.append(f"`{k}`: {o['value'] if o else 'new'} → {b['value']:,.0f}: {why}")
-            if why.startswith("untouched:"):
-                ab.add(group_to_measure(k))
     out = [f"## Performance gate ({len(measured)} numbers, {res.get('seconds', '?')} s)", ""]
     fp = res.get("fingerprint", {})
     out.append("Runner: " + ", ".join(f"{k} {v}" for k, v in fp.items()))
@@ -615,8 +612,8 @@ def cmd_check(a):
     for x in accepted:
         print(f"::notice title=performance baseline changed::{x}")
     if a.github_output:
-        # CI: the verdict waits for the same-runner A/B, which runs when a number crossed or a
-        # line claims `untouched:`, so the summary shows where the movement comes from.
+        # CI: the verdict waits for the same-runner A/B, which runs when a number crossed, so the
+        # summary shows where the movement comes from.
         with open(a.github_output, "a") as fh:
             # `hard`: a failure no re-measurement can change (a check, a missing number, a why).
             fh.write(f"failed={'true' if fails else 'false'}\nhard={'true' if len(fails) > len(crossed) else 'false'}\n"
@@ -730,8 +727,8 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--noise")
     a = ap.parse_args()
-    if a.command == "update" and not (a.why and re.match(r"^(new|faster|fix|untouched):\s*\S", a.why)):
-        sys.exit("error: --why needs a kind and a reason: `new: …`, `faster: …`, `fix: …` or `untouched: …`")
+    if a.command == "update" and not (a.why and re.match(r"^(new|faster|fix):\s*\S", a.why)):
+        sys.exit("error: --why needs a kind and a reason: `new: …`, `faster: …` or `fix: …`")
     {"build": cmd_build, "measure": cmd_measure, "check": cmd_check, "update": cmd_update, "noise": cmd_noise, "ab": cmd_ab,
      "verdict": cmd_verdict}[a.command](a)
 

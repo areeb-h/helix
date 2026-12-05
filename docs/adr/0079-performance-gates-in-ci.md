@@ -163,22 +163,27 @@ compares each measured number with the file **in the commit's own tree**:
   unseen, and the gain is recorded;
 - a line the commit changed must say why, and the kind is checked against the change's
   direction (against the base's file: a pull request's merge base, a push's previous tip):
-  up only with `fix:` (a correctness or security fix) or `untouched:` (movement the same-runner
-  A/B shows comes from code the commit did not change); down with `faster:`; a new number
-  `new:`. The same `why` with a new value fails. Nothing else lets a number go up;
-- every accepted `why` is listed in the job summary, with the A/B beside an `untouched:` one.
+  up only with `fix:` (a correctness or security fix); down with `faster:`; a new number
+  `new:`. The same `why` with a new value fails. Nothing else lets a number go up. In
+  particular there is no reason of the kind "the movement is in code this commit did not
+  change": the gated build is the layout that ships (fat LTO, one codegen unit), and
+  instruction counts do not move with alignment, so a number that rose in it is instructions
+  every user's device now runs, whichever function they landed in. A change that shifts
+  inlining elsewhere is fixed in the code (an inlining hint, a cold path split out) until the
+  number is back;
+- every accepted `why` is listed in the job summary.
 
 Creep is caught: the baseline moves only in a commit that says why, so ten 0.01% steps fail at
 the one that brings the total past the threshold.
 
 ### D7. The same-runner A/B
 
-When a number crosses, or a line claims `untouched:`, the job builds the base (with this
+When a number crosses, the job builds the base (with this
 commit's harness, so only the code differs) on the same runner, and measures base and head
 interleaved, three rounds (`run.py ab`). The summary shows the medians, every round, and, for a
 number that went up, the functions whose own cost moved most (the 0.1% demonstration's A/B
 named the planted loop: +142,223 instructions in `embed_bench::bench::run`, where `App::start`
-is inlined). That is the evidence an `untouched:` claim must name.
+is inlined), which is where the fix starts.
 
 The A/B's three head rounds also settle a crossing: the number fails if the median of its four
 measurements on that runner (the gate's and the three) is past its threshold (`run.py
@@ -249,11 +254,13 @@ clock's median of four +0.057%).
 
 ## Consequences
 
-- No number moves past its noise without a line in the diff that says why, and only two kinds of
-  why let one go up. The file's history is the record of what every change did.
+- No number moves past its threshold without a line in the diff that says why, and only a
+  correctness or security fix lets one go up; a move above the noise but within the threshold is
+  shown as a warning, and since the baseline does not move with it, creep still fails. The
+  file's history is the record of what every change did.
 - An improvement has to be written down, and is then protected.
-- A change that only moves code around can still cross; the A/B shows it, and the `untouched:`
-  line names the functions.
+- A change that only moves code around can still cross, and must then be made free before it
+  lands; the A/B names the functions whose cost moved.
 - The widest thresholds are the walker's programs (0.62%) and the JIT's kernels (0.51%),
   because of hash-map order (D5); everything an app does on a phone (start-up, events, stop,
   idle, memory) fails at 0.05–0.19%.

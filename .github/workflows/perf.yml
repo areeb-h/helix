@@ -91,7 +91,7 @@ jobs:
         id: check
         if: env.MODE != 'noise'
         run: python3 bench/perf/run.py check --results perf.json --base-baseline base-baseline.tsv --github-output "$GITHUB_OUTPUT"
-      - name: Same-runner A/B against the base (when a number crossed, or a line says `untouched:`)
+      - name: Same-runner A/B against the base (when a number crossed)
         if: env.MODE != 'noise' && steps.check.outputs.ab != ''
         run: |
           git worktree add --detach ../base "$BASE"
