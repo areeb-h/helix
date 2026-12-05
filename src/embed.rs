@@ -380,6 +380,12 @@ impl App {
     /// Returns once the program is loaded and about to run; its first frame follows when it
     /// reaches `ui.app`. Refused, with the reason, while another app runs in this process.
     pub fn start(config: Config) -> Result<App, StartError> {
+        // D7 demonstration (ADR 0079): a planted start-up cost. Not for landing.
+        let mut planted = 0u64;
+        for i in 0..10640u64 {
+            planted = std::hint::black_box(planted.wrapping_add(i));
+        }
+        std::hint::black_box(planted);
         let Config { program, args, authority, record, restore, on_frame, on_output, stack_size } = config;
         let hold = crate::launch::start(authority.authority()).map_err(|r| StartError::Refused(r.to_string()))?;
         let (tx, rx) = channel::<Incoming>();
