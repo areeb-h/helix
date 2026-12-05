@@ -176,8 +176,16 @@ the one that brings the total past the threshold.
 When a number crosses, or a line claims `untouched:`, the job builds the base (with this
 commit's harness, so only the code differs) on the same runner, and measures base and head
 interleaved, three rounds (`run.py ab`). The summary shows the medians, every round, and, for a
-number that went up, the functions whose own cost moved most. That is the evidence an
-`untouched:` claim must name; a crossing fails either way.
+number that went up, the functions whose own cost moved most (the 0.1% demonstration's A/B
+named the planted loop: +142,223 instructions in `embed_bench::bench::run`, where `App::start`
+is inlined). That is the evidence an `untouched:` claim must name.
+
+The A/B's three head rounds also settle a crossing: the number fails if the median of its four
+measurements on that runner (the gate's and the three) is past its threshold (`run.py
+verdict`). A cost in the code is in every round. A single outlying measurement is not, and was
+seen once: an arm64 stopwatch event 0.117% under its baseline in the gate's measurement, after
+six noise runs that were all exactly on it, and exactly on it again in the three A/B rounds that
+followed. Any other failure (a check, a missing number, a baseline line) fails at once.
 
 ### D8. arm64
 
@@ -191,14 +199,38 @@ minutes per run.
 
 ### D9. The job
 
-`perf.yml`, one job per architecture, beside the other workflows: build (D2), measure (four
-callgrinds at a time), check, the A/B when needed, verdict. ⟨timings⟩
+`perf.yml`, one job per architecture, on pushes to main, pull requests and by hand (`mode:
+noise` measures every number N times, as D5's table was made): build (D2), measure (four
+callgrinds at a time), check, and when something crossed, the A/B and the verdict.
+
+| | x86-64 | arm64 |
+|---|---:|---:|
+| build, hosts and helix at once (dependencies cached) | 187–238 s | 128–206 s |
+| measure | 158–164 s (97 numbers) | 231–232 s (14 numbers) |
+| whole job, nothing crossing | 407–476 s | 391–467 s |
+| whole job, with an A/B (a second, uncached build and 3×2 rounds) | 1051–1235 s | 1088–1336 s |
+
+A green run costs about 7–8 minutes per architecture, in parallel, under CI's longest jobs
+(15 minutes); a crossing about 20. The first green runs: [47529713154](https://github.com/areeb-h/helix/actions/runs/47529713154)
+(the baseline's commit) and [47532491701](https://github.com/areeb-h/helix/actions/runs/47532491701)
+(the commit the demonstrations sit on).
 
 ### D10. Shown to work
 
-On branches that do not land, each a planted change on top of the gate's first green run:
+On branches that do not land (`claude/perf-demo-*`), each one change on top of `5191054`,
+dispatched with that commit as the base. The start-up plant is a loop at the top of
+`App::start`, sized for the x86-64 stopwatch (4 instructions a round there, about 6 on arm64).
 
-⟨demo table⟩
+| plant | x86-64 | arm64 | run |
+|---|---|---|---|
+| 5% of the stopwatch's start | **fails**: stopwatch +4.999%, clock +5.182%, gallery +1.721% | **fails**: +8.133%, +8.441%, +2.671% | [47532517157](https://github.com/areeb-h/helix/actions/runs/47532517157) |
+| 0.5% | **fails**: +0.495%, +0.515%, +0.170% | **fails**: +0.805%, +0.854%, +0.270% | [47532519434](https://github.com/areeb-h/helix/actions/runs/47532519434) |
+| 0.1% | **fails**: stopwatch +0.110%, clock +0.115%; gallery +0.036% reported | **fails**: +0.151%, +0.163%; gallery +0.049% reported | [47532521651](https://github.com/areeb-h/helix/actions/runs/47532521651) |
+| 0.03% | passes, **reported**: stopwatch +0.028%, clock +0.037% | **fails**: +0.051%, +0.050% (the loop costs more there), and the outlier of D7 | [47532523792](https://github.com/areeb-h/helix/actions/runs/47532523792) |
+| every frame one byte longer | **fails** the check: every start-up, event and memory number; the clock's round +0.203% | **fails** the check: every start-up and event number; the round +0.183% | [47532525867](https://github.com/areeb-h/helix/actions/runs/47532525867) |
+
+These ran before `verdict` existed (each crossing then failed at once); the 0.1% plant run again
+on the final commit is [⟨⟩](⟨⟩).
 
 ## Consequences
 

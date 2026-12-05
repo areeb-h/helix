@@ -100,11 +100,16 @@ jobs:
           python3 bench/perf/run.py build --root ../base --target-dir ../base-target
           python3 bench/perf/run.py ab --bin-dirs ../base-target/perfgate,target/perfgate/perfgate --names base,head \
             --group "${{ steps.check.outputs.ab }}" --runs 3 --out ab.json
-      - name: Verdict
+      - name: Verdict (a crossing fails if the median of its four measurements here crosses too)
         if: env.MODE != 'noise' && steps.check.outputs.failed == 'true'
         run: |
-          echo "::error title=performance gate::a number crossed its threshold or its check (see the summary)"
-          exit 1
+          if [ -n "${{ steps.check.outputs.crossed }}" ]; then
+            python3 bench/perf/run.py verdict --results perf.json --ab ab.json \
+              --crossed "${{ steps.check.outputs.crossed }}" --hard "${{ steps.check.outputs.hard }}"
+          else
+            echo "::error title=performance gate::a check, a missing number or a baseline line failed (see the summary)"
+            exit 1
+          fi
       - name: Noise (every number, several runs)
         if: env.MODE == 'noise'
         run: python3 bench/perf/run.py noise --bin-dir target/perfgate/perfgate --group ${{ github.event.inputs.groups || matrix.groups }} --runs $RUNS --out perf.json

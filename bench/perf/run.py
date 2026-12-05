@@ -7,6 +7,7 @@
     bench/perf/run.py update  --results R.json --why "fix: ..." [--only metric,...] [--noise N.json]
     bench/perf/run.py noise   --bin-dir D --runs 5 --out N.json  # run-to-run spread per metric
     bench/perf/run.py ab      --bin-dirs A,B [--names a,b] --runs 3 [--group G,...]  # interleaved
+    bench/perf/run.py verdict --results R.json --ab AB.json --crossed m1,m2  # re-measured crossings
 
 Every gated number is an instruction count (callgrind `Ir`) or a DHAT allocation total, which
 are the same from run to run (ADR 0079 has the measured spread), and beside each
@@ -531,7 +532,7 @@ def cmd_check(a):
     res = json.load(open(a.results))
     base = read_baseline(a.baseline)
     old = read_baseline(a.base_baseline) if a.base_baseline else {}
-    lines, fails, reports, accepted, ab = [], [], [], [], set()
+    lines, fails, reports, accepted, ab, crossed = [], [], [], [], set(), []
     measured = res["metrics"]
     # A number is reported above its group's noise (the largest spread in the group), as its
     # threshold is set from it: its own six runs alone are too few to call a smaller move news.
@@ -554,6 +555,7 @@ def cmd_check(a):
         elif abs(d) > b["fail"]:
             status = "FAIL"
             ab.add(group_to_measure(k))
+            crossed.append(k)
             fails.append(f"{k}: {b['value']:,.0f} -> {m['value']:,} ({d:+.3f}%, fail at ±{b['fail']}%)"
                          + (": faster, so lower the baseline (`update --why \"faster: ...\"`)" if d < 0 else ""))
         elif abs(d) > gnoise[group_of(k)] and gnoise[group_of(k)] > 0:
@@ -616,9 +618,39 @@ def cmd_check(a):
         # CI: the verdict waits for the same-runner A/B, which runs when a number crossed or a
         # line claims `untouched:`, so the summary shows where the movement comes from.
         with open(a.github_output, "a") as fh:
-            fh.write(f"failed={'true' if fails else 'false'}\nab={','.join(sorted(ab))}\n")
+            # `hard`: a failure no re-measurement can change (a check, a missing number, a why).
+            fh.write(f"failed={'true' if fails else 'false'}\nhard={'true' if len(fails) > len(crossed) else 'false'}\n"
+                     f"ab={','.join(sorted(ab))}\ncrossed={','.join(crossed)}\n")
         sys.exit(0)
     sys.exit(1 if fails else 0)
+
+
+def cmd_verdict(a):
+    """After the A/B: a number that crossed fails if the median of its four measurements on this
+    runner (the gate's, and the head's three A/B rounds) crosses too. A cost in the code is in
+    every round; one outlying round is not (seen once: an arm64 event 0.12% off in one
+    measurement, exactly on its baseline in the three after it)."""
+    base = read_baseline(a.baseline)
+    res = json.load(open(a.results))["metrics"]
+    ab = json.load(open(a.ab))["metrics"] if a.ab and os.path.exists(a.ab) else {}
+    failed, lines = False, []
+    for k in [x for x in (a.crossed or "").split(",") if x]:
+        b = base[k]
+        xs = [res[k]["value"]] + (ab[k]["runs"][-1]["values"] if k in ab else [])
+        med = statistics.median(xs)
+        d = 100.0 * (med - b["value"]) / b["value"]
+        still = abs(d) > b["fail"] or len(xs) < 4
+        failed |= still
+        lines.append(f"- `{k}`: {', '.join(f'{x:,}' for x in xs)}: median {d:+.3f}% against the baseline, "
+                     f"fail at ±{b['fail']}%: {'**fails**' if still else 'one measurement was off; passes'}")
+    text = "### Crossings re-measured (the gate's measurement and the A/B's three head rounds)\n\n" + "\n".join(lines) + "\n"
+    print(text)
+    if a.summary:
+        with open(a.summary, "a") as fh:
+            fh.write(text)
+    for line in lines:
+        print(("::error" if "**fails**" in line else "::warning") + " title=performance gate::" + line[2:].replace("`", ""))
+    sys.exit(1 if failed or a.hard == "true" else 0)
 
 
 def group_to_measure(k):
@@ -673,7 +705,7 @@ def group_noise(k, noise, rows, own):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["build", "measure", "check", "update", "noise", "ab"])
+    ap.add_argument("command", choices=["build", "measure", "check", "update", "noise", "ab", "verdict"])
     ap.add_argument("--root", default=None, help="build: the tree to build (default: this one)")
     ap.add_argument("--bin-dirs", default="", help="ab: the builds, comma-separated (A first)")
     ap.add_argument("--work", default=None, help="keep the measurements' files here")
@@ -690,6 +722,9 @@ def main():
     ap.add_argument("--base-baseline", default=None)
     ap.add_argument("--summary", default=os.environ.get("GITHUB_STEP_SUMMARY"))
     ap.add_argument("--github-output", default=None, help="check: write the verdict here and exit 0")
+    ap.add_argument("--ab", default=None, help="verdict: the A/B's JSON")
+    ap.add_argument("--crossed", default=None, help="verdict: the numbers that crossed (check's output)")
+    ap.add_argument("--hard", default="false", help="verdict: whether check failed for another reason")
     ap.add_argument("--names", default=None, help="ab: what to call the builds (default: their directories)")
     ap.add_argument("--why")
     ap.add_argument("--only")
@@ -697,7 +732,8 @@ def main():
     a = ap.parse_args()
     if a.command == "update" and not (a.why and re.match(r"^(new|faster|fix|untouched):\s*\S", a.why)):
         sys.exit("error: --why needs a kind and a reason: `new: …`, `faster: …`, `fix: …` or `untouched: …`")
-    {"build": cmd_build, "measure": cmd_measure, "check": cmd_check, "update": cmd_update, "noise": cmd_noise, "ab": cmd_ab}[a.command](a)
+    {"build": cmd_build, "measure": cmd_measure, "check": cmd_check, "update": cmd_update, "noise": cmd_noise, "ab": cmd_ab,
+     "verdict": cmd_verdict}[a.command](a)
 
 
 if __name__ == "__main__":
