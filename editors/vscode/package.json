@@ -1,0 +1,39 @@
+{
+  "name": "helix-language",
+  "displayName": "Helix",
+  "description": "Helix in VS Code: highlighting, and diagnostics, hover, completion and go-to-definition from `helix lsp`.",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "publisher": "helix-lang",
+  "engines": { "vscode": "^1.82.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "languages": [
+      {
+        "id": "helix",
+        "aliases": ["Helix", "helix"],
+        "extensions": [".helix"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      { "language": "helix", "scopeName": "source.helix", "path": "./syntaxes/helix.tmLanguage.json" }
+    ],
+    "configuration": {
+      "title": "Helix",
+      "properties": {
+        "helix.path": {
+          "type": "string",
+          "default": "helix",
+          "description": "The `helix` executable the language server is run from (`helix lsp`)."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  }
+}
