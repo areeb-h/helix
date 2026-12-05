@@ -8,7 +8,6 @@
     "text_scale": 1.0,
     "theme": "light"
   },
-  "xfail": "a count that appears above the body with its first word rebuilds the body field (ADR 0077 finding 2)",
   "steps": [
     {
       "tap": {

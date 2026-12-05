@@ -716,26 +716,36 @@ fn diff_node(old: &Node, new: &Node, path: &mut Vec<usize>, ops: &mut Vec<Value>
         (
             Node::El { tag: ta, key: ka, attrs: aa, kids: ca },
             Node::El { tag: tb, key: kb, attrs: ab, kids: cb },
-        ) if ta == tb && ka == kb => {
-            let set: Vec<Value> = ab
-                .iter()
-                .filter(|(k, v)| aa.iter().find(|(ok, _)| ok == k).map(|(_, ov)| ov) != Some(v))
-                .map(|(k, v)| Value::array(vec![s(k), s(v)]))
-                .collect();
-            let remove: Vec<Value> =
-                aa.iter().filter(|(k, _)| !ab.iter().any(|(nk, _)| nk == k)).map(|(k, _)| s(k)).collect();
-            if !set.is_empty() || !remove.is_empty() {
-                ops.push(op(vec![
-                    ("op", s("attrs")),
-                    ("path", path_value(path)),
-                    ("set", Value::array(set)),
-                    ("remove", Value::array(remove)),
-                ]));
-            }
-            diff_kids(ca, cb, path, ops);
-        }
+        ) if ta == tb && ka == kb => diff_el(aa, ab, ca, cb, path, ops),
         _ => ops.push(op(vec![("op", s("replace")), ("path", path_value(path)), ("node", wire(new))])),
     }
+}
+
+/// Two elements of the same tag and key: their attributes, then their children.
+fn diff_el(
+    aa: &[(String, String)],
+    ab: &[(String, String)],
+    ca: &[Node],
+    cb: &[Node],
+    path: &mut Vec<usize>,
+    ops: &mut Vec<Value>,
+) {
+    let set: Vec<Value> = ab
+        .iter()
+        .filter(|(k, v)| aa.iter().find(|(ok, _)| ok == k).map(|(_, ov)| ov) != Some(v))
+        .map(|(k, v)| Value::array(vec![s(k), s(v)]))
+        .collect();
+    let remove: Vec<Value> =
+        aa.iter().filter(|(k, _)| !ab.iter().any(|(nk, _)| nk == k)).map(|(k, _)| s(k)).collect();
+    if !set.is_empty() || !remove.is_empty() {
+        ops.push(op(vec![
+            ("op", s("attrs")),
+            ("path", path_value(path)),
+            ("set", Value::array(set)),
+            ("remove", Value::array(remove)),
+        ]));
+    }
+    diff_kids(ca, cb, path, ops);
 }
 
 fn key_of(n: &Node) -> Option<&str> {
@@ -797,18 +807,100 @@ fn diff_kids(old: &[Node], new: &[Node], path: &mut Vec<usize>, ops: &mut Vec<Va
         }
         return;
     }
-    let common = old.len().min(new.len());
-    for i in 0..common {
-        path.push(i);
-        diff_node(&old[i], &new[i], path, ops);
+    // By position: each child is diffed with the one where it stood. When the count changed, a
+    // child that came or went (an error shown above a field, a list that grew) is found from
+    // both ends (ADR 0077 D5.1): the children that are the same thing from the front are
+    // diffed as they are reached, and at the first that is not, the run that matches from the
+    // back keeps its nodes, and only what is between is diffed by position, inserted or
+    // removed. So the field after a message that appeared is not rebuilt under the person
+    // typing in it. With the same count, or nothing matching at the back, this is the
+    // positional diff exactly, and it allocates nothing.
+    let short = old.len().min(new.len());
+    let mut i = 0;
+    if old.len() != new.len() {
+        // What `diff_node` would do to a pair that is the same thing, done here, so the tags
+        // and keys are compared once.
+        while i < short {
+            path.push(i);
+            match (&old[i], &new[i]) {
+                (Node::Text(a), Node::Text(b)) => {
+                    if a != b {
+                        ops.push(op(vec![("op", s("text")), ("path", path_value(path)), ("text", s(b))]));
+                    }
+                }
+                (Node::El { tag: ta, key: ka, attrs: aa, kids: ca }, Node::El { tag: tb, key: kb, attrs: ab, kids: cb })
+                    if ta == tb && ka == kb && (!field(ta) || same_field(aa, ab)) =>
+                {
+                    diff_el(aa, ab, ca, cb, path, ops)
+                }
+                _ => {
+                    path.pop();
+                    break;
+                }
+            }
+            path.pop();
+            i += 1;
+        }
+        let back = old[i..].iter().rev().zip(new[i..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
+        if back > 0 {
+            let (om, nm) = (old.len() - i - back, new.len() - i - back);
+            let common = i + om.min(nm);
+            for j in i..common {
+                path.push(j);
+                diff_node(&old[j], &new[j], path, ops);
+                path.pop();
+            }
+            for (j, n) in new.iter().enumerate().take(i + nm).skip(common) {
+                here(ops, path, vec![("op", s("insert")), ("at", int(j)), ("node", wire(n))]);
+            }
+            for j in (common..i + om).rev() {
+                here(ops, path, vec![("op", s("remove")), ("at", int(j))]);
+            }
+            for k in 0..back {
+                let (o, t) = (old.len() - back + k, new.len() - back + k);
+                path.push(t);
+                diff_node(&old[o], &new[t], path, ops);
+                path.pop();
+            }
+            return;
+        }
+    }
+    for j in i..short {
+        path.push(j);
+        diff_node(&old[j], &new[j], path, ops);
         path.pop();
     }
-    for (i, n) in new.iter().enumerate().skip(common) {
-        here(ops, path, vec![("op", s("insert")), ("at", int(i)), ("node", wire(n))]);
+    for (j, n) in new.iter().enumerate().skip(short) {
+        here(ops, path, vec![("op", s("insert")), ("at", int(j)), ("node", wire(n))]);
     }
-    for i in (common..old.len()).rev() {
-        here(ops, path, vec![("op", s("remove")), ("at", int(i))]);
+    for j in (short..old.len()).rev() {
+        here(ops, path, vec![("op", s("remove")), ("at", int(j))]);
     }
+}
+
+/// Whether two children are the same thing, for matching lists of different lengths from their
+/// ends: a text and a text, or elements with the same tag and key; two form fields also by
+/// `id`, `name` and message, so a field that appears between two others is an insert, not the
+/// next one rewritten into it.
+fn same(a: &Node, b: &Node) -> bool {
+    match (a, b) {
+        (Node::Text(_), Node::Text(_)) => true,
+        (Node::El { tag: ta, key: ka, attrs: aa, .. }, Node::El { tag: tb, key: kb, attrs: ab, .. }) => {
+            ta == tb && ka == kb && (!field(ta) || same_field(aa, ab))
+        }
+        _ => false,
+    }
+}
+
+fn field(tag: &str) -> bool {
+    matches!(tag, "input" | "textarea" | "select")
+}
+
+fn same_field(aa: &[(String, String)], ab: &[(String, String)]) -> bool {
+    fn attr<'a>(at: &'a [(String, String)], n: &str) -> Option<&'a str> {
+        at.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str())
+    }
+    ["id", "name", "data-input", "data-change"].iter().all(|n| attr(aa, n) == attr(ab, n))
 }
 
 /// `view_diff(old, new)` — the patch operations that turn the rendered `old` into `new`. With
@@ -1063,6 +1155,41 @@ mod tests {
                 "{at: 2, node: [\"li\", [[\"data-key\", \"d\"]], [\"d\"]], op: \"insert\", path: []}".to_string(),
             ]
         );
+    }
+
+    /// ADR 0077 D5.1: a child that comes or goes is an insert or a remove where it was, and the
+    /// siblings after it keep their nodes — the field being typed into among them.
+    #[test]
+    fn a_child_that_comes_or_goes_leaves_its_later_siblings_alone() {
+        let field = el("input", vec![("input", s("title"))], vec![]);
+        let msg = el("p", vec![], vec![text("Give it a title")]);
+        let form = |err: bool| el("main", vec![], vec![if err { msg.clone() } else { Value::Missing }, field.clone(), el("p", vec![], vec![text("count")])]);
+        assert_eq!(ops_of(&form(true), &form(false)), vec!["{at: 0, op: \"remove\", path: []}".to_string()]);
+        assert_eq!(
+            ops_of(&form(false), &form(true)),
+            vec!["{at: 0, node: [\"p\", [], [\"Give it a title\"]], op: \"insert\", path: []}".to_string()]
+        );
+        // An item more at a list's end is an insert there, and the field after the list is
+        // untouched.
+        let li = |t: &str| el("li", vec![], vec![text(t)]);
+        let list = |n: usize| el("main", vec![], vec![Value::array(["a", "b", "c"][..n].iter().map(|t| li(t)).collect()), field.clone()]);
+        assert_eq!(ops_of(&list(2), &list(3)), vec!["{at: 2, node: [\"li\", [], [\"c\"]], op: \"insert\", path: []}".to_string()]);
+        assert_eq!(ops_of(&list(1), &list(0)), vec!["{at: 0, op: \"remove\", path: []}".to_string()]);
+        assert!(ops_of(&list(3), &list(3)).is_empty());
+        // With nothing matching at the back, it is the positional diff, operation for operation.
+        let plain = |n: usize| el("ul", vec![], ["x", "y", "z"][..n].iter().map(|t| li(t)).collect());
+        assert_eq!(ops_of(&plain(3), &plain(1)), vec!["{at: 2, op: \"remove\", path: []}".to_string(), "{at: 1, op: \"remove\", path: []}".to_string()]);
+    }
+
+
+    /// Two fields that send different messages never match: one that appears between two
+    /// others is inserted, and the one after it keeps its node.
+    #[test]
+    fn a_field_that_appears_between_two_is_inserted_not_rewritten_into_the_next() {
+        let f = |m: &str| el("input", vec![("input", s(m))], vec![]);
+        let form = |mid: bool| el("form", vec![], vec![f("a"), if mid { f("b") } else { Value::Missing }, f("c")]);
+        assert_eq!(ops_of(&form(false), &form(true)), vec!["{at: 1, node: [\"input\", [[\"data-input\", \"b\"]], []], op: \"insert\", path: []}".to_string()]);
+        assert_eq!(ops_of(&form(true), &form(false)), vec!["{at: 1, op: \"remove\", path: []}".to_string()]);
     }
 
     #[test]

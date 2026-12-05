@@ -8,7 +8,6 @@
     "text_scale": 1.0,
     "theme": "light"
   },
-  "xfail": "the diff compares unkeyed children by position: a message above a field that comes or goes rebuilds the field (ADR 0077 finding 1-2)",
   "steps": [
     {
       "tap": {
