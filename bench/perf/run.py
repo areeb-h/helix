@@ -371,6 +371,12 @@ def cmd_ab(a):
         out["metrics"][k] = {"medians": meds, "change_pct": ch, "runs": row}
         same = "" if row[0]["checks"] == row[-1]["checks"] else "  CHECK DIFFERS"
         print(f"{k:48} " + " ".join(f"{m:>22,.1f}" for m in meds) + f"   {ch:+.4f}%{same}")
+        print(f"{'':48} " + " ".join(f"{str([int(x) if float(x).is_integer() else x for x in r['values']]):>22}" for r in row))
+        if ch > 0 and "self" in runs[dirs[0]][0]["metrics"][k]:
+            sa = dict(map(tuple, runs[dirs[0]][0]["metrics"][k]["self"]))
+            sb = dict(map(tuple, runs[dirs[-1]][0]["metrics"][k]["self"]))
+            for fn in sorted(set(sa) | set(sb), key=lambda f: -abs(sb.get(f, 0) - sa.get(f, 0)))[:8]:
+                print(f"{'':52}{sa.get(fn, 0):>12,} {sb.get(fn, 0):>12,} {sb.get(fn, 0) - sa.get(fn, 0):+9,}  {fn[:90]}")
     json.dump(out, open(a.out, "w"), indent=1)
 
 

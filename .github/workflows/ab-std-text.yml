@@ -39,8 +39,8 @@ jobs:
             mkdir -p ../bins/$t && cp ../t-$t/perfgate/embed-bench ../t-$t/perfgate/embed-bench-sysalloc ../t-$t/perfgate/helix ../bins/$t/
             rm -rf ../t-$t
           done
-      - name: A/B, three rounds
-        run: python3 bench/perf/run.py ab --bin-dirs ../bins/base,../bins/opt1 --group startup,events,memory --runs 3 --out ab.json
+      - name: A/B, five rounds
+        run: python3 bench/perf/run.py ab --bin-dirs ../bins/base,../bins/opt1 --group startup,events,memory --runs 5 --out ab.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
