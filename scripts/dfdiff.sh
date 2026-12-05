@@ -61,9 +61,10 @@ fi
 # fixtures are generated rather than tracked, examples/api blocks or needs the
 # network, examples/apps serves until stopped, examples/python is feature-gated.
 # tests/ui/ holds app fixtures for the CLI tests (session replays): apps too, so they
-# serve until stopped, and run here they would write into the checkout.
+# serve until stopped, and run here they would write into the checkout. So does
+# tests/scenarios/apps/ (ADR 0077's apps, driven by tests/scenarios.rs and web.cjs).
 mapfile -t files < <(git ls-files '*.helix' \
-  | grep -vE '^bench/' | grep -vE '^examples/(api|python|apps)/' | grep -vE '^tests/ui/')
+  | grep -vE '^bench/' | grep -vE '^examples/(api|python|apps)/' | grep -vE '^tests/(ui|scenarios)/')
 
 if [ "$LIST_ONLY" = 1 ]; then printf '%s\n' "${files[@]}"; exit 0; fi
 
