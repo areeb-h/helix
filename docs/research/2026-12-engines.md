@@ -670,7 +670,8 @@ Every decision below is judged by the owner's rule (nothing slower, no longer st
 its effect on the four things the ADR 0079 gates measure: **start-up** (`bench/embed` startup:
 stopwatch, clock, gallery), **per event** (`bench/embed` events), **kernels** (bench/kernels and
 bench/general on each engine), **size** (stripped `mobile`, and the phone library). ADR 0079
-(branch `claude/perf-gates`) gates instruction counts: report at 0.3%, fail at 1%. "Gated" below
+(on main since this report) gates instruction counts at 3× each group's measured noise, never
+under 0.05% (0.05–0.62% by group). "Gated" below
 means the change lands only with those numbers at or under main's on every row.
 
 ### 9.1 The tree-walker: in shipped binaries, or behind an `oracle` feature
