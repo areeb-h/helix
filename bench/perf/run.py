@@ -59,6 +59,11 @@ KERNEL_N = {
     "k5_montecarlo": 200000, "k6_sieve": 1000000, "k7_wordcount": 20000, "k8_matmul": 48,
     "k9_matmul_naive": 24,
 }
+# The kernels whose JIT code takes the parallel path (measured: the only ones whose count moves
+# when threads are on), at 10x the work, so the instructions spent splitting it (which change
+# with which thread steals what) are a smaller part of the total. The JIT only: the VM and the
+# walker have no parallel path, and at this size they would take minutes under callgrind.
+PARALLEL_KERNELS = {"k1_dot": 2000000, "k4_allpairs": 950}
 
 # Valgrind hides AVX-512, so every runner takes the AVX2 paths; these pin what glibc derives
 # from the cache sizes a CPU reports (where `memcpy` switches to `rep movsb` or to non-temporal
@@ -306,12 +311,14 @@ def m_memory(c, app):
     }
 
 
-def m_program(c, group, name, cwd, args, engine, stdin=None):
+def m_program(c, group, name, cwd, args, engine, stdin=None, threads="1"):
     work = os.path.join(c.out, f"{group}-{name}-{engine}")
     # One worker thread: rayon splits a parallel loop where idle threads steal from busy ones,
     # so with four the split points, and the instructions spent splitting, changed from run to
     # run (k1_dot 0.24%, k4_allpairs 0.50% on the JIT). The work itself is the same.
-    env = env_with(dict(ENGINES[engine], HELIX_THREADS="1"))
+    # `parallel` runs the kernels that take the parallel path with four threads (callgrind
+    # counts every thread's instructions), so that path is measured too, at a wider threshold.
+    env = env_with(dict(ENGINES[engine], HELIX_THREADS=threads))
     dumps, stdout = callgrind([c.bin("helix")] + args, [], work, "p", env=env, cwd=cwd, stdin=stdin)
     top = top_self([d["file"] for d in dumps])
     for f in os.listdir(work):
@@ -331,6 +338,9 @@ def tasks(groups, arch):
         t += [(m_memory, (app,)) for app in ["stopwatch", "gallery"]]
     if "vm" in groups:
         t += [(m_program, ("vm", n, cwd, args, eng)) for n, cwd, args in GENERAL_PROGRAMS for eng in ENGINES]
+    if "parallel" in groups:
+        t += [(m_program, ("parallel", k, KERNELS, ["run", f"{k}.helix"], "jit", f"{n}\n".encode(), "4"))
+              for k, n in PARALLEL_KERNELS.items()]
     if "kernels" in groups:
         t += [(m_program, ("kernel", k, KERNELS, ["run", f"{k}.helix"], eng, f"{n}\n".encode()))
               for k, n in KERNEL_N.items() for eng in ENGINES]
@@ -383,7 +393,7 @@ def check_jit(exe):
 def measure(bin_dir, groups, jobs, arch, work=None):
     if set(groups) & {"startup", "events", "idle"}:
         check_points(os.path.join(bin_dir, "embed-bench"))
-    if set(groups) & {"vm", "kernels"}:
+    if set(groups) & {"vm", "kernels", "parallel"}:
         check_jit(os.path.join(bin_dir, "helix"))
     if work:
         os.makedirs(work, exist_ok=True)
@@ -642,7 +652,7 @@ def group_of(k):
     parts = rest.split("/")
     if parts[0] == "events":
         return arch + "/".join(parts[:2])
-    if parts[0] in ("vm", "kernel"):
+    if parts[0] in ("vm", "kernel", "parallel"):
         return arch + parts[0] + "/*/" + parts[-1]
     return arch + parts[0]
 
