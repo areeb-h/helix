@@ -20854,6 +20854,16 @@ fn a_duplicate_top_level_fn_is_refused_naming_the_first() {
     let _ = std::fs::remove_file(&path);
     assert_ne!(code, Some(0));
     assert!(err.contains("`tag` is defined twice"), "check: {err}");
+    // With an import, the program `check` reads is the module and then the file: the first
+    // definition is still named by its own file and line, as `run` names it.
+    let path = std::env::temp_dir().join("helix_it_dup_fn_import.helix");
+    std::fs::write(&path, format!("import std.ui\n{same}")).unwrap();
+    let (_, err, code) = run(&["check", path.to_str().unwrap()], &[], "");
+    let (_, run_err, _) = run(&["run", path.to_str().unwrap()], &[], "");
+    let _ = std::fs::remove_file(&path);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("first at helix_it_dup_fn_import.helix line 2"), "check: {err}");
+    assert!(run_err.contains("first at helix_it_dup_fn_import.helix line 2"), "run: {run_err}");
     let arity = "fn bump(a) = 1\nfn bump(a, b) = 2\nprint(bump(1))\n";
     let (_, err, code) = run_source(arity, &[], "dup_fn_arity");
     assert_ne!(code, Some(0));

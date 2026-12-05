@@ -124,9 +124,8 @@ pub fn bare_name(name: &str) -> &str {
 }
 
 /// A global line as a person reads it — `line 65` in a single-file program, or the file
-/// and its own line once the loader has published the map for a multi-file one. Before the
-/// map is published (the check runs first), the global line is the answer, which for the
-/// main file is its own.
+/// and its own line once the map is published for a multi-file one (`run_program` and
+/// `helix check` publish it before they check). Before it is, the global line is the answer.
 pub fn describe_line(line: usize) -> String {
     if let Ok(files) = FILE_LINES.read()
         && files.len() > 1
