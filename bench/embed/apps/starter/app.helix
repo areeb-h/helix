@@ -1,0 +1,115 @@
+# APP_NAME, a Rust Mobile app. The guide is AGENTS.md; components: `mobile docs`.
+import std.ui
+import rm
+
+# --- The model: everything the app knows, as one record of plain values ----------------------
+
+# Its files are its own (app.toml grants them); the first run has none.
+FILE = "items.json"
+fn load() = if file_exists(FILE) then read_json(FILE) else []
+fn saved(m) = do {
+  m.items.to_json().write_to(FILE)
+  m
+}
+
+fn init() = {items: load(), next: next_id(load()), draft: "", error: "", tab: "open", stack: [], deleting: "", look: "system", system: "light", toasts: [], next_toast: 1}
+fn next_id(items) = items.reduce(1, (n, x) => max(n, to_int(x.id) + 1))
+fn item(m, id) = m.items.filter((x) => x.id == id).first()
+
+fn toast(m, text) = {...m, toasts: m.toasts.concat([{id: m.next_toast, text: text, tone: "ok"}]), next_toast: m.next_toast + 1}
+
+# --- Update: one message in, the next model out ------------------------------------------------
+
+fn update(m, e) = match e.msg {
+  "draft" => {...m, draft: e.value ?? "", error: ""},
+  "add" => add(m),
+  "done" => saved({...m, items: m.items.map((x) => if x.id == e.value then {...x, done: not x.done} else x)}),
+  "open" => {...m, stack: m.stack.concat([e.value])},
+  "back" => {...m, stack: rm.popped(m.stack)},
+  "ask_delete" => {...m, deleting: e.value},
+  "keep" => {...m, deleting: ""},
+  "delete" => toast(saved({...m, items: m.items.filter((x) => x.id != m.deleting), deleting: "", stack: []}), "Deleted"),
+  "tab" => {...m, tab: e.value, stack: []},
+  "look" => {...m, look: e.value},
+  "env" => {...m, system: e.value.get("theme") ?? "light"},
+  "dismiss" => {...m, toasts: m.toasts.filter((t) => "{t.id}" != e.value)},
+  _ => if rm.expires(e.msg, "expire") then {...m, toasts: rm.expire(m.toasts, e.msg, "expire")} else m,
+}
+
+fn add(m) = do {
+  title = m.draft.trim()
+  if title == "" then {...m, error: "Write something first"}
+    else saved({...m, items: m.items.concat([{id: "{m.next}", title: title, done: false}]), next: m.next + 1, draft: ""})
+}
+
+# --- View: the model as a tree, rebuilt after every message -------------------------------------
+
+fn view(m) = ui.el("div", {}, [
+  rm.nav("nav", [home(m)].concat(m.stack.map((id) => detail(m, id))), "back"),
+  rm.alert("delete", m.deleting != "", "Delete this?", "It can't be brought back.",
+    [rm.button("Delete", "delete", "danger"), rm.button("Keep", "keep")], "keep"),
+  rm.toasts(m.toasts, "dismiss"),
+])
+
+fn home(m) = {key: "home", title: "APP_NAME", content: if m.tab == "you" then settings(m) else items(m), bar: rm.bottom_bar([
+  rm.tabbar([{id: "open", label: "Open", icon: "inbox"}, {id: "done", label: "Done", icon: "check"}, {id: "you", label: "Settings", icon: "settings"}], m.tab, "tab"),
+])}
+
+fn items(m) = do {
+  shown = m.items.filter((x) => x.done == (m.tab == "done"))
+  rows = if shown.count() == 0 then rm.card([rm.type("body", if m.tab == "done" then "Nothing finished yet." else "Nothing to do. Add something above.", "p", true)])
+    else rm.list(shown.map((x) => rm.row({key: x.id, title: x.title, lead: rm.tile("doc"), trail: rm.chevron(), click: "open", value: x.id})), "Items")
+  if m.tab == "done" then [rows] else [
+    ui.el("form", {submit: "add", class: "rm-stack"}, [
+      rm.text_input("draft", "New item", m.draft, "draft", "What needs doing?", "text", missing, if m.error == "" then missing else m.error),
+      rm.submit("Add", "primary", "plus"),
+    ]),
+    rows,
+  ]
+}
+
+fn settings(m) = [rm.card([rm.segmented("Appearance", m.look, [["system", "System"], ["light", "Light"], ["dark", "Dark"]], "look", true)], "Appearance")]
+
+fn detail(m, id) = do {
+  x = item(m, id) ?? {id: id, title: "", done: false}
+  {key: id, title: "Item", content: [
+    rm.card([
+      rm.type("title-2", x.title, "h2"),
+      rm.switch("Done", x.done, "done", x.id),
+    ]),
+    rm.button("Delete", "ask_delete", "danger", missing, "trash", x.id),
+  ]}
+}
+
+# --- The app, and a session that tests it (`mobile test`) ---------------------------------------
+
+fn spec(port) = {title: "APP_NAME", init: init(), update: update, view: view, port: port,
+  theme: (m) => if m.look == "system" then m.system else m.look,
+  subscriptions: (m) => [ui.environment("env")].concat(rm.toast_timers(m.toasts, "expire"))}
+
+SESSION = [
+  {msg: "add", value: missing},
+  {msg: "draft", value: "Buy milk"},
+  {msg: "add", value: missing},
+  {msg: "open", value: "1"},
+  {msg: "done", value: "1"},
+  {msg: "back", value: missing},
+  {msg: "tab", value: "done"},
+  {msg: "look", value: "dark"},
+  {msg: "open", value: "1"},
+  {msg: "ask_delete", value: "1"},
+  {msg: "delete", value: missing},
+]
+
+# What must be true, checked by `mobile test`: replaying shows what happened, not that it is right.
+fn checks() = do {
+  after = SESSION.take(3).reduce({...init(), items: []}, update)
+  assert_eq(after.items, [{id: "1", title: "Buy milk", done: false}])
+  assert_eq(update(after, {msg: "done", value: "1"}).items[0].done, true)
+}
+
+fn main(replay: Bool = false, port: Int = 8080) =
+  if replay then do {
+    checks()
+    ui.replay(rm.spec(spec(port)), SESSION).map((h) => print(h))
+  } else rm.app(spec(port))

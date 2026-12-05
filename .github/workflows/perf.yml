@@ -1,10 +1,10 @@
 name: perf
 
 # The performance gate (ADR 0079): instruction counts and allocation totals for start-up,
-# events, stop, idle, memory, VM-heavy code and kernels, each beside a correctness check, held
-# to bench/perf/baseline.tsv, on the release profile's code layout. A number past its threshold,
-# up or down, fails the job unless the commit changes its baseline line with a reason of an
-# accepted kind (bench/perf/README.md); every accepted reason is listed in the job summary.
+# events, stop, idle, memory, the front end, VM-heavy code and kernels, each beside a correctness
+# check, held to bench/perf/baseline.tsv, on the release profile's code layout. A number past its
+# threshold, up or down, fails the job unless the commit changes its baseline line with a reason
+# of an accepted kind (bench/perf/README.md); every accepted reason is listed in the job summary.
 # x86-64 measures everything; arm64 (what phones are) start-up, events and idle.
 
 on:
@@ -47,7 +47,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: "x86-64", os: ubuntu-latest, groups: "startup,events,idle,memory,vm,kernels,parallel" }
+          - { name: "x86-64", os: ubuntu-latest, groups: "startup,events,idle,memory,check,vm,kernels,parallel" }
           - { name: "arm64", os: ubuntu-24.04-arm, groups: "startup,events,idle" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

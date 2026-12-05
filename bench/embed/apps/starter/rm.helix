@@ -1,0 +1,476 @@
+# Rust Mobile — the component library ("Layered").
+#
+#   import std.ui
+#   import rm
+#   rm.app({title: "Inbox", init: ..., update: ..., view: (m) => rm.screen([...])})
+#
+# Every component draws with the design system generated from `crates/design` (the `rm-`
+# classes and `--rm-` tokens in rm.css), so they look the same in the WebView and in the native
+# renderer, in light and dark, on touch and pointer devices. Variants and sizes are data
+# attributes; states are the real ones (`aria-checked`, `aria-selected`, `aria-current`,
+# `aria-pressed`, `disabled`), so what is drawn and what a screen reader hears agree.
+#
+# Behaviour comes from the Helix runtime's hooks: `click`, `input`, `change` send messages;
+# `dismiss` (Escape or a press outside) closes menus and sheets; `<dialog data-modal>` gives an
+# alert the platform's modal focus; `drag` lets a sheet be swiped down.
+
+import std.ui
+import rm_style
+
+# --- Plumbing ---------------------------------------------------------------------------
+
+fn keep(xs) = xs.filter((x) => not x.is_missing())
+fn el(tag, props, children) = ui.el(tag, props, keep(children))
+fn text(s) = ui.text(s)
+
+# --- The app ---------------------------------------------------------------------------------
+
+# An app, with the design's stylesheet loaded and its root marked, so the tokens apply. The page
+# gets none of std.ui's own stylesheet; an app that also uses std.ui's components passes
+# `stylesheet: "full"`.
+export fn app(spec) = ui.app(spec_of(spec))
+# What `app` runs, to replay without serving: `ui.replay(rm.spec(my_spec), SESSION)`.
+export fn spec(app_spec) = spec_of(app_spec)
+fn spec_of(sp) = {...sp,
+  stylesheet: sp.get("stylesheet") ?? "none",
+  style: [rm_style.style(), sp.get("style") ?? ""].join(""),
+  view: (m) => el("main", {class: "rm-app"}, [(sp.view)(m)]),
+}
+
+# --- Icons: one 24-unit grid, 1.75 strokes, round caps and joins, rounded boxes -----------
+
+ICONS = {
+  plus: ["M12 5v14M5 12h14"],
+  minus: ["M6 12h12"],
+  close: ["M6.5 6.5l11 11M17.5 6.5l-11 11"],
+  check: ["M5.5 12.5l4 4 9-9"],
+  chevron_down: ["M6.5 9.5l5.5 5.5 5.5-5.5"],
+  chevron_right: ["M9.5 6l6 6-6 6"],
+  chevron_left: ["M14.5 6l-6 6 6 6"],
+  search: ["M11 4.5a6.5 6.5 0 1 1 0 13a6.5 6.5 0 0 1 0-13z", "M16 16l4 4"],
+  copy: ["M11.5 9h6a2.5 2.5 0 0 1 2.5 2.5v6a2.5 2.5 0 0 1-2.5 2.5h-6A2.5 2.5 0 0 1 9 17.5v-6A2.5 2.5 0 0 1 11.5 9z", "M15 6.5A2.5 2.5 0 0 0 12.5 4h-6A2.5 2.5 0 0 0 4 6.5v6A2.5 2.5 0 0 0 6.5 15"],
+  share: ["M12 14.5V4", "M8 7.5l4-4 4 4", "M8 10.5H7a2 2 0 0 0-2 2v5.5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5.5a2 2 0 0 0-2-2h-1"],
+  trash: ["M4.5 7h15", "M9.5 7V5.5A1.5 1.5 0 0 1 11 4h2a1.5 1.5 0 0 1 1.5 1.5V7", "M6.5 7l.8 11.2A2 2 0 0 0 9.3 20h5.4a2 2 0 0 0 2-1.8L17.5 7"],
+  pen: ["M15.5 4.5l4 4L9 19H5v-4z"],
+  doc: ["M8 3.5h5.5l5 5v10a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2z", "M13.5 3.5v5h5"],
+  image: ["M6.5 4.5h11a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17V7a2.5 2.5 0 0 1 2.5-2.5z", "M9 8.5a1.5 1.5 0 1 1 0 3a1.5 1.5 0 0 1 0-3z", "M20 15.5l-4.5-4.5L6 19.5"],
+  table: ["M6.5 4.5h11a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17V7a2.5 2.5 0 0 1 2.5-2.5z", "M4 10h16M10 10v9.5"],
+  folder: ["M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h7.4a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"],
+  inbox: ["M4 13.5l2.2-7A2 2 0 0 1 8.1 5h7.8a2 2 0 0 1 1.9 1.5l2.2 7v4.5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z", "M4 13.5h4.5l1 2h5l1-2H20"],
+  user: ["M12 5a3.5 3.5 0 1 1 0 7a3.5 3.5 0 0 1 0-7z", "M5 19.5c1.2-3 3.8-4.5 7-4.5s5.8 1.5 7 4.5"],
+  bell: ["M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 2h-14z", "M10 20.5a2 2 0 0 0 4 0"],
+  settings: ["M4 7h10M18 7h2M4 17h4M12 17h8", "M16 5a2 2 0 1 1 0 4a2 2 0 0 1 0-4z", "M10 15a2 2 0 1 1 0 4a2 2 0 0 1 0-4z"],
+  link: ["M10 14l4-4", "M8.5 11.5l-2 2a3.2 3.2 0 0 0 4.5 4.5l2-2", "M15.5 12.5l2-2A3.2 3.2 0 0 0 13 6l-2 2"],
+  mail: ["M6 5.5h12a2.5 2.5 0 0 1 2.5 2.5v8a2.5 2.5 0 0 1-2.5 2.5H6A2.5 2.5 0 0 1 3.5 16V8A2.5 2.5 0 0 1 6 5.5z", "M4 7.5l8 5.5 8-5.5"],
+  alert: ["M12 3.5a8.5 8.5 0 1 1 0 17a8.5 8.5 0 0 1 0-17z", "M12 8v4.5", "M12 16h.01"],
+  home: ["M4 11l8-7 8 7", "M6 9.5V18a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9.5", "M10 20v-5.5h4V20"],
+  calendar: ["M6.5 5.5h11A2.5 2.5 0 0 1 20 8v9.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17.5V8a2.5 2.5 0 0 1 2.5-2.5z", "M4 10.5h16M8.5 3.5v4M15.5 3.5v4"],
+  clock: ["M12 3.5a8.5 8.5 0 1 1 0 17a8.5 8.5 0 0 1 0-17z", "M12 7.5V12l3 2"],
+  chart: ["M4.5 20h15", "M7 16.5v-4M12 16.5v-9M17 16.5V10"],
+  wallet: ["M6 6h11.5v3M6 6a2 2 0 0 0-2 2v9.5A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5v-6A2.5 2.5 0 0 0 17.5 9H6a2 2 0 0 1-2-1.5", "M16 14.5h.01"],
+  filter: ["M4.5 7h15M7.5 12h9M10.5 17h3"],
+  star: ["M12 4l2.4 5 5.6.7-4.1 3.8 1.1 5.5-5-2.7-5 2.7 1.1-5.5L4 9.7 9.6 9z"],
+  heart: ["M12 19.5C7 16 4 13 4 9.5A4 4 0 0 1 12 8a4 4 0 0 1 8 1.5c0 3.5-3 6.5-8 10z"],
+  pin: ["M12 16.5V21", "M8.5 3.5h7l-1 6 3 3.5h-11l3-3.5z"],
+}
+# Filled dots (more, grip) are drawn as circles, not strokes.
+DOTS = {
+  more: [[6, 12], [12, 12], [18, 12]],
+  grip: [[9, 7], [15, 7], [9, 12], [15, 12], [9, 17], [15, 17]],
+}
+
+# The names `icon` knows.
+export fn icon_names() = ICONS.keys().concat(DOTS.keys())
+
+# An icon. `size` is "s" (16), missing (20) or "l" (24). Decorative unless given a `label`.
+export fn icon(name, size = missing, label = missing) = do {
+  dots = DOTS.get(name)
+  paths = ICONS.get(name)
+  if paths.is_missing() and dots.is_missing() then raise("`{name}` is not one of rm's icons", "`rm.icon_names()` lists them.") else missing
+  shapes = if dots.is_missing() then paths.map((d) => ui.el("path", {attrs: {d: d}}, []))
+    else dots.map((p) => ui.el("circle", {attrs: {cx: "{p[0]}", cy: "{p[1]}", r: "1.3", fill: "currentColor", stroke: "none"}}, []))
+  ui.el("svg", {class: "rm-ic", role: (if not label.is_missing() then "img" else missing), aria: {hidden: (if label.is_missing() then true else missing), label: label},
+    attrs: {viewBox: "0 0 24 24", "data-size": size, focusable: "false"}}, shapes)
+}
+
+# --- Type ---------------------------------------------------------------------------------
+
+# Text in one of the scale's styles: display, large, title-1, title-2, title-3, body, label,
+# sub, foot, caption. `tag` picks the element (h1, p, span…); `muted` for secondary text.
+export fn type(style, s, tag = "span", muted = false) =
+  el(tag, {class: if muted then "rm-text-{style} rm-muted" else "rm-text-{style}"}, [text(s)])
+
+# --- Buttons --------------------------------------------------------------------------------
+
+# A button. `variant`: primary, secondary (the default), tonal, ghost, danger, glass.
+# `size`: sm, missing (default) or lg. `icon` leads the caption.
+export fn button(caption, msg, variant = "secondary", size = missing, icon = missing, value = missing, disabled = false) =
+  el("button", {class: "rm-btn", click: msg, value: value,
+    attrs: {type: "button", "data-variant": variant, "data-size": size, disabled: disabled}}, [
+      (if not icon.is_missing() then icon_of(icon) else missing),
+      text(caption),
+  ])
+fn icon_of(name) = icon(name)
+
+# A button that is only an icon: `label` is what a screen reader says (and the tooltip).
+export fn icon_button(name, label, msg, variant = "ghost", size = missing, value = missing, disabled = false) =
+  el("button", {class: "rm-btn", click: msg, value: value, aria: {label: label},
+    attrs: {type: "button", title: label, "data-variant": variant, "data-size": size, "data-icon-only": true, disabled: disabled}}, [icon(name)])
+
+# A form's submit button: `ui.el("form", {submit: "save"}, [..., rm.submit("Save")])` sends `save`
+# with every named field's value (and Enter in a field does the same).
+export fn submit(caption, variant = "primary", icon = missing, disabled = false) =
+  el("button", {class: "rm-btn", attrs: {type: "submit", "data-variant": variant, disabled: disabled}}, [
+    (if not icon.is_missing() then icon_of(icon) else missing),
+    text(caption),
+  ])
+
+# Buttons joined into one capsule (formatting toggles, a split button).
+export fn group(label, buttons) = el("div", {class: "rm-group", role: "group", aria: {label: label}}, buttons)
+
+# --- Fields -------------------------------------------------------------------------------
+
+fn field(id, label, control, help, error) = el("div", {class: "rm-field"}, [
+  el("label", {class: "rm-field-label", attrs: {for: id}}, [text(label)]),
+  control,
+  (if not error.is_missing() then el("span", {id: "{id}-error", class: "rm-help", attrs: {"data-tone": "error"}}, [icon("alert", "s"), text(error)]) else missing),
+  (if error.is_missing() and not help.is_missing() then el("span", {id: "{id}-help", class: "rm-help"}, [text(help)]) else missing),
+])
+
+fn described(id, help, error) = if not error.is_missing() then "{id}-error" else if not help.is_missing() then "{id}-help" else missing
+
+# A text field. `kind` is the input type: text, email, password, tel, url, number, date, time. The
+# value sent as it changes is text, "2026-11-30" for a date and "14:05" for a time; a number field
+# sends a number, or `missing` while it is empty or half typed. For money, use text and parse it
+# when it is saved.
+export fn text_input(id, label, value, msg, placeholder = missing, kind = "text", help = missing, error = missing, disabled = false) =
+  field(id, label, el("div", {class: "rm-input", attrs: {"data-invalid": not error.is_missing(), "data-disabled": disabled}}, [
+    el("input", {id: id, input: msg, aria: {invalid: (if not error.is_missing() then true else missing), describedby: described(id, help, error)},
+      attrs: {type: kind, value: value, placeholder: placeholder, disabled: disabled, name: id}}, []),
+    ]), help, error)
+
+# A text field of several lines.
+export fn textarea(id, label, value, msg, placeholder = missing, help = missing, error = missing) =
+  field(id, label, el("div", {class: "rm-input", attrs: {"data-kind": "area", "data-invalid": not error.is_missing()}}, [
+    el("textarea", {id: id, input: msg, aria: {describedby: described(id, help, error)}, attrs: {placeholder: placeholder, name: id}}, [text(value)]),
+    ]), help, error)
+
+# A select: `options` is `[[value, label]]`; the platform's own list opens.
+export fn select(id, label, value, options, msg, help = missing, error = missing, disabled = false) =
+  field(id, label, el("div", {class: "rm-input", attrs: {"data-kind": "select", "data-invalid": not error.is_missing(), "data-disabled": disabled}}, [
+    el("select", {id: id, change: msg, aria: {invalid: (if not error.is_missing() then true else missing), describedby: described(id, help, error)}, attrs: {name: id, disabled: disabled}},
+      options.map((o) => el("option", {attrs: {value: o[0], selected: o[0] == value}}, [text(o[1])]))),
+    icon("chevron_down"),
+    ]), help, error)
+
+# A slider: `msg` is sent with the number as it moves.
+export fn slider(id, label, value, msg, lo = 0, hi = 100, step = 1, disabled = false) =
+  field(id, label, el("input", {id: id, class: "rm-slider", input: msg, attrs: {type: "range", name: id, min: "{lo}", max: "{hi}", step: "{step}", value: "{value}", disabled: disabled,
+    style: "--rm-at: calc(12px + (100% - 24px) * {(value - lo) / (hi - lo)})"}}, []), missing, missing)
+
+# A search field: a control, so a filled capsule. `shortcut` shows a key hint (e.g. "⌘ K").
+export fn search(id, label, value, msg, placeholder = "Search", shortcut = missing) =
+  el("div", {class: "rm-input", role: "search", attrs: {"data-kind": "search"}}, [
+    icon("search"),
+    el("input", {id: id, input: msg, aria: {label: label}, attrs: {type: "search", value: value, placeholder: placeholder, name: id}}, []),
+    (if not shortcut.is_missing() then el("span", {class: "rm-kbd", aria: {hidden: true}}, [text(shortcut)]) else missing),
+  ])
+
+# --- Choices ----------------------------------------------------------------------------------
+
+# A checkbox with its label. `msg` is sent with `value`.
+export fn checkbox(label, checked, msg, value = missing, disabled = false) =
+  el("button", {class: "rm-choice", role: "checkbox", click: msg, value: value, aria: {checked: checked}, attrs: {type: "button", disabled: disabled}}, [
+    el("span", {class: "rm-box", aria: {hidden: true}}, [icon("check")]),
+    text(label),
+  ])
+
+# `options` is `[[value, label], ...]`; choosing one sends `msg` with its value.
+export fn radio_group(label, value, options, msg) = el("div", {class: "rm-stack", role: "radiogroup", aria: {label: label}, attrs: {style: "gap: 0"}},
+  options.map((o) => el("button", {class: "rm-choice", role: "radio", click: msg, value: o[0], aria: {checked: o[0] == value},
+    attrs: {type: "button", tabindex: if o[0] == value then "0" else "-1"}}, [
+      el("span", {class: "rm-dot", aria: {hidden: true}}, []), text(o[1]),
+])))
+
+# A switch, with its label leading and the switch trailing (a settings row).
+export fn switch(label, on, msg, value = missing, disabled = false) =
+  el("button", {class: "rm-choice", role: "switch", click: msg, value: value, aria: {checked: on},
+    attrs: {type: "button", disabled: disabled, "data-trailing": true}}, [
+      text(label),
+      el("span", {class: "rm-switch", aria: {hidden: true}}, [el("span", {class: "rm-knob"}, [])]),
+  ])
+
+# A setting: a list row that is a switch, its label leading and the switch trailing.
+export fn setting(label, on, msg, value = missing, disabled = false) =
+  el("div", {class: "rm-li", role: "listitem"}, [el("div", {class: "rm-row", attrs: {"data-plain": true}}, [switch(label, on, msg, value, disabled)])])
+
+# A segmented control: `options` is `[[value, label], ...]`. `full` stretches it.
+export fn segmented(label, value, options, msg, full = false) =
+  el("div", {class: "rm-seg", role: "radiogroup", aria: {label: label}, attrs: {"data-full": full}},
+    options.map((o) => el("button", {class: "rm-seg-item", role: "radio", click: msg, value: o[0], aria: {checked: o[0] == value},
+      attrs: {type: "button", tabindex: if o[0] == value then "0" else "-1"}}, [text(o[1])])))
+
+# A stepper: minus and plus send `msg` with "-1" and "1".
+export fn stepper(label, value, msg) = el("div", {class: "rm-seg rm-stepper", role: "group", aria: {label: label}}, [
+  el("button", {class: "rm-seg-item", click: msg, value: "-1", aria: {label: "Fewer {label}"}, attrs: {type: "button"}}, [icon("minus")]),
+  el("span", {class: "rm-step-value", aria: {live: "polite"}}, [text("{value}")]),
+  el("button", {class: "rm-seg-item", click: msg, value: "1", aria: {label: "More {label}"}, attrs: {type: "button"}}, [icon("plus")]),
+])
+
+# Filter chips: `options` is `[[value, label], ...]`, `chosen` the values that are on.
+export fn chips(label, options, chosen, msg) = el("div", {class: "rm-chips", role: "group", aria: {label: label}},
+  options.map((o) => do {
+    on = chosen.contains(o[0])
+    el("button", {class: "rm-chip", click: msg, value: o[0], aria: {pressed: on}, attrs: {type: "button"}}, [(if on then icon("check") else missing), text(o[1])])
+}))
+
+# --- Content -------------------------------------------------------------------------------
+
+# A card. `title` heads it; `action` (any node, often an icon button) sits beside the title.
+export fn card(children, title = missing, action = missing) = el("section", {class: "rm-card"},
+  [(if not title.is_missing() then el("div", {class: "rm-card-head"}, [el("h2", {class: "rm-text-title-3"}, [text(title)]), action]) else missing)].concat(children))
+
+# One line with something at each end (a heading and a total, a name and a button).
+export fn between(start, end) = el("div", {class: "rm-between"}, [start, end])
+
+# Side by side, wrapping where there is no room (a few buttons, some badges).
+export fn wrap(children) = el("div", {class: "rm-row-wrap"}, children)
+
+# One under another, with the design's gap. `form` takes it as a class: `class: "rm-stack"`.
+export fn stack(children) = el("div", {class: "rm-stack"}, children)
+
+# A grouped list of rows. `label` is read out; `heading` shows above it.
+export fn list(rows, label = missing, heading = missing) = if heading.is_missing() then list_el(rows, label)
+  else el("section", {class: "rm-section"}, [el("h2", {class: "rm-group-label"}, [text(heading)]), list_el(rows, label ?? heading)])
+fn list_el(rows, label) = el("div", {class: "rm-list", role: "list", aria: {label: label}}, rows)
+
+# A row: `{title, sub?, meta?, lead?, trail?, click?, value?, selected?, unread?, key?}`.
+# `lead` is a node (`rm.tile(...)`, `rm.avatar(...)`); without one the row is plain. `meta` is short
+# text at the end (a time, an amount), then `trail`, a node (a switch, a chevron). With `click` the
+# whole row is the button.
+export fn row(r) = do {
+  lead = r.get("lead")
+  sub = r.get("sub")
+  meta = r.get("meta")
+  unread = r.get("unread") ?? false
+  click = r.get("click")
+  stacked = not meta.is_missing() and unread
+  trail = if stacked then el("span", {class: "rm-row-trail", attrs: {"data-stack": true}}, [el("span", {class: "rm-row-meta"}, [text(meta)]), el("span", {class: "rm-unread", role: "img", aria: {label: "Unread"}}, [])])
+    else if not meta.is_missing() then el("span", {class: "rm-row-meta"}, [text(meta)])
+    else missing
+  el("div", {key: r.get("key"), class: "rm-li", role: "listitem"}, [
+    el(if click.is_missing() then "div" else "button", {class: "rm-row", click: click, value: r.get("value"),
+      aria: {current: (if r.get("selected") ?? false then "true" else missing)},
+      attrs: {type: (if not click.is_missing() then "button" else missing), "data-plain": lead.is_missing()}}, [
+        lead,
+        el("span", {class: "rm-row-text"}, [el("span", {class: "rm-row-title"}, [text(r.title)]), (if not sub.is_missing() then el("span", {class: "rm-row-sub"}, [text(sub)]) else missing)]),
+        trail,
+        r.get("trail"),
+    ]),
+  ])
+}
+
+# A row's leading tile: one of `icon_names()` on a tinted square.
+export fn tile(name) = el("span", {class: "rm-tile", aria: {hidden: true}}, [icon(name)])
+# A row's trailing chevron: it opens something.
+export fn chevron() = el("span", {class: "rm-row-trail", aria: {hidden: true}}, [icon("chevron_right", "s")])
+
+# A table: `columns` is `[{label, numeric?}]`, `rows` a list of lists of strings or nodes.
+export fn table(label, columns, rows) = el("div", {class: "rm-table-wrap"}, [el("table", {class: "rm-table", aria: {label: label}}, [
+  el("thead", {}, [el("tr", {}, columns.map((c) => el("th", {attrs: {scope: "col", "data-numeric": c.get("numeric") ?? false}}, [text(c.label)])))]),
+  el("tbody", {}, rows.map((cells) => el("tr", {}, range(0, cells.count()).map((i) => do {
+    c = cells[i]
+    el("td", {attrs: {"data-numeric": columns[i].get("numeric") ?? false}}, [if type_of(c) == "String" then text(c) else c])
+  })))),
+])])
+
+# --- Feedback -------------------------------------------------------------------------------
+
+# `tone`: neutral, accent, ok, warn, bad. The word says the status; the colour only helps.
+export fn badge(s, tone = "neutral") = el("span", {class: "rm-badge", attrs: {"data-tone": tone}}, [text(s)])
+# A number in a capsule (unread messages). `label` is what a screen reader says.
+export fn count(n, label = missing) = el("span", {class: "rm-count", aria: {label: label}}, [text("{n}")])
+# A bar: `value` from 0 to 1. `tone` warn or bad when it is (say so in words too).
+export fn progress(label, value, tone = missing) = el("div", {class: "rm-progress", role: "progressbar", aria: {label: label, valuemin: 0, valuemax: 100, valuenow: round(value * 100)}, attrs: {"data-tone": tone}},
+  [el("div", {class: "rm-progress-fill", style: {width: "{round(value * 100)}%"}}, [])])
+# Something is loading, for an unknown time.
+export fn spinner(label = "Loading") = el("span", {class: "rm-spinner", role: "status", aria: {label: label}}, [])
+# A placeholder while content loads; `width` is CSS ("60%"), `height` px.
+export fn skeleton(width, height = 12) = el("span", {class: "rm-skel", aria: {hidden: true}, style: {width: width, height: "{height}px"}}, [])
+
+# An avatar: initials on one of five colours (`tone` 1–5), or "more" for an overflow count.
+export fn avatar(initials, tone = 1, size = missing, label = missing) =
+  el("span", {class: "rm-avatar", role: (if not label.is_missing() then "img" else missing), aria: {label: label, hidden: (if label.is_missing() then true else missing)},
+    attrs: {"data-tone": "{tone}", "data-size": size}}, [text(initials)])
+# Overlapping avatars: `people` is `[[initials, tone], ...]`, `more` how many are not shown.
+export fn avatars(label, people, more = 0) = el("div", {class: "rm-avatars", role: "img", aria: {label: label}},
+  people.map((p) => avatar(p[0], p[1])).concat(if more > 0 then [avatar("+{more}", "more")] else []))
+
+# --- Navigation -------------------------------------------------------------------------------
+
+# Tabs: `options` is `[[value, label], ...]`. The current one is accent-soft.
+export fn tabs(label, value, options, msg) = el("div", {class: "rm-tabs", role: "tablist", aria: {label: label}},
+  options.map((o) => el("button", {class: "rm-tab", role: "tab", click: msg, value: o[0], aria: {selected: o[0] == value},
+    attrs: {type: "button", tabindex: if o[0] == value then "0" else "-1"}}, [text(o[1])])))
+
+# A floating tab bar: `items` is `[{id, label, icon}]`; choosing one sends `msg` with its id.
+export fn tabbar(items, current, msg) = el("nav", {class: "rm-tabbar rm-glass", aria: {label: "Main"}},
+  items.map((t) => el("button", {class: "rm-tabbar-item", click: msg, value: t.id, aria: {current: (if t.id == current then "page" else missing)}, attrs: {type: "button"}},
+    [icon(t.icon), text(t.label)])))
+
+# A floating toolbar of icon buttons (on glass).
+export fn toolbar(label, buttons) = el("div", {class: "rm-toolbar rm-glass", role: "toolbar", aria: {label: label}}, buttons)
+
+# The bottom bar: holds a tab bar (and an optional round action), concentric in the screen's
+# corner and above the home indicator, with content fading out beneath it.
+export fn bottom_bar(children) = el("div", {}, [el("div", {class: "rm-scroll-edge", aria: {hidden: true}}, []), el("div", {class: "rm-bottom-bar"}, children)])
+
+# A screen: clear of the status bar, the notch and the bottom bar. `action` sits by the title.
+export fn screen(children, title = missing, action = missing) = el("div", {class: "rm-screen"},
+  [el("div", {class: "rm-status-edge", aria: {hidden: true}}, []),
+    (if not title.is_missing() then el("header", {class: "rm-screen-head"}, [el("h1", {class: "rm-text-large"}, [text(title)]), action]) else missing)].concat(children))
+
+# --- Navigation ------------------------------------------------------------------------------
+
+# A stack of screens: `screens` is `[{key, title, content, action?, bar?}]`, the last on top.
+# Keep the list in the model — push by adding to it, and drop the last when `back` arrives:
+#
+#   rm.nav("nav", [{key: "inbox", title: "Inbox", content: …, bar: rm.bottom_bar([…])}].concat(
+#     m.stack.map((id) => {key: id, title: …, content: …})), "back")
+#   "open" => {...m, stack: m.stack.concat([e.value])}, "back" => {...m, stack: rm.popped(m.stack)}
+#
+# The first screen has a large title; one pushed on has a bar with a back button, its title and
+# its `action`. `back` is sent by that button, by a swipe from the left edge, and by Android's
+# Back (once nothing that dismisses is open). Every screen stays mounted: going back finds it
+# scrolled as it was left, and focus returns to what opened the screen. `bar` is the screen's
+# own bottom bar. Alerts, sheets and toasts go beside the stack, not in a screen.
+export fn nav(id, screens, back) = do {
+  n = screens.count()
+  el("div", {id: id, class: "rm-nav"}, range(0, n).map((i) => do {
+    sc = screens[i]
+    top = i == n - 1
+    pushed = i > 0
+    can_back = top and pushed
+    el("section", {key: "{id}-{sc.key}", class: "rm-nav-screen", role: "region", aria: {label: sc.title, hidden: if top then missing else true},
+      enter: if pushed then "push" else missing, exit: if pushed then "push" else missing,
+      drag: if can_back then back else missing, drag_axis: if can_back then "right" else missing, drag_commit: if can_back then 120 else missing,
+      attrs: {inert: not top, tabindex: "-1", autofocus: pushed, "data-place": if top then "top" else if i == n - 2 then "beneath" else "under"}}, [
+        el("div", {key: "scroll", class: "rm-nav-scroll"}, [screen(if type_of(sc.content) == "Array" then sc.content else [sc.content], if pushed then missing else sc.title, if pushed then missing else sc.get("action"))]),
+        (if can_back then el("div", {key: "edge", class: "rm-nav-edge", handle: true, aria: {hidden: true}}, []) else missing),
+        (if pushed then el("header", {key: "head", class: "rm-nav-head"}, [
+          el("div", {class: "rm-nav-lead"}, [toolbar("Navigation", [back_button(screens[i - 1].title, back)])]),
+          el("h1", {class: "rm-nav-title"}, [text(sc.title)]),
+          el("div", {class: "rm-nav-trail"}, [sc.get("action")]),
+          ]) else missing),
+        (if sc.get("bar").is_missing() then missing else sc.bar),
+    ])
+  }))
+}
+fn back_button(to, msg) = el("button", {class: "rm-btn", click: msg, aria: {label: "Back to {to}"},
+  attrs: {type: "button", title: "Back", "data-variant": "ghost", "data-icon-only": true, "data-rm-back": true}}, [icon("chevron_left")])
+# A list without its last item.
+export fn popped(xs) = xs.take(max(0, xs.count() - 1))
+
+# --- Overlays -------------------------------------------------------------------------------
+
+# A menu: `items` is `[{label, msg, value?, icon?, shortcut?, tone?}]` or `"-"` for a separator.
+# Shown, it takes focus to its first item; arrows, Home and End move between items. Choosing an
+# item sends its message (close the menu in `update` when it arrives). Usually opened by
+# `menu_button`; on its own (a context menu, say) pass `close`, sent on Escape or a press outside.
+export fn menu(id, label, items, close = missing, popup = missing) = do {
+  first = range(0, items.count()).filter((i) => items[i] != "-")
+  el("div", {id: id, class: "rm-menu rm-glass", role: "menu", dismiss: close, enter: "pop", aria: {label: label}, attrs: {"data-rm-popup": popup}},
+    range(0, items.count()).map((i) => do {
+      it = items[i]
+      if it == "-" then el("hr", {class: "rm-menu-sep", role: "separator"}, []) else
+        el("button", {class: "rm-menu-item", role: "menuitem", click: it.msg, value: it.get("value"),
+          attrs: {type: "button", tabindex: "-1", autofocus: first.count() > 0 and i == first[0], "data-tone": it.get("tone")}}, [
+            (if not it.get("icon").is_missing() then icon(it.get("icon") ?? "plus") else missing),
+            text(it.label),
+            (if not it.get("shortcut").is_missing() then el("span", {class: "rm-shortcut", aria: {hidden: true}}, [text(it.get("shortcut") ?? "")]) else missing),
+        ])
+  }))
+}
+
+# A menu button: an icon button (`label` is its name) with `items` floating under it when `open`.
+# The button and menu dismiss together: Escape, or a press outside both, sends `toggle`, and so
+# does the button itself. `align` "end" (default) lines the menu up with the button's trailing
+# edge, "start" its leading; where that does not fit, it flips (and above, near the bottom).
+export fn menu_button(id, label, icon_name, open, toggle, items, align = "end", variant = "ghost") =
+  el("div", {class: "rm-menu-anchor", dismiss: (if open then toggle else missing), attrs: {"data-align": align}}, [
+    el("button", {id: "{id}-button", class: "rm-btn", click: toggle,
+      aria: {label: label, haspopup: "menu", expanded: open, controls: (if open then id else missing)},
+      attrs: {type: "button", title: label, "data-variant": variant, "data-icon-only": true}}, [icon(icon_name)]),
+    (if open then menu(id, label, items, missing, align) else missing),
+  ])
+
+# An alert: the platform's modal (focus moves in and comes back; Escape sends `close`).
+# `actions` are buttons, the strongest first.
+export fn alert(id, open, title, message, actions, close) = el("dialog", {id: id, class: "rm-alert rm-glass", dismiss: close, role: "alertdialog",
+  aria: {labelledby: "{id}-title", describedby: "{id}-text"}, attrs: {"data-modal": "true", "data-open": if open then "true" else "false"}}, [
+    el("h2", {id: "{id}-title", class: "rm-text-title-3"}, [text(title)]),
+    el("p", {id: "{id}-text", class: "rm-text-foot rm-muted", attrs: {style: "margin: 0"}}, [text(message)]),
+    el("div", {class: "rm-alert-actions"}, actions),
+])
+
+# A sheet from the bottom edge: swiped down, Escape or a press on the scrim sends `close`.
+export fn sheet(id, open, title, children, close) = if not open then el("div", {key: "{id}-closed", attrs: {hidden: true}}, []) else
+  el("div", {key: "{id}-layer"}, [
+    el("div", {class: "rm-scrim", enter: "fade", aria: {hidden: true}}, []),
+    el("section", {id: id, class: "rm-sheet rm-glass", role: "dialog", dismiss: close, enter: "sheet", drag: close, drag_axis: "down", drag_commit: 96,
+      aria: {labelledby: "{id}-title", modal: true}}, [
+        el("div", {class: "rm-grabber", handle: true, aria: {hidden: true}}, []),
+        el("h2", {id: "{id}-title", class: "rm-text-title-3"}, [text(title)]),
+      ].concat(children)),
+  ])
+
+# Toasts: a short confirmation over the content, above the bottom bar. `items` is
+# `[{id, text, tone?, action?: {label, msg}}]`; the newest shows, replacing the one before.
+# Closing it (its button, or throwing it sideways) sends `{msg: dismiss, value: "<id>"}`.
+# `toast_timers` makes each one leave by itself: list it in `subscriptions`, and remove the
+# toast when its message arrives, with `expire`.
+export fn toasts(items, dismiss) = el("div", {class: "rm-toasts", role: "status", aria: {live: "polite"}},
+  if items.count() == 0 then [] else [toast(items[items.count() - 1], dismiss)])
+
+fn toast(t, dismiss) = do {
+  act = t.get("action")
+  tone = t.get("tone")
+  el("div", {key: "toast-{t.id}", class: "rm-toast rm-glass", enter: "rise", exit: "fade", drag: dismiss, drag_axis: "x", drag_commit: 80, value: "{t.id}"}, [
+    (if not tone.is_missing() then el("span", {class: "rm-status", attrs: {"data-tone": tone}, aria: {hidden: true}}, [icon(if tone == "ok" then "check" else "alert")]) else missing),
+    el("span", {class: "rm-toast-text"}, [text(t.text)]),
+    (if not act.is_missing() then button(act.label, act.msg, "glass", "sm") else missing),
+    icon_button("close", "Dismiss", dismiss, "ghost", "sm", "{t.id}"),
+  ])
+}
+
+# One timer per toast: `msg:<id>` arrives after `ms` (longer when it offers an action, to give
+# time to take it). `expire(items, e.msg, msg)` drops the toast it names.
+export fn toast_timers(items, msg, ms = 4000) = items.map((t) => ui.after(if t.get("action").is_missing() then ms else ms + 2000, "{msg}:{t.id}"))
+# `items` without the toast a timer's message names. With `expires`: `_ => if rm.expires(e.msg, "expire") then {...m, toasts: rm.expire(m.toasts, e.msg, "expire")} else m`.
+export fn expire(items, received, msg) = items.filter((t) => "{msg}:{t.id}" != received)
+# Whether a message is one of `toast_timers`'.
+export fn expires(received, msg) = received.starts_with("{msg}:")
+
+# A tooltip: `tip` shows over `child` (an icon button, usually) on hover and keyboard focus.
+export fn tooltip(id, tip, child) = el("span", {class: "rm-tip-anchor"}, [child, el("span", {id: id, role: "tooltip", class: "rm-tip"}, [text(tip)])])
+
+# --- Copy -----------------------------------------------------------------------------------
+
+# A button that copies `text_to_copy` and, copied, turns into a tick. `copied` is whether it is
+# the one that just did: keep the id of the last one copied in the model, and let `copied_timer`
+# clear it.
+#
+#   rm.copy_button("link", url, "Copy link", m.copied == "link", "copied")
+#   update:         "copied" => {...m, copied: e.value}, "uncopied" => {...m, copied: ""}
+#   subscriptions:  rm.copied_timer(m.copied, "uncopied")
+#
+# With a `caption` it is a button with words; without, an icon (`label` names it either way).
+export fn copy_button(id, text_to_copy, label, copied, msg, variant = "secondary", caption = missing) =
+  el("button", {id: id, class: "rm-btn", click: msg, value: id, aria: {label: if copied then "Copied" else label},
+    attrs: {type: "button", title: label, "data-copy": text_to_copy, "data-variant": variant, "data-icon-only": caption.is_missing(), "data-copied": copied}}, [
+      el("span", {key: if copied then "done" else "copy", enter: "pop", class: "rm-ic-slot", aria: {hidden: true}}, [icon(if copied then "check" else "copy")]),
+      (if caption.is_missing() then missing else text(if copied then "Copied" else caption)),
+      el("span", {class: "rm-sr", role: "status"}, [text(if copied then "Copied" else "")]),
+  ])
+# Two seconds after something was copied, `msg` arrives.
+export fn copied_timer(copied, msg) = if copied == "" then [] else [ui.after(2000, msg)]
