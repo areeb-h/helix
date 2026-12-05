@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -83,19 +84,32 @@ def trig(d):
     return "end"
 
 
-def start_total(dumps):
+def start_dumps(dumps):
     """`App::start` to the first frame: the dumps after the one cut at the start marker, up to
     the one cut at the first frame."""
-    total, counting = 0, False
+    out, counting = [], False
     for d in dumps:
         t = trig(d)
         if counting:
-            total += d["ir"]
+            out.append(d)
             if t == "frame":
-                return total
+                return out
         if t == "start":
             counting = True
     raise RuntimeError("no start and frame in the dumps: are the markers in the binary?")
+
+
+def start_total(dumps):
+    return sum(d["ir"] for d in start_dumps(dumps))
+
+
+def top_self(files, n=60):
+    """The functions with the most cost of their own over these dumps (for `ab` to diff)."""
+    tot = {}
+    for f in files:
+        for fn, ir in E.self_costs(f).items():
+            tot[fn] = tot.get(fn, 0) + ir
+    return sorted(tot.items(), key=lambda kv: -kv[1])[:n]
 
 
 def env_with(extra=None):
@@ -115,25 +129,34 @@ def sha(data):
 
 
 def cmd_build(a):
-    """The hosts and `helix` in one cargo invocation (one library build), with the release
-    profile's code layout: one codegen unit and LTO (bench/perf/profile.toml)."""
-    t = time.time()
+    """What ships, with the release profile's code layout (one codegen unit, LTO; symbols kept:
+    bench/perf/profile.toml): the embedding hosts, linking the library as a phone does
+    (`default-features = false` + `mobile`), and the `helix` executable with its default
+    features, the JIT among them, as `cargo build --release` makes it. Two cargo invocations,
+    because one would unify the library's features: the executable would lose its JIT, or
+    the hosts would gain it."""
     cfg = PROFILE
     if a.lto != "fat":
         cfg = os.path.join(tempfile.mkdtemp(), "profile.toml")
         with open(PROFILE) as src, open(cfg, "w") as dst:
             dst.write(re.sub(r'^lto = .*$', f'lto = "{a.lto}"', src.read(), flags=re.M))
-    host = os.path.join(os.path.abspath(a.root), "bench", "embed", "host") if a.root else E.HOST
-    cmd = ["cargo", "--config", cfg, "build", "--profile", "perfgate", "--manifest-path",
-           os.path.join(host, "Cargo.toml"), "-p", "helix-embed-bench", "-p", "helix",
-           "--bin", "embed-bench", "--bin", "embed-bench-sysalloc", "--bin", "helix",
-           "--target-dir", a.target_dir]
-    p = subprocess.run(cmd, env=dict(os.environ, CARGO_INCREMENTAL="0"))
-    if p.returncode != 0:
-        sys.exit("error: the build failed")
-    print(f"build: {time.time() - t:.0f} s ({a.lto} LTO, one codegen unit)")
+    root = os.path.abspath(a.root) if a.root else ROOT
+    host = os.path.join(root, "bench", "embed", "host")
+    out = os.path.join(a.target_dir, "perfgate")
+    env = dict(os.environ, CARGO_INCREMENTAL="0")
+    for what, manifest, target, extra in [
+            ("hosts", os.path.join(host, "Cargo.toml"), a.target_dir,
+             ["-p", "helix-embed-bench", "--bin", "embed-bench", "--bin", "embed-bench-sysalloc"]),
+            ("helix", os.path.join(root, "Cargo.toml"), a.target_dir + "-cli", ["--bin", "helix"])]:
+        t = time.time()
+        p = subprocess.run(["cargo", "--config", cfg, "build", "--profile", "perfgate", "--manifest-path", manifest,
+                            "--target-dir", target] + extra, env=env)
+        if p.returncode != 0:
+            sys.exit(f"error: the build of {what} failed")
+        print(f"build: {what} in {time.time() - t:.0f} s ({a.lto} LTO, one codegen unit)", flush=True)
+    shutil.copy2(os.path.join(a.target_dir + "-cli", "perfgate", "helix"), os.path.join(out, "helix"))
     for b in ["embed-bench", "embed-bench-sysalloc", "helix"]:
-        print(b, os.path.getsize(os.path.join(a.target_dir, "perfgate", b)))
+        print(b, os.path.getsize(os.path.join(out, b)))
 
 
 # --- Measuring. ------------------------------------------------------------------------------
@@ -190,7 +213,8 @@ def m_startup(c, app):
     first = open(f, "rb").read().split(b"\n", 1)[0]
     if app in TIME_APPS:
         first = re.sub(rb"[0-9]", b"#", first)
-    return {f"startup/{app}": {"value": ir, "check": sha(first), "wall_ms": round((time.time() - t) * 1000, 1)}}
+    return {f"startup/{app}": {"value": ir, "check": sha(first), "wall_ms": round((time.time() - t) * 1000, 1),
+                               "self": top_self([d["file"] for d in start_dumps(dumps)])}}
 
 
 def m_events(c, app):
@@ -223,8 +247,7 @@ def m_events(c, app):
         later = [e for e in events if e["msg"] == m and e["cycle"] > 0]
         med = statistics.median(e["send"] for e in later)
         rep = min(later, key=lambda e: abs(e["send"] - med))["file"]
-        top = sorted(E.self_costs(rep).items(), key=lambda kv: -kv[1])[:60]
-        out[f"events/{app}/{m}"] = {"value": int(med), "check": check, "self": top}
+        out[f"events/{app}/{m}"] = {"value": int(med), "check": check, "self": top_self([rep])}
     if trig(dumps[-1]) == "end":
         out[f"stop/{app}"] = {"value": dumps[-1]["ir"], "check": "exit:stopped"}
     return out
@@ -328,9 +351,23 @@ def check_points(exe):
         sys.exit(f"error: {exe}'s markers share an address ({sorted(addrs)}): callgrind cannot tell them apart")
 
 
+def check_jit(exe):
+    """The `jit` engine must be the JIT: a `helix` without the feature runs the VM under that
+    name, silently (the numbers were the VM's to 0.01% until the build was split in two)."""
+    d = tempfile.mkdtemp(prefix="perfgate-jit-")
+    f = os.path.join(d, "jit.helix")
+    open(f, "w").write('print(has_feature("jit"))\n')
+    out = subprocess.run([exe, "run", f], capture_output=True, text=True, env=env_with()).stdout.strip()
+    shutil.rmtree(d, ignore_errors=True)
+    if out != "true":
+        sys.exit(f"error: {exe} has no JIT (has_feature(\"jit\") said {out!r}): the `jit` numbers would be the VM's")
+
+
 def measure(bin_dir, groups, jobs, arch, work=None):
     if set(groups) & {"startup", "events", "idle"}:
         check_points(os.path.join(bin_dir, "embed-bench"))
+    if set(groups) & {"vm", "kernels"}:
+        check_jit(os.path.join(bin_dir, "helix"))
     if work:
         os.makedirs(work, exist_ok=True)
     c = Ctx(bin_dir, work or tempfile.mkdtemp(prefix="perfgate-"))
@@ -359,14 +396,16 @@ def cmd_ab(a):
     """Two builds on one machine, measured in turn (A, B, A, B, ...): the medians, the change,
     and each number's spread across the rounds. `--work` keeps the callgrind dumps."""
     dirs = a.bin_dirs.split(",")
-    names = [os.path.basename(d.rstrip("/")) for d in dirs]
+    names = a.names.split(",") if a.names else [os.path.basename(d.rstrip("/")) for d in dirs]
     runs = {d: [] for d in dirs}
     for r in range(a.runs):
         for d, n in zip(dirs, names):
             work = os.path.join(a.work, f"{n}-{r}") if a.work else None
             runs[d].append(measure(d, a.group.split(","), a.jobs, a.arch, work))
     out = {"names": names, "metrics": {}}
-    print(f"{'metric':48} " + " ".join(f"{n:>22}" for n in names) + "   change")
+    txt = []
+    say = lambda line: (print(line), txt.append(line))
+    say(f"{'metric':48} " + " ".join(f"{n:>22}" for n in names) + "   change")
     for k in runs[dirs[0]][0]["metrics"]:
         meds, row = [], []
         for d in dirs:
@@ -377,14 +416,19 @@ def cmd_ab(a):
         ch = 100.0 * (meds[-1] - meds[0]) / meds[0] if meds[0] else 0.0
         out["metrics"][k] = {"medians": meds, "change_pct": ch, "runs": row}
         same = "" if row[0]["checks"] == row[-1]["checks"] else "  CHECK DIFFERS"
-        print(f"{k:48} " + " ".join(f"{m:>22,.1f}" for m in meds) + f"   {ch:+.4f}%{same}")
-        print(f"{'':48} " + " ".join(f"{str([int(x) if float(x).is_integer() else x for x in r['values']]):>22}" for r in row))
+        say(f"{k:48} " + " ".join(f"{m:>22,.1f}" for m in meds) + f"   {ch:+.4f}%{same}")
+        say(f"{'':48} " + " ".join(f"{str([int(x) if float(x).is_integer() else x for x in r['values']]):>22}" for r in row))
         if ch > 0 and "self" in runs[dirs[0]][0]["metrics"][k]:
             sa = dict(map(tuple, runs[dirs[0]][0]["metrics"][k]["self"]))
             sb = dict(map(tuple, runs[dirs[-1]][0]["metrics"][k]["self"]))
             for fn in sorted(set(sa) | set(sb), key=lambda f: -abs(sb.get(f, 0) - sa.get(f, 0)))[:8]:
-                print(f"{'':52}{sa.get(fn, 0):>12,} {sb.get(fn, 0):>12,} {sb.get(fn, 0) - sa.get(fn, 0):+9,}  {fn[:90]}")
+                say(f"{'':52}{sa.get(fn, 0):>12,} {sb.get(fn, 0):>12,} {sb.get(fn, 0) - sa.get(fn, 0):+9,}  {fn[:90]}")
     json.dump(out, open(a.out, "w"), indent=1)
+    if a.summary:
+        with open(a.summary, "a") as fh:
+            fh.write(f"### Same-runner A/B: {' vs '.join(names)}, {a.runs} rounds, interleaved\n\n"
+                     "Medians, each round's values, and for an event that went up, the functions whose own\n"
+                     "cost moved most (first round).\n\n```\n" + "\n".join(txt) + "\n```\n")
 
 
 def cmd_noise(a):
@@ -453,7 +497,7 @@ def cmd_check(a):
     res = json.load(open(a.results))
     base = read_baseline(a.baseline)
     old = read_baseline(a.base_baseline) if a.base_baseline else {}
-    lines, fails, reports, accepted = [], [], [], []
+    lines, fails, reports, accepted, ab = [], [], [], [], set()
     measured = res["metrics"]
     for k, m in sorted(measured.items()):
         b = base.get(k)
@@ -470,6 +514,7 @@ def cmd_check(a):
             fails.append(f"{k}: {m['value']:,} where it must be exactly {b['value']:,}")
         elif abs(d) > b["fail"]:
             status = "FAIL"
+            ab.add(group_to_measure(k))
             fails.append(f"{k}: {b['value']:,.0f} -> {m['value']:,} ({d:+.3f}%, fail at ±{b['fail']}%)"
                          + (": faster, so lower the baseline (`update --why \"faster: ...\"`)" if d < 0 else ""))
         elif abs(d) > b["noise"] and b["noise"] > 0:
@@ -504,6 +549,8 @@ def cmd_check(a):
             fails.append(f"{k}: the baseline changed ({o['value'] if o else 'new'} -> {b['value']:,.0f}) without an accepted `why`: {why!r}")
         else:
             accepted.append(f"`{k}`: {o['value'] if o else 'new'} → {b['value']:,.0f}: {why}")
+            if why.startswith("untouched:"):
+                ab.add(group_to_measure(k))
     out = [f"## Performance gate ({len(measured)} numbers, {res.get('seconds', '?')} s)", ""]
     fp = res.get("fingerprint", {})
     out.append("Runner: " + ", ".join(f"{k} {v}" for k, v in fp.items()))
@@ -526,7 +573,19 @@ def cmd_check(a):
         print(f"::warning title=performance gate::{r}")
     for x in accepted:
         print(f"::notice title=performance baseline changed::{x}")
+    if a.github_output:
+        # CI: the verdict waits for the same-runner A/B, which runs when a number crossed or a
+        # line claims `untouched:`, so the summary shows where the movement comes from.
+        with open(a.github_output, "a") as fh:
+            fh.write(f"failed={'true' if fails else 'false'}\nab={','.join(sorted(ab))}\n")
+        sys.exit(0)
     sys.exit(1 if fails else 0)
+
+
+def group_to_measure(k):
+    """The `--group` that measures metric k."""
+    g = k.split("/")[1] if k.startswith("aarch64/") else k.split("/")[0]
+    return {"stop": "events", "kernel": "kernels"}.get(g, g)
 
 
 def cmd_update(a):
@@ -577,6 +636,8 @@ def main():
     ap.add_argument("--baseline", default=BASELINE)
     ap.add_argument("--base-baseline", default=None)
     ap.add_argument("--summary", default=os.environ.get("GITHUB_STEP_SUMMARY"))
+    ap.add_argument("--github-output", default=None, help="check: write the verdict here and exit 0")
+    ap.add_argument("--names", default=None, help="ab: what to call the builds (default: their directories)")
     ap.add_argument("--why")
     ap.add_argument("--only")
     ap.add_argument("--noise")
