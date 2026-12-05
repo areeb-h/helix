@@ -14,6 +14,7 @@ and NumPy (for the reference rows).
 | `symbols.py` | A binary's stripped size and its code by engine (tree-walker's own evaluation, shared helpers, compiler, VM, JIT, Cranelift). Needs an unstripped build of the same profile (`CARGO_PROFILE_RELEASE_STRIP=false`). |
 | `loc.py` | Lines of code per engine, split the same way. |
 | `overflow.py` | A proxy for checked integer arithmetic, without changing Helix: Rust with `-C overflow-checks` off and on, C plain, `-ftrapv` and `-fsanitize=signed-integer-overflow` with a trap, on the integer kernels and two micro-kernels shaped like Helix's own integer code. |
+| `k9sizes.sh` | k9 at four sizes on the JIT and the VM, to split the cost per multiply-add from the cost per entry into the compiled inner reduce. |
 | `history.py` | From git history: paragraphs describing an engine disagreement that found a defect (heuristic; `--list` writes them to read), and which engine files the last language features touched. |
 
 ## Running
