@@ -263,7 +263,7 @@ def m_events(c, app):
         rep = min(later, key=lambda e: abs(e["send"] - med))["file"]
         out[f"events/{app}/{m}"] = {"value": int(med), "check": check, "self": top_self([rep])}
     if trig(dumps[-1]) == "end":
-        out[f"stop/{app}"] = {"value": dumps[-1]["ir"], "check": "exit:stopped"}
+        out[f"stop/{app}"] = {"value": dumps[-1]["ir"], "check": "exit:stopped", "self": top_self([dumps[-1]["file"]])}
     return out
 
 
