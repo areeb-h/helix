@@ -237,6 +237,12 @@ pub static INTERNAL: &[(&str, &str)] = &[(
      carries a Helix error out of a polars UDF and back into the language's own message. \
      It is read from a `PolarsError` string, never from the environment, and documenting \
      it as configuration would invite someone to set it.",
+), (
+    "HELIX_FRONT_KEY",
+    "not read at run time — the key of std's front-end images (ADR 0089), a hash of the \
+     sources `build.rs` computes and hands to rustc while Helix is compiled (`env!`). \
+     Setting it in an environment does nothing: a build script's value is the only one \
+     the compiler sees, and a running Helix never looks it up.",
 )];
 
 /// The entry for `name`, if it is one.

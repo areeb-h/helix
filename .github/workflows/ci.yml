@@ -613,6 +613,12 @@ jobs:
       # published SSE fixture with no socket and no child process, the refusals, the replay.
       - name: helix::embed in the phone build (tests/embed.rs)
         run: CARGO_TARGET_DIR=target/mobile cargo test --profile gate --no-default-features --features mobile --test embed
+      # std's front-end images (ADR 0089) are made by the default build and read by this one:
+      # the checker reads no feature, and this holds it to that — the committed images are what
+      # the phone build makes, byte for byte, and every std-importing program checks, folds and
+      # compiles the same from them as from source.
+      - name: std's front-end images in the phone build (src/stdimage/front.rs)
+        run: CARGO_TARGET_DIR=target/mobile cargo test --profile gate --no-default-features --features mobile --lib stdimage
       # The same environment rust-mobile's spike/build-helix-android.sh sets: the NDK's clang for
       # the C in the tree (mimalloc, zstd, ring), its llvm-ar, and clang as the linker.
       - name: Build for Android (${{ env.ANDROID_TARGET }}, API ${{ env.ANDROID_API }}, release)
