@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """The performance gate (ADR 0079). Python standard library only.
 
-    bench/perf/run.py build   [--target-dir D] [--lto fat|thin]   # the measured binaries
+    bench/perf/run.py build   [--root TREE] [--target-dir D] [--lto fat|thin]  # what ships
     bench/perf/run.py measure --bin-dir D --out R.json [--group G,...] [--jobs 4] [--arch x86_64]
     bench/perf/run.py check   --results R.json [--baseline F] [--base-baseline F0] [--summary S.md]
-    bench/perf/run.py update  --results R.json --why "fix: ..." [--only metric,...]
+    bench/perf/run.py update  --results R.json --why "fix: ..." [--only metric,...] [--noise N.json]
     bench/perf/run.py noise   --bin-dir D --runs 5 --out N.json  # run-to-run spread per metric
+    bench/perf/run.py ab      --bin-dirs A,B [--names a,b] --runs 3 [--group G,...]  # interleaved
 
 Every gated number is an instruction count (callgrind `Ir`) or a DHAT allocation total, which
-are the same from run to run (bench/perf/README.md has the measured spread), and beside each
+are the same from run to run (ADR 0079 has the measured spread), and beside each
 is a correctness check: the hash of the frames an app sent, or of what a program printed. A
 number past its `fail` threshold in `bench/perf/baseline.tsv` fails `check`; so does a wrong
 check. The baseline file says why each number is what it is.
@@ -613,7 +614,9 @@ def cmd_update(a):
 def group_noise(k, noise, rows, own):
     """A number fails at 3x its group's spread (startup, events/<app>, ...), so one quiet run of
     a noisy group cannot set a threshold below what that group does."""
-    g = "/".join(k.split("/")[:2]) if k.split("/")[0] in ("events", "aarch64") else k.split("/")[0]
+    arch, rest = ("aarch64/", k[len("aarch64/"):]) if k.startswith("aarch64/") else ("", k)
+    parts = rest.split("/")
+    g = arch + ("/".join(parts[:2]) if parts[0] == "events" else parts[0]) + "/"
     xs = [v["spread_pct"] for kk, v in noise.items() if kk.startswith(g)] or [r["noise"] for kk, r in rows.items() if kk.startswith(g)]
     return max(xs + [own])
 
