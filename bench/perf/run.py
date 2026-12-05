@@ -308,7 +308,11 @@ def m_memory(c, app):
 
 def m_program(c, group, name, cwd, args, engine, stdin=None):
     work = os.path.join(c.out, f"{group}-{name}-{engine}")
-    dumps, stdout = callgrind([c.bin("helix")] + args, [], work, "p", env=env_with(ENGINES[engine]), cwd=cwd, stdin=stdin)
+    # One worker thread: rayon splits a parallel loop where idle threads steal from busy ones,
+    # so with four the split points, and the instructions spent splitting, changed from run to
+    # run (k1_dot 0.24%, k4_allpairs 0.50% on the JIT). The work itself is the same.
+    env = env_with(dict(ENGINES[engine], HELIX_THREADS="1"))
+    dumps, stdout = callgrind([c.bin("helix")] + args, [], work, "p", env=env, cwd=cwd, stdin=stdin)
     top = top_self([d["file"] for d in dumps])
     for f in os.listdir(work):
         os.remove(os.path.join(work, f))
