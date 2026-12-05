@@ -109,7 +109,7 @@ def start_total(dumps):
     return sum(d["ir"] for d in start_dumps(dumps))
 
 
-def top_self(files, n=60):
+def top_self(files, n=400):
     """The functions with the most cost of their own over these dumps (for `ab` to diff)."""
     tot = {}
     for f in files:
