@@ -7,9 +7,6 @@
     "height": 915,
     "theme": "light"
   },
-  "xfail": {
-    "web": "the gallery is wider than a 412 px phone: its header's actions do not wrap, and the Actions menu is past the right edge (ADR 0077 finding 5)"
-  },
   "steps": [
     {
       "each": {
