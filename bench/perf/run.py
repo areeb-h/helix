@@ -216,6 +216,15 @@ def m_events(c, app):
         prev = t
     if len(events) != 4 * len(msgs):
         kinds = [trig(d) for d in dumps]
+        raw = sorted({d["trigger"] for d in dumps})
+        # Diagnosis: the same run with each marker named in full, and cut after rather than before.
+        names = subprocess.run(["nm", "--demangle", exe], capture_output=True, text=True).stdout
+        full = [l.split(" ", 2)[2] for l in names.splitlines() if "bench::mark_" in l]
+        d2, _ = callgrind([exe, E.event_app(a, app), "--events", E.EVENTS[app], "--cycles", "1", "--settle-ms", "300",
+                           "--frame-timeout-ms", "60000"], [("after", n) for n in full], work, "e2")
+        raise RuntimeError(f"events-{app}: {len(events)} events measured, not {4 * len(msgs)}; raw triggers {raw}; "
+                           f"full names {full}; with --dump-after on them: {[d['trigger'][-30:] for d in d2]}")
+        
         tail = stdout.decode(errors="replace").splitlines()[-8:]
         raise RuntimeError(f"events-{app}: {len(events)} events measured, not {4 * len(msgs)}; cuts {kinds}; host said {tail}")
     out = {}
