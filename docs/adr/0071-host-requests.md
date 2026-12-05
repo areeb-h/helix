@@ -1,6 +1,11 @@
 # ADR 0071 — Host requests: how an app reaches the device
 
-- **Status:** Accepted (2026-12-03), not yet implemented
+- **Status:** Accepted (2026-12-03), not yet implemented on main (built at `a3a029a` on
+  `claude/host-requests`, reverted for its start-up cost in `12132fe`). **Extended by
+  [ADR 0087](0087-breaking-now.md) D (2026-12-05)**: keyed requests derived from the model
+  become how an app performs every effect after it starts (files, network, background tasks,
+  device kinds); answers arrive as the app's own variants carrying `Answer[T, F]`; it lands after
+  std's front end is done at build time, which removes its start-up cost.
 - **Date:** 2026-12-03
 - **Deciders:** Areeb + Claude (Helix and rust-mobile sessions)
 - **Related:**

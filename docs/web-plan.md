@@ -8,7 +8,10 @@ it is built.
 **2026-12-05:** W2–W7 are scheduled in milestone 3b (road-to-1.0.md), on the connected design:
 routes are typed values that carry their contracts and failures ([ADR 0084](adr/0084-contracts.md)
 §6, [ADR 0085](adr/0085-checked-failures.md) §7), so the "with the proposed syntax" sketch below
-is superseded by them where they differ.
+is superseded by them where they differ. With [ADR 0087](adr/0087-breaking-now.md), a handler reaches the
+network, files and databases only through the capabilities it is given (`net`, `fs`, a `Db`), W1's
+host-scoped `net` is a narrowed capability (`net.only("api.example.com")`), and in an app W9's
+`http_all` is several `net.get` requests answered as events (ADR 0087 D).
 
 ## What exists
 

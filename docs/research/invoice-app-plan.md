@@ -117,7 +117,7 @@ cases and client scenarios written once, run against each):
 | | Implementation | Built? |
 |---|---|---|
 | **B0** | **Today's Helix**: `listen` with hand routing (as `examples/api/event_server.helix`), `postgres_query`/`postgres_execute` with SQL text, `begin`/`commit` transactions, records, `raise` and `try`, validation by hand, an outbox table written by hand. | Yes: first (section 4). It is also the acceptance suite's first target. |
-| **H** | **Helix with ADRs 0080–0086** | Yes, as the features land. |
+| **H** | **Helix with ADRs 0080–0087**: strict throughout, amounts as `Money[C]` over `Decimal`, the client's loads and saves as requests derived from its model, the server's and worker's reach given as capabilities (`net`, a `Db`, `clock`) | Yes, as the features land. |
 | **C1** | **Laravel 11** (PHP): Eloquent models, migrations, FormRequest validation, API Resources, policies, queued jobs on the database queue dispatched `afterCommit` (which is a transactional outbox when the queue is the same database), Scribe or L5-Swagger for OpenAPI. | Described: a written reference design (files, classes, definitions per workflow) following the framework's documented conventions. |
 | **C2** | **Axum + sqlx** (Rust): serde and `validator` for bodies, `sqlx::query_as!` checked against a live database at compile time, `thiserror` enums per module, `utoipa` for OpenAPI, `tokio::try_join!` for the dashboard, a hand-written outbox table and worker. | Built, to the same specification and acceptance suite as H, for measure 6; also counted on measures 1–5. |
 

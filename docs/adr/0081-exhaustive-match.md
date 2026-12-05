@@ -57,7 +57,9 @@ for that one rule. A type can say it where the transition is written.
   its literal union of names (`Msg.msg`), each string arm is checked against it ("`"opne"` is not
   a message of Msg; did you mean `"open"`?"), the arms are checked for exhaustiveness, and each
   arm narrows `e` (section 4). This is what lets an app type its existing `update` without
-  rewriting it (0082 stage 2a).
+  rewriting it (0082 stage 2a). *(ADR 0087 removed that stage: apps match on `e` with
+  constructors. Matching a discriminant's names stays, for unions that carry their own, such as
+  another service's `type`.)*
 - **Array patterns** (road-to-1.0 v0.19) slot into the same algorithm as two constructors, empty
   and non-empty: `[]`, `[x, ...rest]`, `[a, b]`. Their syntax is ADR 0053's destructuring; this
   ADR only fixes how they count for coverage.

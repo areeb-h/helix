@@ -2,6 +2,9 @@
 
 - **Status:** Accepted (design). Decided on the user's delegation, 2026-12-05; its open questions were
   decided as recorded at the end; nothing it adds may make an existing program slower.
+  **Revised by [ADR 0087](0087-breaking-now.md) (2026-12-05):** `Decimal` is built in, and
+  `std.money` uses it at its edges (section 3); `decode` always fails with `Invalid` (no
+  non-strict modules); boundary reads go through capabilities (`fs.read_json(f)`).
 - **Date:** 2026-12-05
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -131,11 +134,13 @@ type Currency = "MVR" | "USD" | "EUR" | "INR" | "LKR" | …       # ISO 4217, as
 type MVR = "MVR"
 type Money[C: Currency] = {minor: Int, currency: C}           # minor units: laari, cents
 type Amount[C: Currency] = Money[C] where it.minor > 0, "must be more than zero"
-type Rate[From: Currency, To: Currency] = {from: From, to: To, per_unit: Rational}
+type Rate[From: Currency, To: Currency] = {from: From, to: To, per_unit: Decimal}   # ADR 0087 G
 
 fn add[C: Currency](a: Money[C], b: Money[C]) -> Money[C]
 fn convert[A: Currency, B: Currency](m: Money[A], r: Rate[A, B]) -> Money[B]
 fn same(a: Money[Currency], b: Money[Currency]) -> Money[Currency] fails CurrencyMismatch
+fn of[C: Currency](amount: Decimal, currency: C) -> Money[C] fails Invalid  # 12.50d MVR; 12.505d fails
+fn amount[C: Currency](m: Money[C]) -> Decimal                            # 1,250 laari is 12.50d
 ```
 
 This is ADR 0080 with no new mechanism: `Money["MVR"]` is a record whose `currency` field has
@@ -143,9 +148,17 @@ the literal type `"MVR"`, so `add(mvr, usd)` is refused at check time (`C` is so
 from `a`, and `b`'s currency is `"USD"`), and `convert(mvr_amount, usd_to_mvr)` is refused
 because the rate's direction is in its type. Where the currency is only known at run time (a
 remittance in whatever the sender chose), the value is a `Money[Currency]` and combining two
-needs `same`, which fails `CurrencyMismatch`. Minor units in an `Int` keep amounts exact without
-waiting for decimal literals (S7), as payment APIs do. The currency is data, stored with every
-amount: it costs one field, and a remittance system needs it at run time anyway.
+needs `same`, which fails `CurrencyMismatch`. Minor units in an `Int` keep amounts exact and the
+cheapest to add, as payment APIs do. The currency is data, stored with every amount: it costs one
+field, and a remittance system needs it at run time anyway.
+
+**With `Decimal` (ADR 0087 G).** `Decimal` is built in (`12.50d`: a 64-bit coefficient and a
+scale, no allocation), and `Money` uses it at its edges rather than in its representation:
+`money.of(12.50d, MVR)` makes 1,250 laari and fails `Invalid` when the amount is finer than the
+currency's minor unit; `m.amount()` gives the Decimal back for display and arithmetic with rates
+and taxes; a `Rate`'s `per_unit` is a Decimal (rates have more places than any currency), and
+`convert` multiplies exactly and rounds half-even to `B`'s minor unit once. A Rational, which this
+section used for rates before, allocates per value and has no rounding rule.
 
 ### 4. `decode` checks contracts, and reports every problem
 
@@ -154,9 +167,7 @@ ADR 0080's `decode` is extended:
 - It runs each refinement's predicate where the refined type occurs, once per value.
 - It **reports every problem, not the first** (up to 100), because a form shows all its errors
   at once: `decode` fails with `Invalid(problems: Array[Problem])` (ADR 0085), where
-  `type Problem = {path: String, code: String, message: String}` (in a non-strict module a
-  failing builtin raises, ADR 0085 §6, so there `decode` raises with every problem in its
-  message, as ADR 0080 §6 describes). `path` is the field's location
+  `type Problem = {path: String, code: String, message: String}`. `path` is the field's location
   (`items[2].amount`), `code` is the refinement's or rule's name (`Positive`, `Text.max`,
   `required`, `unknown_field`, `type`), `message` is the declared message.
 - **It reads a form as well as JSON.** A form submits text (`M(Dict[String, String])`, ADR
@@ -272,7 +283,7 @@ NetworkFailure]` in its model and renders it with an exhaustive `match`: no new 
 | | Budget | How it is measured |
 |---|---|---|
 | **Run time: brands, refinements statically** | **Zero.** | ADR 0080's bytecode-identity test, with brands and refinements stripped. |
-| **Run time: `decode`** | **No slower than reading the data untyped today.** Where `decode` is applied to data as it is read (`decode(read_json(f))`, a request body, a form, a table row), the checker rewrites the pair into one schema-directed parse: the descriptor says which keys to expect, field names are interned once per type rather than per value, and the target records are built directly, so no intermediate `Json` value is made and thrown away. Budget: a fused decode of a 10-field `CreateInvoice`, refinements included, costs at most what `read_json` of the same text costs today (and is expected to cost less, since it builds by slot and stops at the first malformed byte). `decode` of a value already in memory is one walk, paid only where written. A program that does not decode runs nothing new. | A `bench/general/decode` program (10,000 bodies, valid and invalid), fused and unfused, instructions gated by ADR 0079 on three engines against today's `read_json` of the same bodies, with the problems' hash as its correctness check. If the fused path misses the budget, `decode` does not land. |
+| **Run time: `decode`** | **No slower than reading the data untyped today.** Where `decode` is applied to data as it is read (`decode(fs.read_json(f))`, a request body, a form, a table row), the checker rewrites the pair into one schema-directed parse: the descriptor says which keys to expect, field names are interned once per type rather than per value, and the target records are built directly, so no intermediate `Json` value is made and thrown away. Budget: a fused decode of a 10-field `CreateInvoice`, refinements included, costs at most what `read_json` of the same text costs today (and is expected to cost less, since it builds by slot and stops at the first malformed byte). `decode` of a value already in memory is one walk, paid only where written. A program that does not decode runs nothing new. | A `bench/general/decode` program (10,000 bodies, valid and invalid), fused and unfused, instructions gated by ADR 0079 on three engines against today's `read_json` of the same bodies, with the problems' hash as its correctness check. If the fused path misses the budget, `decode` does not land. |
 | **Run time: forms** | `rm.limits` is a constant folded once. | The gallery's start-up gate. |
 | **Check time** | Refinements are named types (a name and arguments compared); folding a predicate on a literal is bounded by the folder's existing budget. Budget: within ADR 0083's check budget. | ADR 0083's `check` gate on the invoice app. |
 | **Build time** | `helix web openapi`, `helix contract diff`: tools, never at launch. | Not gated; timed in CI. |
@@ -307,8 +318,8 @@ NetworkFailure]` in its model and renders it with an exhaustive `match`: no new 
 
 - An API is declared once; the server, its documentation, a Helix client and a form read the same
   declaration, and `helix contract diff` says when a change breaks the others.
-- Ids and amounts cannot be mixed up by accident anywhere a type reaches, which in a strict
-  module (ADR 0083) is everywhere.
+- Ids and amounts cannot be mixed up by accident anywhere a type reaches, which, with every
+  module strict (ADR 0083, ADR 0087), is everywhere.
 - std gains `std.money`, the refinements in section 1, `Schema[T]`, `web.route`, and `decode`'s
   form and response modes.
 - `decode` names a user function in one corpus file (`examples/apps/files.helix:154`); ADR

@@ -3,6 +3,9 @@
 - **Status:** Accepted (design). Decided on the user's delegation, 2026-12-05. Building it is
   gated on the comparison in section 10, measured on the invoice app; its open questions were
   decided as recorded at the end; nothing it adds may make an existing program slower.
+  **Revised by [ADR 0087](0087-breaking-now.md) F (2026-12-05): `try` contains errors only, and
+  `catch` is the one way to handle a failure; a builtin's failures are enforced in every module**
+  (sections 2 and 6 as revised; "Revision" at the end).
 - **Date:** 2026-12-05
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -12,7 +15,7 @@
   - [ADR 0080](0080-declared-types.md): declared unions and variants, which failures are;
     `Tried[T]`, the type of `try`.
   - [ADR 0081](0081-exhaustive-match.md): exhaustiveness, which `catch` uses.
-  - [ADR 0083](0083-strict-typing.md): strict modules, where builtins' failures are enforced.
+  - [ADR 0083](0083-strict-typing.md): strict typing, which every module has (ADR 0087).
   - [ADR 0074](https://github.com/areeb-h/helix/blob/claude/budgets/docs/adr/0074-interruption-and-budgets.md)
     (branch `claude/budgets`): a limit is an error no `try` catches.
   - [ADR 0084](0084-contracts.md) (`decode` fails `Invalid`), [ADR 0086](0086-typed-data.md)
@@ -94,30 +97,33 @@ label = customer_name(db, id) catch {
 | `e?` | Evaluate `e`; if it fails, the enclosing function fails with the same value. | Postfix `?`. No expression in the corpus has a lone `?` (only `??`), so nothing changes meaning. |
 | `e catch { arms }` | Evaluate `e`; if it fails, match the failure against the arms (exhaustively, ADR 0081). An arm may `fail(…)` to pass a failure on. | `catch` after a complete expression and before `{`: a position that is a syntax error today, so no identifier named `catch` changes meaning. |
 
-`try e` keeps its meaning and gets a precise type: `Tried[T, F]` = `{ok: true, value: T, error:
-Missing} | {ok: false, value: Missing, error: F | String}`, where `F` is `e`'s failure set and
-`String` is an error's message, exactly as today. Every existing `try` reads `.ok`, `.value` and
-`.error` as before; a program that never fails checked failures sees `error: String`, which is
-what it sees now. So `try` is the "failure as a value" view and `catch` the handling view, and a
-program picks per call.
+`try e` contains **errors only** (revised by ADR 0087 F): a bug, a `raise`, a failed assertion
+(limits excepted, ADR 0074). Its type is `Tried[T] = {ok: true, value: T, error: Missing} |
+{ok: false, value: Missing, error: String}`, the error's message, exactly as today. A checked
+failure inside `try e` must be handled inside it, with `?` to a function that declares it or a
+`catch`: `try` never turns a failure into data, so there is one way to handle a failure (ADR
+0062). `try` stays because it does what `catch` cannot: it is how a supervisor contains a bug in
+code it calls (std.ui around an app's `update` and `view`; engine tests). Of the 108 `try` sites
+in both repositories, 25 handled failures (directory reads, request bodies, a port) and become
+`catch`; 83 contain errors and stay (ADR 0087 F).
 
 **Why the propagation mark is required.** ADR 0004 rejected exceptions because "a reader cannot
 see which calls can fail". Swift, which marks every throwing call with `try`, and Rust, with `?`,
 both keep that visible; Java's checked exceptions and Koka's inferred effects do not mark the
-call. A call that can fail a checked failure and is not marked, not caught and not inside a
-`try` is refused: "`find` can fail with DatabaseFailure: pass it on with `find(id)?`, or handle
+call. A call that can fail a checked failure and is neither marked nor caught is refused (a
+`try` around it does not count): "`find` can fail with DatabaseFailure: pass it on with `find(id)?`, or handle
 it with `catch`". The mark is one character and is where a reader looks for early exits.
 
-`?` is not taken from `try` because `try` already means "catch everything into a record" in 35
-places in the corpus, in rust-mobile apps and in AGENTS.md. Changing its meaning would break
-them silently: `r = try f()` would start returning early instead of giving `r`.
+`?` is not taken from `try` because `try` means "contain an error in a record", which is a
+different thing from passing a failure on, and a reader should not have to know which one a
+word means from its position.
 
 ### 3. Failure sets: declared at the edges, inferred inside
 
 - A function's failure set is the union of what its body fails and passes on (`fail(…)`, `?`,
-  calls inside a `try` or `catch` excluded). It is **inferred** for private functions and lambdas,
+  calls inside a `catch` excluded). It is **inferred** for private functions and lambdas,
   like their types (ADR 0083 §2).
-- An **exported** function **declares** its set in a strict module (ADR 0083): a caller in
+- An **exported** function **declares** its set (ADR 0083): a caller in
   another module, the API description (ADR 0084) and `helix contract diff` read it. A declared
   set larger than the inferred one is allowed (room to grow); smaller is refused, listing what
   escapes.
@@ -185,9 +191,9 @@ they already carry (ADR 0021):
 | Python calls (ADR 0008) | `PythonError(type: String, message: String, traceback: String)` |
 | a host function an embedder registers (ADR 0069) | what its registration declares; `HostFailure(message)` by default |
 
-A builtin's failures are **enforced only in strict modules** (ADR 0083). In a non-strict module a
-failing builtin raises as it does today, so no existing program needs a `?`. A user function that
-declares `fails` is checked in any module.
+A builtin's failures are **enforced in every module** (revised by ADR 0087 F: there are no
+non-strict modules). A failing builtin call is marked `?` or caught; a script's top level may fail
+(section 7). A user function that declares `fails` is checked the same way.
 
 ### 7. Failures at the edges of a program
 
@@ -284,8 +290,8 @@ Where they differ, with the reason this ADR chooses checked failures:
 | Straight-line workflow | equal | equal (plus `Ok(…)` on each success path) |
 | A fallible lambda in `map`, `filter`, `reduce` | `xs.map((x) => f(x)?)?` | needs a `traverse` (Rust's `collect::<Result<Vec<_>, _>>()`), one per verb, or a loop |
 | Run time on success | nothing (section 8) | an `Ok` record per call, allocated and freed |
-| Existing code | unchanged: `raise`, `try`, tapes and 35 `try` sites keep working | a second failure style beside `raise`; the std library's fallible builtins would return `Result`, changing every call |
-| Failures as data | `try e` gives the `Result` view on demand | always |
+| Existing code | `raise`, `try` (for errors) and tapes unchanged; 25 `try` sites become `catch` (ADR 0087 F) | a second failure style beside `raise`; the std library's fallible builtins would return `Result`, changing every call |
+| Failures as data | a `catch` arm builds whatever value it wants | always |
 
 The design is decided on this reasoning. **It is built only if the invoice app confirms it**:
 before implementation, its three main workflows (issue an invoice, record a payment, deliver the
@@ -317,8 +323,10 @@ lowering). The plan's comparison C (alongside its measure 2) counts both.
 - **Inferred sets everywhere, no declarations.** Precise, and a change deep inside a library
   silently changes what its callers must handle; declared sets at exported functions make that
   a visible, reviewable edit (`helix contract diff` reports it).
-- **Changing `try` to mean propagate** (the user's sketch). It means "catch into a record" in 35
-  corpus sites and every rust-mobile app; reusing the word would change them silently.
+- **Changing `try` to mean propagate** (the user's sketch). With no compatibility to keep (ADR
+  0087) the reason given here first, 35 sites that read its record, no longer decides it; what
+  does is that `try` still has a job `?` cannot do, containing errors, and one word should not
+  mean both.
 - **A `finally`/`defer` keyword.** Drops and `using` cover the cases; a keyword can be added if
   the invoice app finds one they do not.
 
@@ -327,9 +335,8 @@ lowering). The plan's comparison C (alongside its measure 2) counts both.
 - Which calls can fail, and with what, is visible in signatures, at call sites (`?`), in the
   language server's hover and in `helix explain` (ADR 0086 §8).
 - `update` handles every failure, so a failure in an app always reaches the screen as state.
-- std's fallible builtins gain failure declarations; strict modules see them.
-- `Tried[T]` becomes `Tried[T, F]`, with `F` defaulting to nothing checked (`error: String`), so
-  ADR 0080's examples are unchanged.
+- std's fallible builtins gain failure declarations, enforced in every module.
+- `Tried[T]` keeps `error: String`: it is the type of a contained error, never of a failure.
 
 ## Decisions taken (2026-12-05)
 
@@ -337,3 +344,13 @@ lowering). The plan's comparison C (alongside its measure 2) counts both.
    gave: a reader sees every point where control can leave without an editor.
 2. **The build gate of section 10 stands**: checked failures are built only if the invoice app,
    written both ways, shows them no longer than `Result` values and shorter at `map` sites.
+
+## Revision (2026-12-05, ADR 0087)
+
+- **`try` contains errors only** (section 2). `Tried[T, F]` is gone; `Tried[T]` has `error:
+  String`. Every failure is handled by `?` or `catch`, the one way (ADR 0062). Corpus: 25 of 108
+  `try` sites handled failures and become `catch`; 83 contain errors and stay.
+- **A builtin's failures are enforced in every module** (section 6): there are no non-strict
+  modules (ADR 0087 A). The corpus's 165 failing builtin calls each gain a `?` or a `catch` in the
+  change that lands this.
+- The build gate of section 10 stands.

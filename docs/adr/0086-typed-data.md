@@ -2,6 +2,9 @@
 
 - **Status:** Accepted (design). Decided on the user's delegation, 2026-12-05; its open questions were
   decided as recorded at the end; nothing it adds may make an existing program slower.
+  **Revised by [ADR 0087](0087-breaking-now.md) (2026-12-05):** a database is made from a
+  capability (`net.database(url)`, `fs.database(path)`), and a `Db` is itself one; `Decimal`
+  columns; nullable columns are `T?` with SQL's null semantics in plans (section 1).
 - **Date:** 2026-12-05
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -62,12 +65,16 @@ type Db = {
   outbox: Outbox[BillingEvent],
 }
 
-db: Db = database(env("DATABASE_URL"), "write")?     # checks Db against the database once
+db: Db = net.database(env.get("DATABASE_URL")?, "write")?   # checks Db against the database once
 ```
 
 - `Table[R, key: "f"]` names a table whose rows are `R`; the table is the field's name, a column
   is a field's name. `Outbox[E]` is section 4.
-- **The declaration creates nothing.** `database(url, mode)` reads the catalogue once when it
+- **A database is reached through a capability** (ADR 0087 E): `net.database(url, mode)` for
+  PostgreSQL, `fs.database(path, mode)` for SQLite, and the `Db` value is itself a capability: a
+  function that queries takes a `Db` (or a `Tx`, section 3), so what it can touch is in its
+  signature, and `helix explain` reads it there.
+- **The declaration creates nothing.** `net.database(url, mode)` reads the catalogue once when it
   opens (`information_schema`, or SQLite's `pragma table_info`) and fails `SchemaMismatch` with
   every difference ("`invoices.note` is `varchar(200)`, but Invoice declares Text[max: 500]") —
   S15's rule of one schema comparison where the declaration meets the data. Migrations are SQL
@@ -86,7 +93,8 @@ db: Db = database(env("DATABASE_URL"), "write")?     # checks Db against the dat
 | a union of variants with payloads (`Status`) | `jsonb` (the record as written; SQLite: `text` JSON) |
 | `Money[C]`, `C` a literal | one `bigint` column of minor units; the currency is the type's |
 | `Money[Currency]` | two columns, `<f>_minor` and `<f>_currency` |
-| `T?` or `f?` | the column is nullable; `NULL` is `missing` (ADR 0001) |
+| `Decimal` (ADR 0087 G) | `numeric` (SQLite: `text`), read from its digits, never through a float |
+| `T?` or `f?` | the column is nullable; `NULL` is `missing` (ADR 0001). In a plan, a comparison on it is SQL's three-valued one and `where` keeps the rows where it is true; in Helix code the value is a `T?` (ADR 0087 C) |
 
 ### 2. Queries are plans: built from column expressions, executed when asked
 

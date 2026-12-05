@@ -1,29 +1,36 @@
 # Worked example: the rust-mobile starter, typed
 
 In the syntax of [ADR 0080](../adr/0080-declared-types.md), [0081](../adr/0081-exhaustive-match.md),
-and [0082](../adr/0082-typed-messages-and-components.md), not built yet, so not run. This is rust-mobile's
-`templates/app/app.helix` (commit `43724d9`) with its model, items and messages declared, and
-nothing else changed: same screens, same file, same session. The line numbers in the errors below
-are this listing's.
+[0082](../adr/0082-typed-messages-and-components.md), [0085](../adr/0085-checked-failures.md) and
+[0087](../adr/0087-breaking-now.md), not built yet, so not run. This is rust-mobile's
+`templates/app/app.helix` (commit `43724d9`) with its model, items and messages declared, its
+file reached through a capability and saved by a request: same screens, same file, same session.
+The line numbers in the errors below are this listing's.
 
 What changed from the untyped starter:
 
-- `type Msg` lists the 13 things that can happen. `update` matches on `e`, not `e.msg`, and has no
+- `type Msg` lists the 14 things that can happen. `update` matches on `e`, not `e.msg`, and has no
   catch-all, so a variant added later fails checking until it has an arm.
 - The view sends constructors: `rm.button("Keep", Keep)`, `rm.row({…, click: Open(x.id)})`,
   `rm.text_input(…, Draft, …)` (a constructor the text field fills).
 - The toast timer carries the toast's id in the message (`Expire(Int)`), so the catch-all that
   parsed `"expire:3"` goes, and with it the reason the message lint could not see this file.
 - A toast is dismissed by its `Int` id: no more `"{t.id}" != e.value`.
-- `load()` checks the file once with `decode`, which also fills `done = false` for items saved
-  without it.
+- `load(fs)` checks the file once with `decode`, which also fills `done = false` for items saved
+  without it, and `catch`es what can fail: no file is a first run; a damaged one is kept aside.
+- **`update` is pure** (ADR 0087 D): it is given no capability, so it cannot write. The file
+  follows the model instead, `requests: (m) => [fs.save(FILE, m.items, Unsaved)]`: the runtime
+  writes it when `m.items` changes, after the frame is drawn, and sends `Unsaved` only if a
+  write fails. The `saved` wrapper and its three calls are gone.
+- **The app's reach is its parameters** (ADR 0087 E): `main` takes an `Fs`, which the runtime
+  passes from the grants in `app.toml`; `init` and `requests` get it from `spec`.
 - `checks()` starts from `Model(items: [], next: 1)`: the untyped one started from
   `{...init(), items: []}`, whose `next` came from the `items.json` on disk, so it passed the first
   time and failed the second ([corpus study](../research/2026-12-types-corpus.md), incidental).
-- `rm.Toast`, `rm.TabItem` and `rm.Screen` are the types `rm` declares at stage 4 of ADR 0082.
+- `rm.Toast`, `rm.TabItem` and `rm.Screen` are the types `rm` declares (ADR 0082 §6).
 
 ```helix
-# APP_NAME, a Rust Mobile app: the starter with declared types (ADR 0080-0082, syntax not yet built).
+# APP_NAME, a Rust Mobile app: the starter with declared types (ADR 0080-0087, syntax not yet built).
 import std.ui
 import rm
 
@@ -51,19 +58,21 @@ type Model = {
 
 type Msg = Add | Draft(String) | Done(String) | Open(String) | Back | Tab(Section)
          | Look(Appearance) | Env(ui.Environment) | AskDelete(String) | Keep | Delete
-         | Dismiss(Int) | Expire(Int)
+         | Dismiss(Int) | Expire(Int) | Unsaved(FileFailure)
 
 # --- The model ----------------------------------------------------------------------------------
 
 FILE = "items.json"
-fn load() -> Array[Item] = if file_exists(FILE) then decode(read_json(FILE)) else []
-fn saved(m: Model) -> Model = do {
-  m.items.to_json().write_to(FILE)
-  m
+fn load(fs: Fs) -> Array[Item] = decode(fs.read_json(FILE)) catch {
+  FileMissing(..) => [],                                   # the first run
+  _ => do {                                                # damaged: keep it aside, start empty
+    fs.rename(FILE, "{FILE}.damaged") catch { _ => missing }
+    []
+  },
 }
 
-fn init() -> Model = do {
-  items = load()
+fn init(fs: Fs) -> Model = do {
+  items = load(fs)
   Model(items: items, next: next_id(items))
 }
 fn next_id(items: Array[Item]) -> Int = items.reduce(1, (n, x) => max(n, to_int(x.id) + 1))
@@ -77,23 +86,24 @@ fn toast(m: Model, text: String) -> Model =
 fn update(m: Model, e: Msg) -> Model = match e {
   Draft(s) => {...m, draft: s, error: ""},
   Add => add(m),
-  Done(id) => saved({...m, items: m.items.map((x) => if x.id == id then {...x, done: not x.done} else x)}),
+  Done(id) => {...m, items: m.items.map((x) => if x.id == id then {...x, done: not x.done} else x)},
   Open(id) => {...m, stack: m.stack.concat([id])},
   Back => {...m, stack: rm.popped(m.stack)},
   AskDelete(id) => {...m, deleting: id},
   Keep => {...m, deleting: ""},
-  Delete => toast(saved({...m, items: m.items.filter((x) => x.id != m.deleting), deleting: "", stack: []}), "Deleted"),
+  Delete => toast({...m, items: m.items.filter((x) => x.id != m.deleting), deleting: "", stack: []}, "Deleted"),
   Tab(t) => {...m, tab: t, stack: []},
   Look(l) => {...m, look: l},
   Env(env) => {...m, system: env.theme},
   Dismiss(id) => {...m, toasts: m.toasts.filter((t) => t.id != id)},
   Expire(id) => {...m, toasts: m.toasts.filter((t) => t.id != id)},
+  Unsaved(_) => toast(m, "Couldn't save the last change"),
 }
 
 fn add(m: Model) -> Model = do {
   title = m.draft.trim()
   if title == "" then {...m, error: "Write something first"}
-  else saved({...m, items: m.items.concat([Item(id: "{m.next}", title: title)]), next: m.next + 1, draft: ""})
+  else {...m, items: m.items.concat([Item(id: "{m.next}", title: title)]), next: m.next + 1, draft: ""}
 }
 
 # --- View: the model as a tree, rebuilt after every message ---------------------------------------
@@ -139,9 +149,11 @@ fn detail(m: Model, id: String) -> rm.Screen[Msg] = do {
 
 # --- The app, and a session that tests it (`mobile test`) ---------------------------------------
 
-fn spec(port: Int) -> ui.App[Model, Msg] = {title: "APP_NAME", init: init(), update: update, view: view, port: port,
+## `update` cannot touch the disk (it is given no capability); the file follows `m.items` instead.
+fn spec(fs: Fs, port: Int) -> ui.App[Model, Msg] = {title: "APP_NAME", init: init(fs), update: update, view: view, port: port,
   theme: (m) => if m.look == "system" then m.system else m.look,
-  subscriptions: (m) => [ui.environment(Env)].concat(rm.toast_timers(m.toasts, Expire))}
+  subscriptions: (m) => [ui.environment(Env)].concat(rm.toast_timers(m.toasts, Expire)),
+  requests: (m) => [fs.save(FILE, m.items, Unsaved)]}
 
 SESSION: Array[Msg] = [Add, Draft("Buy milk"), Add, Open("1"), Done("1"), Back, Tab("done"), Look("dark"), Open("1"), AskDelete("1"), Delete]
 
@@ -153,11 +165,11 @@ fn checks() = do {
   assert_eq(update(after, Done("1")).items[0].done, true)
 }
 
-fn main(replay: Bool = false, port: Int = 8080) =
+fn main(fs: Fs, replay: Bool = false, port: Int = 8080) =
   if replay then do {
     checks()
-    ui.replay(rm.spec(spec(port)), SESSION).map((h) => print(h))
-  } else rm.app(spec(port))
+    ui.replay(rm.spec(spec(fs, port)), SESSION).map((h) => print(h))
+  } else rm.app(spec(fs, port))
 ```
 
 ## The mistakes it catches
@@ -166,13 +178,13 @@ Each is a one-line change to the listing above, planted in the real starter duri
 study. "Today" is what `helix check --lint` and `mobile test` (replay plus `checks()`) said about
 the untyped starter with the same mistake.
 
-### A misspelt message: `rm.button("Keep", Kep)` (line 79)
+### A misspelt message: `rm.button("Keep", Kep)` (line 82)
 
 ```text
 error: `Kep` is not defined
-  --> app.helix:79:63
+  --> app.helix:82:63
    |
-79 |     [rm.button("Delete", Delete, "danger"), rm.button("Keep", Kep)], Keep),
+82 |     [rm.button("Delete", Delete, "danger"), rm.button("Keep", Kep)], Keep),
    |                                                               ^^^
 help: did you mean `Keep`?
 ```
@@ -181,26 +193,26 @@ Today (`"kep"`): passes `check --lint` and `mobile test`. The lint reads no arm 
 whose catch-all does more than return the model, and the starter's catch-all parsed toast timers.
 The Keep button does nothing.
 
-### A missing case: the `Keep` arm deleted (line 59)
+### A missing case: the `Keep` arm deleted (line 61)
 
 ```text
 error: this `match` does not handle every Msg: `Keep` has no arm
-  --> app.helix:52:40
+  --> app.helix:54:40
    |
-52 | fn update(m: Model, e: Msg) -> Model = match e {
+54 | fn update(m: Model, e: Msg) -> Model = match e {
    |                                        ^^^^^^^
 help: add `Keep => …`, or `_ => m` if ignoring the rest is what you mean
 ```
 
 Today: passes everything. The catch-all swallows `"keep"`, and the alert never closes.
 
-### A wrong payload: `rm.switch("Done", x.done, Done(x.done))` (line 109)
+### A wrong payload: `rm.switch("Done", x.done, Done(x.done))` (line 112)
 
 ```text
 error: `Done` carries a String, but this is a Bool
-  --> app.helix:109:38
+  --> app.helix:112:38
     |
-109 |       rm.switch("Done", x.done, Done(x.done)),
+112 |       rm.switch("Done", x.done, Done(x.done)),
     |                                      ^^^^^^
 help: `Done(String)` is declared at line 27 — pass a String here, or change the declaration
 ```
@@ -208,13 +220,13 @@ help: `Done(String)` is declared at line 27 — pass a String here, or change th
 Today (`rm.switch("Done", x.done, "done", x.done)`): passes everything. `x.id == true` is never
 true, so the switch changes nothing.
 
-### Comparing things that can never be equal: `"{t.id}" != id` (line 64)
+### Comparing things that can never be equal: `"{t.id}" != id` (line 66)
 
 ```text
 error: these can never be equal: the left is a String, the right an Int
-  --> app.helix:64:56
+  --> app.helix:66:56
    |
-64 |   Dismiss(id) => {...m, toasts: m.toasts.filter((t) => "{t.id}" != id)},
+66 |   Dismiss(id) => {...m, toasts: m.toasts.filter((t) => "{t.id}" != id)},
    |                                                        ^^^^^^^^^^^^^^
 help: `Dismiss` carries an Int (line 29) and a Toast's `id` is an Int: compare `t.id != id`
 ```
@@ -223,13 +235,13 @@ Today the mistake runs the other way: the starter must write `"{t.id}" != e.valu
 toast sends its id as text, and the natural `t.id != e.value` is never equal, so no toast is ever
 dismissed. It passes every check (planted).
 
-### A misspelt field: `{...m, drfat: s, error: ""}` (line 53)
+### A misspelt field: `{...m, drfat: s, error: ""}` (line 55)
 
 ```text
 error: a Model has no field `drfat`
-  --> app.helix:53:22
+  --> app.helix:55:22
    |
-53 |   Draft(s) => {...m, drfat: s, error: ""},
+55 |   Draft(s) => {...m, drfat: s, error: ""},
    |                      ^^^^^
 help: did you mean `draft`? (Model is declared at line 13)
 ```
@@ -237,13 +249,13 @@ help: did you mean `draft`? (Model is declared at line 13)
 Today: passes `check --lint` and the replay (the record just gains a field). Only the starter's
 hand-written `assert_eq` on the items happens to notice, because the draft is never added.
 
-### A misspelt field when building: `Model(itmes: items, …)` (line 42)
+### A misspelt field when building: `Model(itmes: items, …)` (line 44)
 
 ```text
 error: `Model` has no parameter named `itmes`
-  --> app.helix:42:9
+  --> app.helix:44:9
    |
-42 |   Model(itmes: items, next: next_id(items))
+44 |   Model(itmes: items, next: next_id(items))
    |         ^^^^^
 help: did you mean `items`?
 ```
@@ -251,13 +263,13 @@ help: did you mean `items`?
 The wording is today's for a misnamed argument. Today (`{itmes: load(), …}` in `init`): passes
 `check`; `mobile test` fails at event 3 with "record has no field `items`", far from the cause.
 
-### A value where an array was meant: `m.stack.concat(id)` (line 56)
+### A value where an array was meant: `m.stack.concat(id)` (line 58)
 
 ```text
 error: `concat` takes an Array[String], but `id` is a String
-  --> app.helix:56:44
+  --> app.helix:58:44
    |
-56 |   Open(id) => {...m, stack: m.stack.concat(id)},
+58 |   Open(id) => {...m, stack: m.stack.concat(id)},
    |                                            ^^
 help: put it in an array: `concat([id])`
 ```
@@ -265,53 +277,48 @@ help: put it in an array: `concat([id])`
 Today: passes `check` (an `Array[String]`'s `concat` accepts a string), and fails at run time at
 event 4: "`concat` expects arrays, but argument 1 is a String".
 
-### Data from outside used unchecked: `read_json(FILE)` without `decode` (line 34)
+### Data from outside used unchecked: `fs.read_json(FILE)` without `decode` (line 34)
 
 ```text
 error: read_json gives Json, whose shape nothing has checked — it is not yet an Array[Item]
-  --> app.helix:34:54
+  --> app.helix:34:34
    |
-34 | fn load() -> Array[Item] = if file_exists(FILE) then read_json(FILE) else []
-   |                                                      ^^^^^^^^^^^^^^^
-help: check it once, here: `decode(read_json(FILE))` raises at the first place it does not fit
+34 | fn load(fs: Fs) -> Array[Item] = fs.read_json(FILE) catch {
+   |                                  ^^^^^^^^^^^^^^^^^^
+help: check it once, here: `decode(fs.read_json(FILE))` fails `Invalid`, naming every place it
+      does not fit
 ```
 
-And with `decode`, a damaged file fails when it is loaded, naming the place:
+With `decode`, a damaged file is a failure, `Invalid`, that names the place (`[2].done is "yes",
+not a Bool`). `load` catches it, keeps the file aside as `items.json.damaged` and starts empty,
+as AGENTS.md asks; a `load` that caught only `FileMissing` would be refused, because `Invalid`,
+`NotPermitted` and `IoFailure` could still leave a function that declares no failures:
 
 ```text
-error: items.json does not fit Array[Item]: [2].done is "yes", not a Bool
-help: `decode` checks data from outside against its declared type; load it with `try` to keep
-      a damaged file instead of losing it
+error: `load` can fail with Invalid | NotPermitted | IoFailure, and declares no failures
+  --> app.helix:34:34
+   |
+34 | fn load(fs: Fs) -> Array[Item] = decode(fs.read_json(FILE)) catch {
+   |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: handle them in the `catch` (`_ => …`), or declare them: `-> Array[Item] fails Invalid | …`
 ```
 
-### Stage 2a: the old strings, declared (ADR 0082)
+Today `read_json` of a damaged file raises inside `init`, and the app does not start.
 
-An app that is not ready to rename its messages declares the ones it has, and keeps its `match
-e.msg` and its recorded sessions:
-
-```helix
-type Msg = {msg: "add"} | {msg: "draft", value: String} | {msg: "done", value: String}
-         | {msg: "open", value: String} | {msg: "back"} | …
-
-fn update(m: Model, e: Msg) -> Model = match e.msg {
-  "draft" => {...m, draft: e.value, error: ""},          # e is narrowed: e.value is a String
-  "opne" => {...m, stack: m.stack.concat([e.value])},
-  …
-}
-```
+### Effects in `update`: `Done(id) => saved({…})` (line 57)
 
 ```text
-error: `"opne"` is not a message of Msg
-  --> app.helix:6:3
-  |
-6 |   "opne" => {...m, stack: m.stack.concat([e.value])},
-  |   ^^^^^^
-help: did you mean `"open"`? Msg's messages: add, draft, done, open, back, …
+error: `saved` needs an Fs, and `update` has none
+  --> app.helix:57:15
+   |
+57 |   Done(id) => saved({...m, items: m.items.map((x) => if x.id == id then {...x, done: not x.done} else x)}),
+   |               ^^^^^
+help: `update` gets a Model and a Msg and returns a Model; keep the file in step with the model
+      instead: `requests: (m) => [fs.save(FILE, m.items, Unsaved)]` (line 124)
 ```
 
-Both string typos that pass every check today (a misspelt arm, as here, and a misspelt name sent
-by the view, `rm.button("Keep", "kep")`, which `Message[M]` checks against `Msg.msg`) are errors
-already at this stage, as are missing arms.
+Today the starter writes `items.json` inside `update`, on every change, before the frame is
+drawn; a replay of the session writes it too.
 
 ## What types do not catch
 

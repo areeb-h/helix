@@ -155,7 +155,8 @@ Why structural, and why this encoding:
 3. **Migration can change no value.** An app can declare its current messages as records,
    `type Msg = {msg: "add"} | {msg: "open", value: String}`, annotate `update`, and get every
    check in 0081 without renaming a string, re-recording a session or touching a renderer (0082,
-   stage 2a).
+   stage 2a). *(ADR 0087 removed the stages: every app moves to constructors at once. Point 2
+   is the reason that stands.)*
 
 The cost of structure is that two unions that both declare `Back` with no payload accept each
 other's `Back`; for a library's navigation event and an app's, that is the point. Where two

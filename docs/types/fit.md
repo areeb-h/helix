@@ -1,7 +1,7 @@
 # Worked example: a scientific result
 
-In the syntax of [ADR 0080](../adr/0080-declared-types.md) and [0081](../adr/0081-exhaustive-match.md),
-not built yet, so not run. A decay curve fitted by Gauss–Newton. The result is the kind of value a scientific
+In the syntax of [ADR 0080](../adr/0080-declared-types.md), [0081](../adr/0081-exhaustive-match.md),
+[0085](../adr/0085-checked-failures.md) and [0087](../adr/0087-breaking-now.md), not built yet, so not run. A decay curve fitted by Gauss–Newton. The result is the kind of value a scientific
 program returns today as a record with an `ok` flag and fields that are there or not: here it is a
 union, so a caller cannot read a half-life off a fit that diverged, and a reason for failing is
 one of three, not any string.
@@ -76,12 +76,12 @@ fn half_lives(fits: Array[Fit]) -> Array[Quantity] = fits.flat_map((f) => match 
   Diverged(..) => [],
 })
 
-fn main() = do {
-  data: Array[Sample] = decode(read_json("decay.json"))
+fn main(fs: Fs) = do {                                     # its files come from the grants
+  data: Array[Sample] = decode(fs.read_json("decay.json")?)?
   fits = [fit(data, 1000.0, 0.01), fit(data, 1000.0, 50.0)]
   fits.map(report).map((line) => print(line))
-  fits.to_json().write_to("fits.json")
-  again: Array[Fit] = decode(read_json("fits.json"))      # a saved fit reads back as a Fit
+  fs.write("fits.json", fits.to_json())?
+  again: Array[Fit] = decode(fs.read_json("fits.json")?)?  # a saved fit reads back as a Fit
   assert_eq(again, fits)
 }
 ```
@@ -160,9 +160,10 @@ it, and the run stops at the first bad fit, inside `report`, far from the cause.
 ### A saved result from another version: `decode` on `fits.json`
 
 ```text
-error: fits.json does not fit Array[Fit]: [1].msg is "Diverge", not a variant of Fit (Converged, Diverged)
-help: `decode` checks data from outside against its declared type; load it with `try` to keep
-      a damaged file instead of losing it
+error: main failed with Invalid: fits.json does not fit Array[Fit]: [1].msg is "Diverge", not a
+       variant of Fit (Converged, Diverged)
+help: `decode` checks data from outside against its declared type; `catch` the failure to keep
+      a damaged file instead of stopping
 ```
 
 ## What types do not catch
