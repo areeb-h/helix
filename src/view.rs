@@ -67,36 +67,110 @@ fn get(v: &Value, name: &str) -> Option<Value> {
     found.filter(|v| !matches!(v, Value::Missing))
 }
 
-/// A node's props, read many times: `parse` asks for each of the forty props it knows.
+/// A node's props, read in one pass: each field's name is asked of the symbol table once and
+/// matched once ([`prop_slot`]), and its value is put in the slot of the prop it names, so
+/// `parse` reads each of the props it knows from a slot rather than searching the fields for
+/// it. (The fields were searched once per prop: thirty-eight scans of a node's names, where
+/// most nodes have two or three.)
 ///
-/// [`get`] on a record asks the symbol table for every field's name on every call — a lock
-/// taken and released per field per prop, which was a tenth of a rendered app's whole run.
-/// This asks once per field and keeps the names, so each prop is a scan of a few string
-/// slices. Anything that is not a record is read through [`get`], exactly as before.
-enum Props<'a> {
-    Record(Vec<(&'static str, &'a Value)>),
-    Other(&'a Value),
+/// What a slot holds is what [`get`] answers for that name: the FIRST field of the name (a
+/// record can repeat one), and nothing when that field is `missing`. Dict props are read
+/// through [`get`], a prop at a time, as before; any other value has none.
+struct Props<'a> {
+    at: [Option<&'a Value>; NODE_PROPS.len()],
+    /// The values read through [`get`] when the props are not a record, which the slots
+    /// refer to.
+    held: Vec<Value>,
 }
 
 impl<'a> Props<'a> {
     fn of(v: &'a Value) -> Self {
+        let mut at = [None; NODE_PROPS.len()];
         match v {
-            Value::Record(r) => Props::Record(r.iter().map(|(k, v)| (k.as_str(), v)).collect()),
-            other => Props::Other(other),
+            Value::Record(r) => {
+                let mut seen = [false; NODE_PROPS.len()];
+                for (k, v) in r.iter() {
+                    if let Some(i) = prop_slot(k.as_str())
+                        && !seen[i]
+                    {
+                        seen[i] = true;
+                        if !matches!(v, Value::Missing) {
+                            at[i] = Some(v);
+                        }
+                    }
+                }
+                Props { at, held: Vec::new() }
+            }
+            Value::Dict(_) => Props { at, held: NODE_PROPS.iter().map(|name| get(v, name).unwrap_or(Value::Missing)).collect() },
+            // Anything else has no props: `get` answers nothing for it.
+            _ => Props { at, held: Vec::new() },
         }
     }
 
-    /// What `get(props, name)` answers.
-    fn get(&self, name: &str) -> Option<Value> {
-        match self {
-            Props::Record(fields) => fields
-                .iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| (*v).clone())
-                .filter(|v| !matches!(v, Value::Missing)),
-            Props::Other(v) => get(v, name),
+    /// What `get(props, NODE_PROPS[i])` answers.
+    fn get(&self, i: usize) -> Option<&Value> {
+        if self.held.is_empty() {
+            self.at[i]
+        } else {
+            Some(&self.held[i]).filter(|v| !matches!(v, Value::Missing))
         }
     }
+}
+
+// Where `parse` finds each prop that is not one of [`RENDERED_PROPS`] (whose slots are their
+// own positions): [`NODE_PROPS`]'s order.
+const P_STYLE: usize = RENDERED_PROPS.len();
+const P_TRANSITION: usize = P_STYLE + 1;
+const P_ARIA: usize = P_STYLE + 2;
+const P_DATA: usize = P_STYLE + 3;
+const P_ATTRS: usize = P_STYLE + 4;
+const P_KEY: usize = 3;
+
+/// The slot of the prop a field names: its position in [`NODE_PROPS`], or `None` for a field
+/// the renderer does not read. One `match`, so a field's name is compared with the names of
+/// its length only. `prop_slots_are_node_props` holds it to the list, both ways.
+fn prop_slot(name: &str) -> Option<usize> {
+    Some(match name {
+        "class" => 0,
+        "id" => 1,
+        "role" => 2,
+        "key" => 3,
+        "click" => 4,
+        "value" => 5,
+        "input" => 6,
+        "change" => 7,
+        "submit" => 8,
+        "dismiss" => 9,
+        "scroll" => 10,
+        "enter" => 11,
+        "exit" => 12,
+        "layout" => 13,
+        "share" => 14,
+        "dblclick" => 15,
+        "contextmenu" => 16,
+        "keydown" => 17,
+        "shortcuts" => 18,
+        "reveal" => 19,
+        "copy" => 20,
+        "drag" => 21,
+        "drag_axis" => 22,
+        "drag_commit" => 23,
+        "reorder" => 24,
+        "resize" => 25,
+        "handle" => 26,
+        "reorder_group" => 27,
+        "drop" => 28,
+        "onscreen" => 29,
+        "roving" => 30,
+        "tree_select" => 31,
+        "tree_toggle" => 32,
+        "style" => 33,
+        "transition" => 34,
+        "aria" => 35,
+        "data" => 36,
+        "attrs" => 37,
+        _ => return None,
+    })
 }
 
 /// A value as text: a string as it is, anything else as interpolation writes it.
@@ -361,11 +435,11 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
     }
     let props = get(v, "props").unwrap_or(Value::Missing);
     let props = Props::of(&props);
-    let key = props.get("key").map(|k| text_of(&k, line, col)).transpose()?;
+    let key = props.get(P_KEY).map(|k| text_of(k, line, col)).transpose()?;
     let mut attrs: Vec<(String, String)> = Vec::new();
-    for (prop, out) in RENDERED_PROPS {
-        if let Some(v) = props.get(prop) {
-            let t = if prop == "class" { class_of(&v, line, col)? } else { text_of(&v, line, col)? };
+    for (i, (prop, out)) in RENDERED_PROPS.into_iter().enumerate() {
+        if let Some(v) = props.get(i) {
+            let t = if prop == "class" { class_of(v, line, col)? } else { text_of(v, line, col)? };
             if prop == "class" && t.is_empty() {
                 continue;
             }
@@ -384,7 +458,7 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
     // `aria` is a record of ARIA states and properties: `{label: "Close", expanded: false}` is
     // `aria-label="Close" aria-expanded="false"` — `_` becomes `-`, and a Bool is written as
     // the words ARIA expects rather than dropped, since `aria-expanded="false"` means something.
-    if let Some(aria) = props.get("aria").as_ref().and_then(pairs) {
+    if let Some(aria) = props.get(P_ARIA).and_then(pairs) {
         for (k, v) in aria {
             if !matches!(v, Value::Missing) {
                 attrs.push((format!("aria-{}", k.replace('_', "-")), text_of(&v, line, col)?));
@@ -397,8 +471,8 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
     // (`data-click` is an event wire), so a name is checked before it is written: one of the
     // runtime's is refused with the prop that sets it, and anything but a plain lower-case name
     // is refused — a variant taken from data can never become a hook.
-    if let Some(data) = props.get("data") {
-        let Some(fields) = pairs(&data) else {
+    if let Some(data) = props.get(P_DATA) {
+        let Some(fields) = pairs(data) else {
             return Err(HelixError::new(format!("`data` is a record of attributes, like `{{variant: \"primary\"}}`, not {}", crate::value::with_article(data.type_name())), line, col));
         };
         for (k, v) in fields {
@@ -420,8 +494,8 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
     }
     // `style` is a record of CSS properties (`border_radius` is `border-radius`), and
     // `transition` is appended to it — the same text the Helix renderer built.
-    let style = props.get("style");
-    let base = match style.as_ref().and_then(pairs) {
+    let style = props.get(P_STYLE);
+    let base = match style.and_then(pairs) {
         Some(st) => st
             .iter()
             .map(|(k, v)| Ok(format!("{}: {}", k.replace('_', "-"), text_of(v, line, col)?)))
@@ -433,8 +507,8 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
             _ => String::new(),
         },
     };
-    let styled = match props.get("transition") {
-        Some(t) => format!("{base}; transition: {}", text_of(&t, line, col)?),
+    let styled = match props.get(P_TRANSITION) {
+        Some(t) => format!("{base}; transition: {}", text_of(t, line, col)?),
         None => base,
     };
     if !styled.is_empty() {
@@ -442,7 +516,7 @@ fn parse(v: &Value, line: usize, col: usize) -> Result<Node, HelixError> {
     }
     // Raw attributes. A Bool is an HTML boolean attribute: `disabled: true` is present (as
     // `disabled=""`), `disabled: false` is absent — `disabled="false"` would still disable.
-    if let Some(raw) = props.get("attrs").as_ref().and_then(pairs) {
+    if let Some(raw) = props.get(P_ATTRS).and_then(pairs) {
         for (k, v) in raw {
             let v = match v {
                 Value::Bool(false) | Value::Missing => continue,
@@ -852,16 +926,23 @@ mod tests {
     /// renderer's direct props, in order.
     #[test]
     fn every_prop_parse_reads_is_listed() {
+        // `parse` reads a prop by its slot: a RENDERED_PROPS position, or one of the `P_`
+        // constants, each the position of its name in NODE_PROPS. `prop_slot` puts a field in
+        // the slot of its name, for every name NODE_PROPS lists and none it does not.
+        for (i, name) in NODE_PROPS.iter().enumerate() {
+            assert_eq!(prop_slot(name), Some(i), "`{name}`");
+        }
+        for (slot, name) in [(P_STYLE, "style"), (P_TRANSITION, "transition"), (P_ARIA, "aria"), (P_DATA, "data"), (P_ATTRS, "attrs"), (P_KEY, "key")] {
+            assert_eq!(NODE_PROPS[slot], name);
+        }
         let src = include_str!("view.rs");
+        let from = src.find("fn prop_slot(name: &str)").unwrap();
+        let to = src[from..].find("_ => return None").unwrap() + from;
+        let arms = src[from..to].matches("\" => ").count();
+        assert_eq!(arms, NODE_PROPS.len(), "`prop_slot` has an arm for a name NODE_PROPS does not list");
         let from = src.find("fn parse(v: &Value").unwrap();
         let to = src[from..].find("\nfn children(").unwrap() + from;
-        let mut read = 0;
-        for piece in src[from..to].split("props.get(\"").skip(1) {
-            let name = &piece[..piece.find('"').unwrap()];
-            assert!(NODE_PROPS.contains(&name), "`parse` reads the prop `{name}`, which NODE_PROPS does not list");
-            read += 1;
-        }
-        assert!(read >= 5, "found only {read} literal prop reads; did `parse` move?");
+        assert!(!src[from..to].contains("props.get(\""), "`parse` reads a prop by name, not by its slot");
         for (prop, _) in RENDERED_PROPS {
             assert!(DIRECT_PROPS.contains(&prop) && NODE_PROPS.contains(&prop));
         }
@@ -999,8 +1080,8 @@ mod tests {
         }
     }
 
-    /// `Props` is a faster way to ask [`get`] the same question, so it must give the same
-    /// answer for whatever a node's `props` holds: a record (a `missing` field reads as
+    /// `Props` reads a node's props in one pass, so for every prop it must give the answer
+    /// [`get`] gives, whatever a node's `props` holds: a record (a `missing` field reads as
     /// absent, and the first of a repeated name wins), a dict, or neither.
     #[test]
     fn props_read_through_the_cache_are_what_get_reads() {
@@ -1021,16 +1102,19 @@ mod tests {
         ];
         for holder in &holders {
             let props = Props::of(holder);
-            for name in ["class", "id", "value", "key", "never-interned-prop-name"] {
-                let (a, b) = (props.get(name), get(holder, name));
+            for (i, name) in NODE_PROPS.iter().enumerate() {
+                let (a, b) = (props.get(i), get(holder, name));
                 assert_eq!(a.map(|v| format!("{v}")), b.map(|v| format!("{v}")), "`{name}` of {holder}");
             }
         }
-        assert_eq!(Props::of(&holders[0]).get("class").map(|v| format!("{v}")), Some("btn".into()));
-        assert_eq!(Props::of(&holders[2]).get("class").map(|v| format!("{v}")), Some("first".into()));
-        assert!(Props::of(&holders[0]).get("id").is_none());
+        let at = |h: &Value, name: &str| Props::of(h).get(prop_slot(name).unwrap()).map(|v| format!("{v}"));
+        assert_eq!(at(&holders[0], "class"), Some("btn".into()));
+        assert_eq!(at(&holders[2], "class"), Some("first".into()));
+        assert!(at(&holders[0], "id").is_none());
+        // A field the renderer does not read has no slot.
+        assert_eq!(prop_slot("never-interned-prop-name"), None);
         // The dict's own field reads through, and so does a whole node with dict props.
-        assert_eq!(Props::of(&holders[3]).get("class").map(|v| format!("{v}")), Some("from-dict".into()));
+        assert_eq!(at(&holders[3], "class"), Some("from-dict".into()));
         let node = rec(vec![("tag", s("p")), ("props", holders[3].clone()), ("children", Value::array(vec![]))]);
         let Value::Str(h) = view_html(&node, 0, 0).expect("render") else { panic!() };
         assert_eq!(h.as_str(), "<p class=\"from-dict\"></p>");
