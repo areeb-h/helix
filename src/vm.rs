@@ -97,8 +97,8 @@ fn binary(op: &BinOp, a: Value, b: Value, line: usize, col: usize) -> Result<Val
 
 /// Heap-frame recursion guard. Far higher than the tree-walker's stack-bound
 /// limit (frames are small heap allocations), yet still catches infinite
-/// recursion long before it can exhaust memory. Compared in [`refuel`] only: the fuel is
-/// never more than the frames left below it.
+/// recursion long before it can exhaust memory. It is the wire's ceiling until a trip (ADR
+/// 0074): a step compares its depth with that, and [`gate`] with this.
 const VM_MAX_DEPTH: usize = crate::interp::MAX_CALL_DEPTH;
 
 /// Upper bound on the memoization table, so a pathological program can't grow it
@@ -244,56 +244,40 @@ enum CompSource {
     Range { cur: i64, end: i64, lim: i64 },
 }
 
-/// Most elements a stage takes the steps of at once, when the run has no limits: between two
-/// of its looks at the fuel. The element test is then against the chunk's end, the test the
-/// stage always made against its length.
+/// Most elements a stage runs between two looks at the wire, when the run has no limits. The
+/// element test is against the chunk's end, the test the stage always made against its length.
 const STAGE_CHUNK: i64 = 4096;
 
-/// How many of a new stage's `left` elements run before it looks at the fuel: their steps
-/// are taken now. Without limits a chunk, so the element test is the only one; under limits
-/// none, and each element's step is taken where it runs (`next_element_*`), so a limit trips
-/// exactly where the tree-walker's does, with native code the body calls counting against
-/// the same fuel.
+/// How many of a new stage's `left` elements run before it looks again (ADR 0074). Without
+/// limits a chunk, so the element test is the only one; under limits none, and each element's
+/// step is taken where it runs (`next_element_*`), so a limit trips exactly where the
+/// tree-walker's does.
 #[inline(always)]
-fn first_chunk(left: i64, fuel: &std::sync::atomic::AtomicI64, metered: bool) -> i64 {
-    if metered {
-        return 0;
-    }
-    let f = fuel.load(Relaxed);
-    let n = left.min(f).clamp(0, STAGE_CHUNK);
-    fuel.store(f - n, Relaxed);
-    n
+fn first_chunk(left: i64, metered: bool) -> i64 {
+    if metered { 0 } else { left.clamp(0, STAGE_CHUNK) }
 }
 
-/// One element's step, taken where it runs, and then (without limits) the steps of up to a
-/// chunk of the `left` after it. Returns how many that was.
+/// One element's step, taken where it runs (the wire, without limits), and then how many of
+/// the `left` after it run before the next look: a chunk without limits, none under them.
 #[inline(always)]
 fn element_steps(
     left: i64,
-    fuel: &std::sync::atomic::AtomicI64,
     budget: Option<&crate::limits::Budget>,
     wire: &crate::limits::Wire,
     depth: usize,
     line: usize,
     col: usize,
 ) -> Result<i64, HelixError> {
-    let f = fuel.load(Relaxed) - 1;
-    fuel.store(f, Relaxed);
-    if f < 0 {
-        refuel(fuel, budget, wire, depth, false, line, col)?;
-    }
+    gate(budget, wire, depth, false, line, col)?;
     if budget.is_some() {
         return Ok(0);
     }
-    let f = fuel.load(Relaxed);
-    let n = (left - 1).min(f).clamp(0, STAGE_CHUNK - 1);
-    fuel.store(f - n, Relaxed);
-    Ok(n)
+    Ok((left - 1).clamp(0, STAGE_CHUNK - 1))
 }
 
-/// A stage past the elements it took the steps of, with elements left (ADR 0074): take the
-/// next element's step, and a chunk's without limits. Out of the loop: without limits it runs
-/// once per `STAGE_CHUNK` elements.
+/// A stage past the elements it may run without looking, with elements left (ADR 0074): take
+/// the next element's step, and start a chunk without limits. Out of the loop: without limits
+/// it runs once per `STAGE_CHUNK` elements.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -301,14 +285,13 @@ fn next_element_array(
     arr: &crate::value::ArrayData,
     idx: &mut usize,
     lim: &mut usize,
-    fuel: &std::sync::atomic::AtomicI64,
     budget: Option<&crate::limits::Budget>,
     wire: &crate::limits::Wire,
     depth: usize,
     line: usize,
     col: usize,
 ) -> Result<Option<Value>, HelixError> {
-    let more = element_steps((arr.len() - *idx) as i64, fuel, budget, wire, depth, line, col)?;
+    let more = element_steps((arr.len() - *idx) as i64, budget, wire, depth, line, col)?;
     *lim = *idx + 1 + more as usize;
     let el = arr.get(*idx);
     *idx += 1;
@@ -323,14 +306,13 @@ fn next_element_range(
     cur: &mut i64,
     end: i64,
     lim: &mut i64,
-    fuel: &std::sync::atomic::AtomicI64,
     budget: Option<&crate::limits::Budget>,
     wire: &crate::limits::Wire,
     depth: usize,
     line: usize,
     col: usize,
 ) -> Result<Option<Value>, HelixError> {
-    let more = element_steps(end.saturating_sub(*cur), fuel, budget, wire, depth, line, col)?;
+    let more = element_steps(end.saturating_sub(*cur), budget, wire, depth, line, col)?;
     *lim = *cur + 1 + more;
     let el = Value::Int(*cur);
     *cur += 1;
@@ -417,15 +399,19 @@ fn op_within_ok(
     stack.push(crate::interp::try_ok(v));
 }
 
-/// The fuel's slow path (ADR 0074, ADR 0088): it ran out at a step, `push` if the step may
-/// push a frame at `depth`. Under limits the budget polls (the wire, a deadline, a step limit)
-/// and starts the next chunk; without, the wire is looked at here. Then the depth: a push past
-/// the limit is refused with the error it always had, and the next chunk is never more than
-/// the frames left below the limit, so no push passes it without coming here first.
+/// What the loop compares a step's depth with (ADR 0074): the wire's ceiling without limits
+/// (the depth limit, 0 once the wire trips), and this, 0, under them, so every step of a
+/// limited run takes [`gate`].
+static METERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A step's slow path (ADR 0074, ADR 0088): its depth was past the gate, `push` if the step
+/// pushes a frame at `depth`. Under limits the step is the budget's (a decrement, and a poll
+/// now and then); without, the gate is the ceiling, so either the wire tripped or the depth
+/// is at the limit. Then the depth: a push past the limit is refused with the error it always
+/// had.
 #[cold]
 #[inline(never)]
-fn refuel(
-    fuel: &std::sync::atomic::AtomicI64,
+fn gate(
     budget: Option<&crate::limits::Budget>,
     wire: &crate::limits::Wire,
     depth: usize,
@@ -434,11 +420,7 @@ fn refuel(
     col: usize,
 ) -> Result<(), HelixError> {
     match budget {
-        Some(b) => {
-            if b.poll() {
-                return Err(b.trip_error());
-            }
-        }
+        Some(b) => b.step()?,
         None => {
             if wire.ceiling().load(Relaxed) == 0 {
                 return Err(crate::limits::past_ceiling_of(wire, line, col));
@@ -448,12 +430,21 @@ fn refuel(
     if push && depth > VM_MAX_DEPTH {
         return Err(crate::error::recursion_depth_err(VM_MAX_DEPTH, line, col));
     }
-    let room = VM_MAX_DEPTH.saturating_sub(depth) as i64;
-    match budget {
-        Some(b) => b.set_room(room),
-        None => fuel.store(room.min(crate::limits::WIRE_INTERVAL), Relaxed),
-    }
     Ok(())
+}
+
+/// After native code (ADR 0074): under limits it counted its own steps and stopped at a
+/// tripped limit, without them it stopped at a tripped wire; either way what it returned is
+/// never used.
+#[cold]
+#[inline(never)]
+fn native_stopped(budget: Option<&crate::limits::Budget>, wire: &crate::limits::Wire) -> Result<(), HelixError> {
+    match budget {
+        Some(b) if b.tripped() => Err(b.trip_error()),
+        Some(_) => Ok(()),
+        None if wire.ceiling().load(Relaxed) == 0 => Err(crate::limits::past_ceiling_of(wire, 0, 0)),
+        None => Ok(()),
+    }
 }
 
 /// Materialize a lazy `range` value (`ArrayData::Range`) on the top of the stack into a packed
@@ -2675,9 +2666,9 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
     exec_in(program, jit, None)
 }
 
-/// The execution core: one loop for every run (ADR 0074, ADR 0088). A run with limits and a
-/// run with none take the same steps from a fuel counter, which is also how the loop keeps to
-/// the depth limit; only the slow path, when the fuel runs out, tells them apart.
+/// The execution core: one loop for every run (ADR 0074, ADR 0088). Every step compares its
+/// depth with a gate, the comparison a call always made with the depth limit: the wire's
+/// ceiling without limits, 0 under them, so a limited run's steps all take the slow path.
 fn exec_in(
     program: &Program,
     jit: Option<&crate::jit::Jit>,
@@ -2709,23 +2700,13 @@ fn exec_in(
     // A throwaway interpreter purely as the host for builtin dispatch (`print`,
     // math fns, `read_csv`, …) — builtins are pure functions of their args.
     let mut host = Interp::new();
-    // The runtime's trip wire (ADR 0074), looked at by the fuel's slow path.
+    // The runtime's trip wire (ADR 0074).
     let wire = host.wire();
-    // THE FUEL (ADR 0074, ADR 0088): steps left before the slow path, taken one at a call's
-    // entry and a tail call's hop and a chunk at a time by a comprehension stage. Under limits
-    // it is the budget's own; with none, the wire's, refilled with the depth headroom (never
-    // more than `WIRE_INTERVAL`, so a stop is seen). Either way a frame push never passes the
-    // depth limit without the slow path, which is where the depth is compared: the test a call
-    // makes is the one it always made, against the fuel instead of `VM_MAX_DEPTH`.
-    let fuel: &std::sync::atomic::AtomicI64 = match budget {
-        Some(b) => b.fuel(),
-        None => {
-            // Empty, so the first step takes the slow path, which sets the headroom; and a
-            // wire that already tripped is seen there.
-            wire.fuel().store(0, Relaxed);
-            wire.fuel()
-        }
-    };
+    // THE GATE (ADR 0074, ADR 0088): the depth every step (a call's entry, a tail call's hop)
+    // compares with, the comparison a call always made with the depth limit. Without limits
+    // it is the wire's ceiling: the depth limit until a stop or a deadline drops it to 0. Under
+    // limits it is 0, so each step takes `gate`, which takes it from the budget.
+    let lim: &std::sync::atomic::AtomicUsize = if budget.is_some() { &METERED } else { wire.ceiling() };
 
     let mut globals: Vec<Value> = program.global_init.clone();
     let mut stack: Vec<Value> = Vec::with_capacity(256);
@@ -2775,24 +2756,25 @@ fn exec_in(
         // of the program is the closure's `Ok`.
         let step: Result<(), HelixError> = (|| {
         // One step (ADR 0074): a call's entry (`push`: it may push a frame) or a tail call's
-        // hop. One decrement and one test; the rest is `refuel`'s, out of line.
+        // hop, at a depth. One load and one test; the rest is `gate`'s, out of line.
         macro_rules! take_step {
-            ($push:expr) => {{
-                let f = fuel.load(Relaxed) - 1;
-                fuel.store(f, Relaxed);
-                if f < 0 {
-                    refuel(fuel, budget, &wire, frames.len(), $push, ln!(), cl!())?;
+            ($push:expr) => {
+                take_step!($push, frames.len())
+            };
+            ($push:expr, $depth:expr) => {{
+                let d = $depth;
+                if d > lim.load(Relaxed) {
+                    gate(budget, &wire, d, $push, ln!(), cl!())?;
                 }
             }};
         }
-        // After native code. Under limits it counts its own steps, and at a tripped limit it
-        // stops and returns what it had, which is never used: the trip leaves the fuel below
-        // zero, and the limit is raised here, before anything sees the value. Without limits
-        // native code never touches the fuel, so this is one test that is never taken.
+        // After native code, which stops at a tripped limit or wire and returns what it had:
+        // raised here, before anything sees the value. Without limits the ceiling is not 0
+        // unless the wire tripped; under them the gate is always 0, and `native_stopped` asks.
         macro_rules! native_done {
             () => {{
-                if fuel.load(Relaxed) < 0 {
-                    refuel(fuel, budget, &wire, frames.len(), false, 0, 0)?;
+                if lim.load(Relaxed) == 0 {
+                    native_stopped(budget, &wire)?;
                 }
             }};
         }
@@ -3574,7 +3556,7 @@ fn exec_in(
                 // the depth limit. `ip = 0` overrides the loop's default `ip + 1` advance.
                 // The hop's step is taken here (a native callee counted its own). A hop pushes
                 // no frame, so the slow path does not compare the depth.
-                take_step!(false);
+                take_step!(false, fi + 1);
                 let start = stack.len() - nargs;
                 let base = frame_base;
                 locals.truncate(base);
@@ -4041,7 +4023,7 @@ fn exec_in(
                 match v {
                     Value::Array(a) => {
                         iters.push(CompIter {
-                            source: CompSource::Array { lim: first_chunk(a.len() as i64, fuel, budget.is_some()) as usize, arr: a, idx: 0 },
+                            source: CompSource::Array { lim: first_chunk(a.len() as i64, budget.is_some()) as usize, arr: a, idx: 0 },
                             cur_val: Value::Unit,
                             builder: crate::value::ColumnBuilder::default(),
                         });
@@ -4114,7 +4096,7 @@ fn exec_in(
                     .hint("ranges are materialized eagerly — keep them under 100 million elements."));
                 }
                 iters.push(CompIter {
-                    source: CompSource::Range { cur: start, end, lim: start + first_chunk(end.saturating_sub(start), fuel, budget.is_some()) },
+                    source: CompSource::Range { cur: start, end, lim: start + first_chunk(end.saturating_sub(start), budget.is_some()) },
                     cur_val: Value::Unit,
                     builder: crate::value::ColumnBuilder::default(),
                 });
@@ -4132,7 +4114,7 @@ fn exec_in(
                             *idx += 1;
                             Some(el)
                         } else if *idx < arr.len() {
-                            next_element_array(arr, idx, lim, fuel, budget, &wire, frames.len(), ln!(), cl!())?
+                            next_element_array(arr, idx, lim, budget, &wire, frames.len(), ln!(), cl!())?
                         } else {
                             None
                         }
@@ -4143,7 +4125,7 @@ fn exec_in(
                             *cur += 1;
                             Some(el)
                         } else if *cur < *end {
-                            next_element_range(cur, *end, lim, fuel, budget, &wire, frames.len(), ln!(), cl!())?
+                            next_element_range(cur, *end, lim, budget, &wire, frames.len(), ln!(), cl!())?
                         } else {
                             None
                         }

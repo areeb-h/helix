@@ -77,7 +77,7 @@ pub fn build(
     // against its ceiling, which any thread may read, so parallel kernels stay parallel.
     let watch = match (budget, wire) {
         (Some(b), _) => Some(Watched::Fuel(b.fuel_ptr() as i64)),
-        (None, Some(w)) => Some(Watched::Ceiling(w.ceiling().as_ptr() as i64, w.fuel().as_ptr() as i64)),
+        (None, Some(w)) => Some(Watched::Ceiling(w.ceiling().as_ptr() as i64)),
         (None, None) => None,
     };
     let host = HostFns::declare(&mut module, watch)?;
@@ -1077,9 +1077,8 @@ struct HostFns {
 enum Watched {
     /// A budget's fuel: the steps left before the slow path.
     Fuel(i64),
-    /// A wire's ceiling: 0 once it has tripped; and its fuel, the VM's, which code that stops
-    /// at the ceiling sets to -1 as it stops, for the VM's test after each native call.
-    Ceiling(i64, i64),
+    /// A wire's ceiling: 0 once it has tripped.
+    Ceiling(i64),
 }
 
 /// Where generated code takes its steps or looks at the wire (ADR 0074): with a budget, the
@@ -1089,7 +1088,7 @@ enum Watched {
 #[derive(Clone, Copy)]
 enum Poll {
     Fuel { fuel: i64, func: FuncId },
-    Ceiling { addr: i64, fuel: i64 },
+    Ceiling { addr: i64 },
 }
 
 /// A compiled function's entry step. A stop returns zero at once — what the native caller
@@ -1121,7 +1120,7 @@ fn emit_entry_step(b: &mut FunctionBuilder, module: &mut JITModule, poll: Option
 fn emit_step(b: &mut FunctionBuilder, module: &mut JITModule, poll: Option<Poll>, on_stop: Option<Block>) -> Option<Block> {
     match poll {
         None => None,
-        Some(Poll::Ceiling { addr, fuel }) => {
+        Some(Poll::Ceiling { addr }) => {
             // An atomic load: another thread stores the 0, and a plain load of an address no
             // store in the loop touches may be hoisted out of it. On x86-64 it is a plain `mov`.
             let a = b.ins().iconst(I64, addr);
@@ -1129,17 +1128,7 @@ fn emit_step(b: &mut FunctionBuilder, module: &mut JITModule, poll: Option<Poll>
             let cont = b.create_block();
             match on_stop {
                 Some(exit) => {
-                    // Stopping: the VM's fuel to -1 first (atomic: parallel kernels' workers
-                    // stop together), so the VM raises the stop before it uses the value.
-                    let stopping = b.create_block();
-                    b.ins().brif(c, cont, &[], stopping, &[]);
-                    b.set_cold_block(stopping);
-                    b.switch_to_block(stopping);
-                    b.seal_block(stopping);
-                    let fa = b.ins().iconst(I64, fuel);
-                    let m1 = b.ins().iconst(I64, -1);
-                    b.ins().atomic_store(MemFlagsData::trusted(), m1, fa);
-                    b.ins().jump(exit, &[]);
+                    b.ins().brif(c, cont, &[], exit, &[]);
                 }
                 None => {
                     b.ins().jump(cont, &[]);
@@ -1204,7 +1193,7 @@ impl HostFns {
                 let func = module.declare_function("helix_jit_poll", Linkage::Import, &sig0).ok()?;
                 Some(Poll::Fuel { fuel, func })
             }
-            Some(Watched::Ceiling(addr, fuel)) => Some(Poll::Ceiling { addr, fuel }),
+            Some(Watched::Ceiling(addr)) => Some(Poll::Ceiling { addr }),
             None => None,
         };
         Some(HostFns { unary, pow, poll })

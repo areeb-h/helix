@@ -47,7 +47,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::HelixError;
@@ -109,13 +109,6 @@ pub(crate) struct Wire {
     /// Whether anything can trip it. An unarmed wire is what a run with nothing asked
     /// compares against: nothing holds it but the engines.
     armed: bool,
-    /// The VM's fuel in a run without limits (ADR 0088): steps left before its slow path,
-    /// which looks at the ceiling. A trip stores a large negative number here too, so the
-    /// VM's next step usually sees a stop at once (its own store can race this one away; then
-    /// the slow path sees the ceiling within `WIRE_INTERVAL` steps), and native code compiled
-    /// to stop at the wire stores -1 as it stops, which the VM tests after each native call.
-    /// Relaxed loads and stores: the same instructions as a plain integer.
-    fuel: AtomicI64,
 }
 
 impl Wire {
@@ -126,7 +119,6 @@ impl Wire {
             why: AtomicU8::new(WHY_NONE),
             deadline,
             armed: true,
-            fuel: AtomicI64::new(0),
         })
     }
 
@@ -137,7 +129,6 @@ impl Wire {
             why: AtomicU8::new(WHY_NONE),
             deadline: None,
             armed: false,
-            fuel: AtomicI64::new(0),
         })
     }
 
@@ -156,13 +147,6 @@ impl Wire {
         // The first reason stands: a stop after the deadline is still the deadline's.
         let _ = self.why.compare_exchange(WHY_NONE, why, Ordering::Release, Ordering::Relaxed);
         self.ceiling.store(0, Ordering::Release);
-        self.fuel.store(TRIPPED_FUEL, Ordering::Relaxed);
-    }
-
-    /// The VM's fuel in a run without limits (see the field).
-    #[inline(always)]
-    pub(crate) fn fuel(&self) -> &AtomicI64 {
-        &self.fuel
     }
 
     /// Whether it has tripped.
@@ -321,16 +305,12 @@ struct Scope {
     time_text: String,
 }
 
-/// What a tripped wire leaves in its fuel: far below zero, so no chunk taken from it (a
-/// decrement, or a stage's elements) brings it back up.
-const TRIPPED_FUEL: i64 = i64::MIN / 4;
-
 /// The fuel a chunk gets when nothing needs polling: never reached in practice, and far from
 /// `i64::MIN` however much native code subtracts before it calls back.
 const HUGE: i64 = 1 << 60;
 /// Steps between two looks at the wire when it is the only thing to poll: the engines see it
 /// at every call anyway, so this is for native code, where it is some microseconds.
-pub(crate) const WIRE_INTERVAL: i64 = 1 << 14;
+const WIRE_INTERVAL: i64 = 1 << 14;
 /// Down to every step: a step that calls a builtin taking milliseconds is polled after each
 /// one, so a deadline is late by at most one such step. The first chunk is short, and the
 /// interval doubles from there while polls come too often.
@@ -341,14 +321,11 @@ const INTERVAL_MAX: i64 = 1 << 22;
 /// The limits of one evaluation. See the module documentation.
 pub(crate) struct Budget {
     /// Steps left before the slow path. JIT-compiled code decrements it through its address.
-    fuel: AtomicI64,
+    fuel: Cell<i64>,
     /// What `fuel` was set to when the chunk began.
     chunk: Cell<i64>,
     /// Steps taken before the chunk began.
     base: Cell<u64>,
-    /// The count at which the VM must be asked again: its depth headroom (ADR 0088's loop
-    /// folds the depth limit into the step's test). `u64::MAX` when no VM runs.
-    room_at: Cell<u64>,
     /// Steps between two polls of the clock and the flag, adapted to about a millisecond.
     interval: Cell<i64>,
     last_poll: Cell<Option<Instant>>,
@@ -365,10 +342,9 @@ impl Budget {
         // The run's deadline is its wire's, not the budget's: the budget counts steps only.
         let root = Scope { steps_at: req.steps, steps: req.steps, deadline: None, time_text: String::new() };
         let b = Budget {
-            fuel: AtomicI64::new(0),
+            fuel: Cell::new(0),
             chunk: Cell::new(0),
             base: Cell::new(0),
-            room_at: Cell::new(u64::MAX),
             interval: Cell::new(INTERVAL_START),
             last_poll: Cell::new(None),
             scopes: RefCell::new(vec![root]),
@@ -383,30 +359,12 @@ impl Budget {
     /// One step. A decrement and a branch; everything else is [`Budget::slow`]'s.
     #[inline(always)]
     pub(crate) fn step(&self) -> Result<(), HelixError> {
-        let f = self.fuel.load(Ordering::Relaxed) - 1;
-        self.fuel.store(f, Ordering::Relaxed);
+        let f = self.fuel.get() - 1;
+        self.fuel.set(f);
         if f < 0 {
             return self.slow();
         }
         Ok(())
-    }
-
-    /// The fuel itself, for the VM, which takes its steps from it directly.
-    pub(crate) fn fuel(&self) -> &AtomicI64 {
-        &self.fuel
-    }
-
-    /// The VM's depth headroom: at most `room` more steps (each may push a frame) before
-    /// the next chunk, native code's included, so a push past the depth limit always meets
-    /// the VM's slow path first.
-    pub(crate) fn set_room(&self, room: i64) {
-        let room = room.max(0);
-        self.room_at.set(self.used().saturating_add(room as u64));
-        let f = self.fuel.load(Ordering::Relaxed);
-        if f > room {
-            self.chunk.set(self.chunk.get() - (f - room));
-            self.fuel.store(room, Ordering::Relaxed);
-        }
     }
 
     /// The address of the fuel, for JIT-compiled code to decrement. Valid while the budget
@@ -418,7 +376,7 @@ impl Budget {
 
     /// Steps taken so far, this one included.
     pub(crate) fn used(&self) -> u64 {
-        (self.base.get() as i64 + (self.chunk.get() - self.fuel.load(Ordering::Relaxed))) as u64
+        (self.base.get() as i64 + (self.chunk.get() - self.fuel.get())) as u64
     }
 
     /// Commit the chunk's steps to `base`, leaving an empty chunk.
@@ -426,7 +384,7 @@ impl Budget {
         let used = self.used();
         self.base.set(used);
         self.chunk.set(0);
-        self.fuel.store(0, Ordering::Relaxed);
+        self.fuel.set(0);
         used
     }
 
@@ -500,10 +458,8 @@ impl Budget {
     /// further than the polling interval when something must be polled.
     fn recompute(&self) {
         if self.trip.get().is_some() {
-            // Below zero, so the next step and the VM's look after native code take the slow
-            // path, which reports the trip. `chunk` with it, so the count stays the trip's.
-            self.chunk.set(-1);
-            self.fuel.store(-1, Ordering::Relaxed);
+            self.chunk.set(0);
+            self.fuel.set(0);
             return;
         }
         let used = self.base.get();
@@ -519,17 +475,16 @@ impl Budget {
                 c = c.min(at.saturating_sub(used).min(HUGE as u64) as i64);
             }
         }
-        c = c.min(self.room_at.get().saturating_sub(used).min(HUGE as u64) as i64);
         self.chunk.set(c);
-        self.fuel.store(c, Ordering::Relaxed);
+        self.fuel.set(c);
     }
 
     /// Charge `k` steps at once — a memoised call's recorded cost — if they can be taken
     /// without reaching a step limit. `false` charges nothing: the caller computes for real,
     /// and trips exactly where the tree-walker would.
     pub(crate) fn try_charge(&self, k: u64) -> bool {
-        if self.fuel.load(Ordering::Relaxed) >= k as i64 {
-            self.fuel.store(self.fuel.load(Ordering::Relaxed) - k as i64, Ordering::Relaxed);
+        if self.fuel.get() >= k as i64 {
+            self.fuel.set(self.fuel.get() - k as i64);
             return true;
         }
         let used = self.commit();
