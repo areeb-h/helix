@@ -14,13 +14,16 @@
 //! state at an event depended on what the process had allocated before it, so the same event
 //! measured two ways (the arm64 gallery's tab switch, ADR 0079).
 //!
-//! The rule is `System`'s: an alignment of at most 16 that is no larger than the size is what a
-//! plain allocation already gives. In mimalloc v3, `MI_MAX_ALIGN_SIZE` is 16 on every target
-//! (`sizeof(max_align_t)`), and the size bins are rounded so that every block of at least 16
-//! bytes is 16-aligned and every smaller one is aligned to the largest power of two not above
-//! its size, on 64-bit (`MI_ALIGN2W`: bins of 8, 16, 32, 48, ...) and 32-bit targets
-//! (`MI_ALIGN4W`: 4, 8, 16, 32, ...) alike: `page-queue.c`, `mi_bin`. Anything else goes to the
-//! aligned calls.
+//! The rule is `System`'s, with one addition. An alignment of at most 16 that is no larger than
+//! the size is what a plain allocation already gives: in mimalloc v3, `MI_MAX_ALIGN_SIZE` is 16 on
+//! every target (`sizeof(max_align_t)`), the first block of a page is 16-aligned, and the size
+//! bins are rounded so that every block of at least 16 bytes is 16-aligned, on 64-bit
+//! (`MI_ALIGN2W`: bins of 8, 16, 32, 48, ...) and 32-bit targets (`MI_ALIGN4W`: 4, 8, 16, 32, ...)
+//! alike: `page-queue.c`, `mi_bin`. The addition: every block is a whole number of machine words
+//! from a 16-aligned start, so it is word-aligned whatever its size. A type's alignment is known
+//! where it is allocated, so for every alignment up to a word (nearly all of them) the test folds
+//! away and the call is just `mi_malloc`, with no branch where it is inlined (the VM's loop
+//! allocates). Anything else goes to the aligned calls.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::ffi::c_void;
@@ -30,10 +33,13 @@ use libmimalloc_sys as mi;
 /// The largest alignment a plain `mi_malloc` of at least that many bytes always has.
 const PLAIN_ALIGN: usize = 16;
 
+/// The alignment every mimalloc block has, whatever its size: a machine word.
+const WORD: usize = size_of::<usize>();
+
 /// Whether a plain allocation of `size` bytes is aligned to `align`.
 #[inline(always)]
 fn plain(size: usize, align: usize) -> bool {
-    align <= PLAIN_ALIGN && align <= size
+    align <= WORD || (align <= PLAIN_ALIGN && align <= size)
 }
 
 /// mimalloc as the global allocator (see the module's notes).
@@ -101,7 +107,7 @@ mod tests {
     #[test]
     fn aligned_zeroed_and_resized() {
         let a = Allocator;
-        let mut align = 1;
+        let mut align: usize = 1;
         while align <= 4096 {
             let mut sizes = vec![1, 2, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 64, 100, 1000, 4096, 70_000];
             sizes.extend([align.saturating_sub(1), align, align + 1, 2 * align, 3 * align + 5]);
