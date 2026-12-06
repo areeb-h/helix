@@ -247,7 +247,29 @@ pub(crate) fn run_program_then(
     // the fold would report; before the receiver-directed rewrite, which needs the types the
     // fold gives the nodes it makes; before the engines, so all three run the one program
     // the fold produced.
-    fold::fold_program(program, &mut types).map_err(|e| render_err(e, spans, multi))?;
+    // The run's limits (ADR 0074): what the command line or the embedding host asked for. A
+    // stop and a deadline trip the run's wire, which every engine compares against where it
+    // compared the call depth with a constant, so they cost a run nothing; a step limit or a
+    // count is a budget, and only a run with one counts. Installed before the fold, which runs
+    // builtins early: a heavy one ends at a deadline or a stop there as it would in the run.
+    let request = crate::limits::take_request().filter(|r| r.any());
+    let wire = request.as_ref().and_then(|r| r.wire.clone());
+    let _watchdog = match &wire {
+        Some(w) => crate::limits::watchdog(w).map_err(|e| render_err(e, spans, multi))?,
+        None => None,
+    };
+    let mut budget = request.as_ref().filter(|r| r.counted()).map(crate::limits::Budget::new);
+    let _active = crate::limits::install(budget.clone(), wire.clone());
+    let folded = fold::fold_program(program, &mut types);
+    if let Some(text) = wire.as_ref().and_then(|w| w.render()) {
+        crate::limits::report(budget.as_ref());
+        return Err(text);
+    }
+    if let Some(b) = budget.as_ref().filter(|b| b.tripped()) {
+        crate::limits::report(Some(b));
+        return Err(b.render(&b.trip_error()).unwrap_or_default());
+    }
+    folded.map_err(|e| render_err(e, spans, multi))?;
     // The receiver decides where it is known (src/ufcs.rs); every engine below runs
     // the same rewritten program, the JIT included.
     ufcs::resolve_by_type(program, &types);
@@ -257,19 +279,44 @@ pub(crate) fn run_program_then(
     // it lose the VM/JIT/memoization and the heap-recursion depth limit — but error
     // recovery is now native in the VM (`Op::TryBegin`/`TryOk`/`TryErr` + the handler
     // unwind), so a `try` anywhere no longer demotes the program.
+    // A tripped wire is the run's error whatever the evaluation was doing when it noticed;
+    // then a tripped budget's; then the error itself.
+    let finish = |r: Result<(), HelixError>, budget: Option<&std::rc::Rc<crate::limits::Budget>>| {
+        crate::limits::report(budget);
+        r.map_err(|e| match wire.as_ref().and_then(|w| w.render()).or_else(|| budget.and_then(|b| b.render(&e))) {
+            Some(text) => text,
+            None => render_err(e, spans, multi),
+        })
+    };
+
     if crate::launch::var_os("HELIX_NOVM").is_some() {
         // Already on the 2 GiB-stack thread (every caller wraps the pipeline in
         // `run_on_big_stack`), so the tree-walker's native-stack recursion has
         // headroom; run it directly rather than nesting another big-stack thread.
         let mut interp = Interp::new();
+        interp.set_budget(budget.clone());
         ready();
-        return interp.run(program).map_err(|e| render_err(e, spans, multi));
+        let r = interp.run(program);
+        // A `within` gives a run with none a budget of its own when it is first called.
+        let budget = interp.budget().or(budget);
+        return finish(r.map(|_| ()), budget.as_ref());
     }
 
     // The VM is the sole automatic engine: the compiler is *total* for any
     // type-checked program (no `Unsupported` fallback), so there is no silent
     // tree-walker path. The VM recurses on the heap, so it runs on the main thread.
-    match bytecode::compile_with_types(program, Some(types)) {
+    let compiled = bytecode::compile_for(program, Some(types), budget.is_some()).and_then(|(prog, types)| {
+        if !prog.within_lines.is_empty() && budget.is_none() {
+            // A `within` found while compiling: compile again for a run that counts, and give
+            // it a budget with no limit of its own (each `within` brings its scope).
+            budget = Some(crate::limits::budget_for_within());
+            crate::limits::set_active(budget.clone());
+            bytecode::compile_for(program, types, true).map(|(p, _)| p)
+        } else {
+            Ok(prog)
+        }
+    });
+    match compiled {
         Ok(prog) => {
             // `HELIX_NOJIT=1` disables native compilation (keeps the VM) for A/B.
             let jit = if crate::launch::var_os("HELIX_NOJIT").is_some() {
@@ -283,10 +330,13 @@ pub(crate) fn run_program_then(
                     &prog.search_kernels,
                     &prog.fused_kernels,
                     &prog.scan_loops,
+                    budget.as_ref(),
+                    wire.as_ref(),
                 )
             };
             ready();
-            vm::run(&prog, jit.as_ref()).map_err(|e| render_err(e, spans, multi))?
+            let r = vm::run(&prog, jit.as_ref(), budget.as_deref());
+            finish(r, budget.as_ref())?
         }
         // Unreachable for a type-checked program (the compiler is total). Surface it
         // as an internal error rather than silently falling back to the tree-walker.

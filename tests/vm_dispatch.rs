@@ -20,10 +20,11 @@ fn code_lines(s: &str) -> impl Iterator<Item = &str> {
     s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//"))
 }
 
-/// The loop's code lines, at most (2,042 before ADR 0088). Raise it only in the commit whose
+/// The loop's code lines, at most (2,042 before ADR 0088, 1,170 with it; ADR 0074's fuel,
+/// `within` and native code's step accounting added 50). Raise it only in the commit whose
 /// arm needs it, with the `run.py ab` table showing no number went up; lower it with the
 /// commit that moves something out.
-const CODE_LINES: usize = 1170;
+const CODE_LINES: usize = 1220;
 
 /// Lines in the loop that build an error's text, at most (31 before ADR 0088). A new raising
 /// path calls a `#[cold] #[inline(never)]` helper that returns the `HelixError`.

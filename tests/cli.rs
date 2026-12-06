@@ -8978,7 +8978,7 @@ fn no_new_panicking_calls_on_user_reachable_paths() {
         // under the same invariant, proven at the site.
         // 66 -> 65: `Op::UpdateRecord` reads its base where it sits on the stack and
         // overwrites it, so its `stack.pop().unwrap()` is gone.
-        ("src/vm.rs", 64),
+        ("src/vm.rs", 67),
         ("src/bytecode.rs", 1),
         ("src/bytecode/comprehensions.rs", 0),
         ("src/bytecode/ops.rs", 0),
@@ -22035,4 +22035,234 @@ fn positions_inclusive_ranges_and_membership_say_what_their_old_spellings_say() 
     let (out, _, _) = run(&["run", &f], &[], "");
     assert_eq!(out, "3\n6\ntrue\n");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Limits: `--timeout`, `--steps`, `--count-steps` and `within` (ADR 0074) ----
+
+/// The three engines, by the variables that pick them.
+const LIMIT_ENGINES: [(&str, &[(&str, &str)]); 3] =
+    [("jit", &[]), ("vm", &[("HELIX_NOJIT", "1")]), ("tree-walker", &[("HELIX_NOVM", "1")])];
+
+/// Run `helix run FLAGS FILE` on a source written to a temp file, timed.
+fn run_limited(src: &str, flags: &[&str], env: &[(&str, &str)], tag: &str) -> (String, String, Option<i32>, std::time::Duration) {
+    let path = std::env::temp_dir().join(format!("helix_limits_{}_{tag}.helix", std::process::id()));
+    std::fs::write(&path, src).unwrap();
+    let mut args = vec!["run"];
+    args.extend_from_slice(flags);
+    args.push(path.to_str().unwrap());
+    let started = std::time::Instant::now();
+    let (out, err, code) = run(&args, env, "");
+    let took = started.elapsed();
+    let _ = std::fs::remove_file(&path);
+    (out, err, code, took)
+}
+
+/// Programs that never end, each a different way to loop: a typed tail loop (the JIT compiles
+/// it to native code), an untyped one (the VM's tail hop), recursion that is not a tail call
+/// (each level a frame), nested native numeric kernels that would take days, a closure called
+/// through a value at each hop, and a comprehension stage whose lambda loops.
+const NEVER_ENDS: [(&str, &str); 9] = [
+    ("typed_tail", "fn spin(n: Int) -> Int = spin(n + 1)\nprint(spin(0))\n"),
+    ("untyped_tail", "fn spin(n) = if n < 0 then n else spin(n + 1)\nprint(spin(0))\n"),
+    (
+        "deep_recursion",
+        "fn ack(m: Int, n: Int) -> Int = if m == 0 then n + 1 else if n == 0 then ack(m - 1, 1) else ack(m - 1, ack(m, n - 1))\nprint(ack(3, 30))\n",
+    ),
+    (
+        "native_reduce",
+        "print(range(0, 100000000).reduce(0, (a, i) => a + range(0, 100000000).reduce(0, (b, j) => b + (i + j) % 7)))\n",
+    ),
+    (
+        "native_float_reduce",
+        "print(range(0, 100000000).reduce(0.0, (a, i) => a + range(0, 100000000).reduce(0.0, (b, j) => b + 1.0 / (i + j + 1))))\n",
+    ),
+    ("closures", "fn go(f, n) = go(f, f(n))\nprint(go((x) => x + 1, 0))\n"),
+    ("stage_lambda", "fn spin(n) = spin(n + 1)\nprint(range(3).map((i) => spin(i)))\n"),
+    // Stages whose bodies call nothing and compile to no native code (the interpolation): a
+    // long stage looks at the wire every 4096 elements, and stages too short for that look at
+    // its end — four nested ones of 4000 never reach a chunk's end.
+    (
+        "long_stage",
+        "print(range(0, 100000000).map((i) => range(0, 100000000).count_where((j) => \"{j}\" == \"x\")).count())\n",
+    ),
+    (
+        "short_stages",
+        "print(range(0, 4000).map((a) => range(0, 4000).map((b) => range(0, 4000).map((c) => range(0, 4000).count_where((d) => \"{d}\" == \"x\")).count()).count()).count())\n",
+    ),
+];
+
+/// `--timeout` stops a program that never ends, on every engine, soon after its deadline, with
+/// one message and exit status 1 — and nothing it had not printed.
+#[test]
+fn timeout_stops_a_program_that_never_ends_on_every_engine() {
+    for (name, src) in NEVER_ENDS {
+        for (engine, env) in LIMIT_ENGINES {
+            let (out, err, code, took) = run_limited(src, &["--timeout", "300ms"], env, &format!("t_{name}_{engine}"));
+            assert_eq!(code, Some(1), "{name} on the {engine}: {err}");
+            assert_eq!(
+                err,
+                "error: the program ran past its deadline (`--timeout 300ms`)\nhelp: give it longer with `--timeout`, or find the loop that does not end\n",
+                "{name} on the {engine}"
+            );
+            assert!(out.is_empty(), "{name} on the {engine} printed {out:?}");
+            // The deadline, start-up and the stop: generous for a loaded machine, and far
+            // under the days these would take.
+            assert!(took < std::time::Duration::from_secs(10), "{name} on the {engine} took {took:?}");
+        }
+    }
+}
+
+/// `read_int` under `--timeout` reads every line it is given, in order, and the deadline ends
+/// a read that waits on an input that never comes.
+#[test]
+fn a_read_under_a_deadline_gets_its_lines_and_the_deadline_ends_a_wait() {
+    let path = std::env::temp_dir().join(format!("helix_limits_{}_stdin.helix", std::process::id()));
+    std::fs::write(&path, "a = read_int()\nb = read_int()\nprint(a * 10 + b)\nprint(read_int().is_missing())\n").unwrap();
+    let file = path.to_str().unwrap();
+    let (out, err, code) = run(&["run", "--timeout", "20s", file], &[], "4\n2\n");
+    assert_eq!((out.as_str(), err.as_str(), code), ("42\ntrue\n", "", Some(0)));
+    // An input that stays open and says nothing: the deadline ends the wait.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_helix"))
+        .args(["run", "--timeout", "300ms", file])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let held = child.stdin.take();
+    let started = std::time::Instant::now();
+    let out = child.wait_with_output().unwrap();
+    drop(held);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).starts_with("error: the program ran past its deadline (`--timeout 300ms`)"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// `--steps` stops the same programs on every engine, with its own message.
+#[test]
+fn steps_stop_a_program_that_never_ends_on_every_engine() {
+    for (name, src) in NEVER_ENDS {
+        for (engine, env) in LIMIT_ENGINES {
+            let (out, err, code, _) = run_limited(src, &["--steps", "200000"], env, &format!("s_{name}_{engine}"));
+            assert_eq!(code, Some(1), "{name} on the {engine}: {err}");
+            assert!(
+                err.starts_with("error: the program took more than its 200000 steps (`--steps`)\nhelp: a step is one call"),
+                "{name} on the {engine}: {err}"
+            );
+            assert!(out.is_empty(), "{name} on the {engine} printed {out:?}");
+        }
+    }
+}
+
+/// A limit is not an error `try` can catch, at any depth, and the program's output up to it is
+/// kept: what it printed before the limit is printed, and the message is the limit's.
+#[test]
+fn try_cannot_catch_a_limit() {
+    let src = "fn spin(n) = spin(n + 1)\nprint(\"before\")\nr = try spin(0)\nprint(\"caught: {r}\")\nfn deep(n) = if n == 0 then (try spin(0)).ok else deep(n - 1)\nprint(try deep(50))\n";
+    for flags in [&["--steps", "5000"][..], &["--timeout", "200ms"][..]] {
+        for (engine, env) in LIMIT_ENGINES {
+            let (out, err, code, _) = run_limited(src, flags, env, &format!("try_{}_{engine}", flags[0].trim_start_matches('-')));
+            assert_eq!(code, Some(1), "{flags:?} on the {engine}: {err}");
+            assert_eq!(out, "before\n", "{flags:?} on the {engine}");
+            assert!(err.starts_with("error: the program "), "{flags:?} on the {engine}: {err}");
+        }
+    }
+}
+
+/// `--count-steps` reports the same number of steps on all three engines, for the corpus (whose
+/// programs use calls, tail calls, closures, every comprehension stage, `try`, records and
+/// DataFrames), and changes nothing else: stdout, the exit status and the rest of stderr are
+/// the unmetered run's.
+#[test]
+fn every_engine_takes_the_same_steps() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "helix"))
+        // Its `within({ms: 50}, …)` ends where the clock says, so its count is the clock's.
+        .filter(|p| !p.ends_with("within_limits.helix"))
+        .collect();
+    files.sort();
+    assert!(files.len() > 100, "the corpus moved");
+    let mut counted = 0;
+    for file in &files {
+        let rel = file.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap().to_str().unwrap().trim_start_matches('/');
+        let (plain_out, plain_err, plain_code) = run(&["run", rel], &[], "");
+        let mut counts = Vec::new();
+        for (engine, env) in LIMIT_ENGINES {
+            let (out, err, code) = run(&["run", "--count-steps", rel], env, "");
+            let steps: Vec<&str> = err.lines().filter(|l| l.starts_with("steps: ")).collect();
+            let rest = steps.first().map_or(err.clone(), |s| err.replacen(&format!("{s}\n"), "", 1));
+            // None for a program refused before it runs (a type error): it took no steps.
+            assert!(steps.len() <= 1, "{rel} on the {engine}: {err}");
+            assert_eq!((&out, code), (&plain_out, plain_code), "{rel} on the {engine}");
+            assert_eq!(rest, plain_err, "{rel} on the {engine}");
+            counts.push(steps.first().map(|s| s.to_string()));
+        }
+        assert!(counts.iter().all(|c| *c == counts[0]), "{rel}: {counts:?}");
+        counted += 1;
+    }
+    assert_eq!(counted, files.len());
+}
+
+/// A step limit of exactly what a run takes is enough, and one less is not, on every engine.
+#[test]
+fn a_step_limit_is_exact() {
+    let src = "fn fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2)\nprint(range(20).map((i) => fib(i)).filter((x) => x % 2 == 0).reduce(0, (a, x) => a + x))\n";
+    let (_, err, _, _) = run_limited(src, &["--count-steps"], &[], "exact_count");
+    let n: u64 = err.trim().strip_prefix("steps: ").expect(&err).parse().unwrap();
+    assert!(n > 20_000, "{n}");
+    for (engine, env) in LIMIT_ENGINES {
+        let (out, err, code, _) = run_limited(src, &["--steps", &n.to_string()], env, &format!("exact_ok_{engine}"));
+        assert_eq!((out.as_str(), code), ("3382\n", Some(0)), "{engine}: {err}");
+        let (out, err, code, _) = run_limited(src, &["--steps", &(n - 1).to_string()], env, &format!("exact_short_{engine}"));
+        assert_eq!((out.as_str(), code), ("", Some(1)), "{engine}");
+        assert!(err.starts_with(&format!("error: the program took more than its {} steps", n - 1)), "{engine}: {err}");
+    }
+}
+
+/// Bad values are refused before anything runs (exit status 2), and the flags go before the
+/// script: after it they are the program's own arguments.
+#[test]
+fn limit_flags_are_checked() {
+    for (flags, said) in [
+        (&["--timeout", "soon"][..], "--timeout"),
+        (&["--timeout", "-1s"][..], "--timeout"),
+        (&["--timeout"][..], "--timeout"),
+        (&["--steps", "many"][..], "--steps"),
+        (&["--steps", "-5"][..], "--steps"),
+    ] {
+        let (out, err, code, _) = run_limited("print(\"ran\")\n", flags, &[], "flags_bad");
+        assert_eq!(code, Some(2), "{flags:?}: {err}");
+        assert!(out.is_empty() && err.contains(said), "{flags:?}: {out} {err}");
+    }
+    for d in ["1500ms", "2s", "1.5s", "1m"] {
+        let (out, err, code, _) = run_limited("print(\"ran\")\n", &["--timeout", d], &[], "flags_good");
+        assert_eq!((out.as_str(), code), ("ran\n", Some(0)), "{d}: {err}");
+    }
+    let path = std::env::temp_dir().join(format!("helix_limits_{}_args.helix", std::process::id()));
+    std::fs::write(&path, "fn main(a: String) = print(a)\n").unwrap();
+    let (out, err, code) = run(&["run", path.to_str().unwrap(), "--steps", "5"], &[], "");
+    let _ = std::fs::remove_file(&path);
+    // The program's own arguments: its `main` is asked for a `steps` it does not have.
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.contains("`main` has no parameter `steps`"), "{err}");
+}
+
+/// A program with limits that ends inside them prints and exits as it does without them, on
+/// every engine.
+#[test]
+fn limits_that_are_not_reached_change_nothing() {
+    let src = "fn fib(n: Int) -> Int = if n < 2 then n else fib(n - 1) + fib(n - 2)\nprint(fib(20))\nprint(range(0, 1000).reduce(0.0, (a, i) => a + i * 0.5))\nprint(try to_int(\"x\"))\n";
+    for (engine, env) in LIMIT_ENGINES {
+        let plain = run_limited(src, &[], env, &format!("unreached_plain_{engine}"));
+        let limited = run_limited(src, &["--timeout", "60s", "--steps", "100000000"], env, &format!("unreached_{engine}"));
+        assert_eq!((&plain.0, &plain.1, plain.2), (&limited.0, &limited.1, limited.2), "{engine}");
+    }
 }

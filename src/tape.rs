@@ -72,6 +72,9 @@ fn passes_through(name: &str) -> bool {
             // The tape's own controls, and the embedding host's link (`std.ui` asks for it
             // before the recording starts; it is how the app is reached, not what it reads).
             | "session_tape" | "host_link"
+            // Limits on one call (ADR 0074): the function it runs is the app's own code, whose
+            // reads the tape holds; a step limit replays exactly, a time limit as fast as it runs.
+            | "within"
     )
 }
 

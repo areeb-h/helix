@@ -491,7 +491,20 @@ pub(super) fn a_lock_file(name: &str, args: Vec<Value>, line: usize, col: usize)
         other => return Err(type_err(name, "a string path", other, line, col)),
     };
     let blocking = name == "lock_file";
-    match crate::filelock::LockHandle::acquire(path.as_str(), blocking) {
+    // A deadline or a host's stop ends the wait for the holder (ADR 0074): then the lock is
+    // asked for again and again, between polls of the limit, instead of waited for.
+    let acquired = if blocking && crate::limits::interruptible() {
+        crate::limits::wait_for(|d| match crate::filelock::LockHandle::acquire(path.as_str(), false) {
+            Ok(None) => {
+                std::thread::sleep(d.unwrap_or_default());
+                None
+            }
+            other => Some(other),
+        })?
+    } else {
+        crate::filelock::LockHandle::acquire(path.as_str(), blocking)
+    };
+    match acquired {
         Ok(Some(h)) => Ok(Value::Lock(Rc::new(h))),
         // Only `try_lock_file` can reach this: the blocking form waits instead.
         Ok(None) => Ok(Value::Missing),

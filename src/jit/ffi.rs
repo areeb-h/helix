@@ -348,7 +348,7 @@ pub unsafe fn run_nested_reduce_arrays(
         // endpoints bound the range), so the arithmetic is exact and cannot wrap.
         f(sc * i + is, ec * i + ie, init, buf.as_ptr())
     };
-    if n >= 2 && total >= crate::interp::PAR_MATH_THRESHOLD {
+    if n >= 2 && total >= crate::interp::PAR_MATH_THRESHOLD && !crate::limits::metered_here() {
         use rayon::prelude::*;
         (os..oe).into_par_iter().map(run_one).collect()
     } else {
@@ -391,7 +391,7 @@ where
     // reads and writes stay inside both; `caps` is a live slice the kernel only reads, holding the
     // capture layout the caller built for this kernel.
     let f: extern "C" fn(*const S, *mut D, i64, *const C) = unsafe { std::mem::transmute(ptr) };
-    if n >= crate::interp::PAR_MATH_THRESHOLD {
+    if n >= crate::interp::PAR_MATH_THRESHOLD && !crate::limits::metered_here() {
         use rayon::prelude::*;
         const CH: usize = 1 << 14;
         src.par_chunks(CH)
@@ -447,7 +447,7 @@ where
     // `dst[i]` and touches no other index, so the aliasing is sound (see above). `caps` is a live
     // slice the kernel only reads.
     let f: extern "C" fn(*const T, *mut T, i64, *const C) = unsafe { std::mem::transmute(ptr) };
-    if n >= crate::interp::PAR_MATH_THRESHOLD {
+    if n >= crate::interp::PAR_MATH_THRESHOLD && !crate::limits::metered_here() {
         use rayon::prelude::*;
         const CH: usize = 1 << 14;
         buf.par_chunks_mut(CH).for_each(|d| {
@@ -523,7 +523,7 @@ where
     let f: extern "C" fn(*const i64, *mut D, i64, *const C) = unsafe { std::mem::transmute(ptr) };
     const CH: usize = 1 << 14;
     let at = |j: usize| -> i64 { (start as i128 + step as i128 * j as i128) as i64 };
-    if len >= crate::interp::PAR_MATH_THRESHOLD {
+    if len >= crate::interp::PAR_MATH_THRESHOLD && !crate::limits::metered_here() {
         use rayon::prelude::*;
         dst.par_chunks_mut(CH).enumerate().for_each(|(ci, d)| {
             let base = ci * CH;
@@ -737,7 +737,7 @@ unsafe fn run_map_poison<S: Sync, D: Copy + Default + Send>(
     // monotonic flag, so OR-reducing it is order-independent. Every chunk runs even after
     // one poisons — the whole output is discarded either way, so the early exit the serial
     // form had bought nothing but a branch.
-    let poison = if n >= crate::interp::PAR_MATH_THRESHOLD {
+    let poison = if n >= crate::interp::PAR_MATH_THRESHOLD && !crate::limits::metered_here() {
         use rayon::prelude::*;
         const CH: usize = 1 << 14;
         src.par_chunks(CH)
@@ -848,7 +848,7 @@ unsafe fn run_map_range_poison<D: Copy + Default + Send>(
     // per-chunk scratch is a fresh 16K buffer (128 KB) rather than one reused across the
     // loop: workers cannot share it, and the allocation is amortized over 16K elements of
     // native work.
-    let poison = if len >= crate::interp::PAR_MATH_THRESHOLD {
+    let poison = if len >= crate::interp::PAR_MATH_THRESHOLD && !crate::limits::metered_here() {
         use rayon::prelude::*;
         dst.par_chunks_mut(CH)
             .enumerate()

@@ -188,6 +188,16 @@ pub(crate) fn not_an_array(recv: &Value, name: &str, line: usize, col: usize) ->
     .hint("`map`, `filter`, `where`, and `reduce` work on arrays.")
 }
 
+enum FoldFast<'a> {
+    Concat(&'a [Expr]),
+    Insert(&'a [Expr]),
+    /// The string fold `"{acc}…tail…"` — same admission as the
+    /// compiler's `AppendStrIntoLocal` arm: parts[0] the bare
+    /// accumulator hole with no format spec, and no later hole
+    /// mentioning the accumulator.
+    AppendStr(&'a [crate::ast::InterpPart]),
+}
+
 impl super::Interp {
     pub(super) fn eval_comprehension(
         &mut self,
@@ -378,162 +388,192 @@ impl super::Interp {
                 // The folding sandbox pays for every element up front (ADR 0050), as
                 // `eval_pattern_loop` does for the other comprehensions: this loop evaluates
                 // its body itself, so nothing below charges per step.
-                if self.fold_mode && !crate::fold::charge(items.len() as u64 + 1) {
+                if self.metered && self.fold_mode && !crate::fold::charge(items.len() as u64 + 1) {
                     return Err(crate::fold::abort_err(line, col));
                 }
-                let mut acc = self.eval(&args[0])?; // init: evaluated in the OUTER scope
-                // Bind the accumulator and element names ONCE for the whole fold, then
-                // rewrite just their `.value` each step — instead of a remove/insert plus
-                // a fresh `String` key per element (the old per-call `eval_with_two`).
-                // Correctness mirrors that helper exactly: the init above is evaluated
-                // before the binders exist; both binders are restored on *every* exit,
-                // including an error mid-fold; and `pa` (acc) is written before `pb`
-                // (element) so last-write-wins holds if a user names both binders the same.
-                let saved_a = self.env.remove(pa);
-                let saved_b = self.env.remove(pb);
-                self.env
-                    .insert(pa.to_string(), Binding { value: Value::Unit, mutable: false });
-                self.env
-                    .insert(pb.to_string(), Binding { value: Value::Unit, mutable: false });
-                // `reduce` returns the final accumulator; `scan` returns the array of every
-                // intermediate accumulator (one per element — a generalized `cumsum`).
-                let want_scan = name == "scan";
-                let mut out: Vec<Value> = if want_scan {
-                    Vec::with_capacity(items.len())
-                } else {
-                    Vec::new()
-                };
-                // THE TAKE-APPEND-STORE FAST PATH (ADR 0029, plan #1) — the VM's
-                // discipline transplanted, not a parallel invention. Recognized ONCE:
-                // the body is EXACTLY `acc.concat(e)` / `acc.insert(k, v)` on the
-                // fold's own accumulator binder — the compiler's guarded
-                // `emit_reduce_body_and_store` predicate, including `pa != pb` (with
-                // duplicate binders the name means the ELEMENT) and never for `scan`
-                // (each snapshot in `out` co-owns the accumulator, so in-place
-                // extension would corrupt history; the Rc check would decline anyway —
-                // excluding it here keeps that structural rather than incidental).
-                // Everything hard is inherited: arguments evaluate FIRST with the
-                // binding intact (`acc.concat([acc.count()])` sees the live value and
-                // merely keeps the Rc shared), validation precedes the take with the
-                // VM op's exact error texts, and the `Rc::get_mut` inside
-                // `concat_in_place`/`insert_in_place` is the aliasing oracle — shared
-                // inits, captured accumulators and self-referencing arguments all fall
-                // to the copy path with identical answers (ADR 0029: correct at the
-                // old cost, never wrong at any cost).
-                enum FoldFast<'a> {
-                    Concat(&'a [Expr]),
-                    Insert(&'a [Expr]),
-                    /// The string fold `"{acc}…tail…"` — same admission as the
-                    /// compiler's `AppendStrIntoLocal` arm: parts[0] the bare
-                    /// accumulator hole with no format spec, and no later hole
-                    /// mentioning the accumulator.
-                    AppendStr(&'a [crate::ast::InterpPart]),
-                }
-                let fold_step: Option<FoldFast> = if want_scan || pa == pb {
-                    None
-                } else if let Expr::Method { recv, name: vn, args: va, named, .. } = body
-                    && named.is_empty()
-                    && matches!(&**recv, Expr::Ident { name: n, .. } if n == pa)
-                    && matches!((vn.as_str(), va.len()), ("concat", 1) | ("insert", 2))
-                {
-                    Some(if vn == "concat" {
-                        FoldFast::Concat(va.as_slice())
-                    } else {
-                        FoldFast::Insert(va.as_slice())
-                    })
-                } else if let Expr::Interp(parts) = body
-                    && matches!(
-                        parts.first(),
-                        Some(crate::ast::InterpPart::Expr(e, None))
-                            if matches!(&**e, Expr::Ident { name: n, .. } if n == pa)
-                    )
-                    && !parts[1..].iter().any(|p| match p {
-                        crate::ast::InterpPart::Expr(e, _) => crate::jit::expr_uses_ident(e, pa),
-                        crate::ast::InterpPart::Lit(_) => false,
-                    })
-                {
-                    Some(FoldFast::AppendStr(parts.as_slice()))
-                } else {
-                    None
-                };
-                let mut err: Option<HelixError> = None;
-                // THE RECORD FOLD's take set, for the accumulator binder — the compiler's
-                // `emit_reduce_body_and_store` twin (ADR 0029, record-field amendment).
-                // Restored after the loop on every exit, with the binders.
-                let fold_heads: Rc<Vec<(String, String)>> = if pa != pb {
-                    Rc::new(
-                        crate::bytecode::take_heads_for(body, pa)
-                            .into_iter()
-                            .map(|f| (pa.to_string(), f))
-                            .collect(),
-                    )
-                } else {
-                    Rc::new(Vec::new())
-                };
-                let saved_heads = std::mem::replace(&mut self.take_heads, fold_heads);
-                // `iter_values()`, not `to_values()`: the latter boxes a packed
-                // receiver into a `Vec<Value>` up front purely to iterate it — the
-                // same ADR-0024 hazard `eval_pattern_loop` already fixed.
-                for el in items.iter_values() {
-                    self.env.get_mut(pa).unwrap().value = acc;
-                    self.env.get_mut(pb).unwrap().value = el;
-                    if let Some(step) = &fold_step {
-                        let r = match step {
-                            FoldFast::Concat(va) => self.fold_take_append(true, va, pa, line, col),
-                            FoldFast::Insert(va) => self.fold_take_append(false, va, pa, line, col),
-                            FoldFast::AppendStr(parts) => {
-                                self.fold_append_str(parts, pa, line, col)
-                            }
-                        };
-                        match r {
-                            Ok(v) => acc = v,
-                            Err(e) => {
-                                acc = Value::Unit;
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    match self.eval(body) {
-                        Ok(v) => {
-                            acc = v;
-                            if want_scan {
-                                out.push(acc.clone());
-                            }
-                        }
-                        Err(e) => {
-                            acc = Value::Unit; // moved out above; keep it initialized
-                            err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                self.take_heads = saved_heads;
-                // Restore the shadowed bindings (or clear ours) — always, even on error.
-                self.env.remove(pa);
-                if let Some(b) = saved_a {
-                    self.env.insert(pa.to_string(), b);
-                }
-                // Only touch `pb` when it is a DISTINCT name. When a user names both
-                // binders the same (`(a, a)` — explicitly legal, last-write-wins), `pa`
-                // and `pb` are one environment entry: `saved_b` was already `None`
-                // (removed by the `pa` line), and an unconditional `remove(pb)` here
-                // would delete the outer binding we JUST restored from `saved_a`,
-                // leaving the name undefined after the fold (the VM keeps it). Skip it.
-                if pb != pa {
-                    self.env.remove(pb);
-                    if let Some(b) = saved_b {
-                        self.env.insert(pb.to_string(), b);
-                    }
-                }
-                match err {
-                    Some(e) => Err(e),
-                    None if want_scan => Ok(Value::array(out)),
-                    None => Ok(acc),
-                }
+                self.fold_loop(&items, name, args, pa, pb, body, line, col)
             }
             _ => unreachable!(),
+        }
+    }
+
+    /// `reduce`/`scan` after the fold sandbox's charge: the init, the binders and the loop.
+    #[allow(clippy::too_many_arguments)] // the fold's parts, all distinct
+    #[inline(always)]
+    fn fold_loop(
+        &mut self,
+        items: &crate::value::ArrayData,
+        name: &str,
+        args: &[Expr],
+        pa: &str,
+        pb: &str,
+        body: &Expr,
+        line: usize,
+        col: usize,
+    ) -> Result<Value, HelixError> {
+        let mut acc = self.eval(&args[0])?; // init: evaluated in the OUTER scope
+        // Bind the accumulator and element names ONCE for the whole fold, then
+        // rewrite just their `.value` each step — instead of a remove/insert plus
+        // a fresh `String` key per element (the old per-call `eval_with_two`).
+        // Correctness mirrors that helper exactly: the init above is evaluated
+        // before the binders exist; both binders are restored on *every* exit,
+        // including an error mid-fold; and `pa` (acc) is written before `pb`
+        // (element) so last-write-wins holds if a user names both binders the same.
+        let saved_a = self.env.remove(pa);
+        let saved_b = self.env.remove(pb);
+        self.env
+            .insert(pa.to_string(), Binding { value: Value::Unit, mutable: false });
+        self.env
+            .insert(pb.to_string(), Binding { value: Value::Unit, mutable: false });
+        // `reduce` returns the final accumulator; `scan` returns the array of every
+        // intermediate accumulator (one per element — a generalized `cumsum`).
+        let want_scan = name == "scan";
+        let mut out: Vec<Value> = if want_scan {
+            Vec::with_capacity(items.len())
+        } else {
+            Vec::new()
+        };
+        // THE TAKE-APPEND-STORE FAST PATH (ADR 0029, plan #1) — the VM's
+        // discipline transplanted, not a parallel invention. Recognized ONCE:
+        // the body is EXACTLY `acc.concat(e)` / `acc.insert(k, v)` on the
+        // fold's own accumulator binder — the compiler's guarded
+        // `emit_reduce_body_and_store` predicate, including `pa != pb` (with
+        // duplicate binders the name means the ELEMENT) and never for `scan`
+        // (each snapshot in `out` co-owns the accumulator, so in-place
+        // extension would corrupt history; the Rc check would decline anyway —
+        // excluding it here keeps that structural rather than incidental).
+        // Everything hard is inherited: arguments evaluate FIRST with the
+        // binding intact (`acc.concat([acc.count()])` sees the live value and
+        // merely keeps the Rc shared), validation precedes the take with the
+        // VM op's exact error texts, and the `Rc::get_mut` inside
+        // `concat_in_place`/`insert_in_place` is the aliasing oracle — shared
+        // inits, captured accumulators and self-referencing arguments all fall
+        // to the copy path with identical answers (ADR 0029: correct at the
+        // old cost, never wrong at any cost).
+        let fold_step: Option<FoldFast> = if want_scan || pa == pb {
+            None
+        } else if let Expr::Method { recv, name: vn, args: va, named, .. } = body
+            && named.is_empty()
+            && matches!(&**recv, Expr::Ident { name: n, .. } if n == pa)
+            && matches!((vn.as_str(), va.len()), ("concat", 1) | ("insert", 2))
+        {
+            Some(if vn == "concat" {
+                FoldFast::Concat(va.as_slice())
+            } else {
+                FoldFast::Insert(va.as_slice())
+            })
+        } else if let Expr::Interp(parts) = body
+            && matches!(
+                parts.first(),
+                Some(crate::ast::InterpPart::Expr(e, None))
+                    if matches!(&**e, Expr::Ident { name: n, .. } if n == pa)
+            )
+            && !parts[1..].iter().any(|p| match p {
+                crate::ast::InterpPart::Expr(e, _) => crate::jit::expr_uses_ident(e, pa),
+                crate::ast::InterpPart::Lit(_) => false,
+            })
+        {
+            Some(FoldFast::AppendStr(parts.as_slice()))
+        } else {
+            None
+        };
+        let mut err: Option<HelixError> = None;
+        // THE RECORD FOLD's take set, for the accumulator binder — the compiler's
+        // `emit_reduce_body_and_store` twin (ADR 0029, record-field amendment).
+        // Restored after the loop on every exit, with the binders.
+        let fold_heads: Rc<Vec<(String, String)>> = if pa != pb {
+            Rc::new(
+                crate::bytecode::take_heads_for(body, pa)
+                    .into_iter()
+                    .map(|f| (pa.to_string(), f))
+                    .collect(),
+            )
+        } else {
+            Rc::new(Vec::new())
+        };
+        let saved_heads = std::mem::replace(&mut self.take_heads, fold_heads);
+        // Chunks of `look_every() + 1` elements, with a look before each but the first (ADR
+        // 0074): at the wire every 4096, or at the budget, which takes the element's step,
+        // before every one. Inside a chunk the loop is the one that runs without limits.
+        let chunk = self.look_every() + 1;
+        let len = items.len();
+        let mut from = 0;
+        'all: while from < len {
+            if (from != 0 || chunk == 1)
+                && let Err(e) = self.look(line, col)
+            {
+                acc = Value::Unit;
+                err = Some(e);
+                break;
+            }
+            let to = len.min(from + chunk);
+            // `iter_values()`'s way, not `to_values()`: the latter boxes a packed
+            // receiver into a `Vec<Value>` up front purely to iterate it — the
+            // same ADR-0024 hazard `eval_pattern_loop` already fixed.
+            for el in (from..to).map(|i| items.get(i)) {
+                self.env.get_mut(pa).unwrap().value = acc;
+                self.env.get_mut(pb).unwrap().value = el;
+                if let Some(step) = &fold_step {
+                    let r = match step {
+                        FoldFast::Concat(va) => self.fold_take_append(true, va, pa, line, col),
+                        FoldFast::Insert(va) => self.fold_take_append(false, va, pa, line, col),
+                        FoldFast::AppendStr(parts) => {
+                            self.fold_append_str(parts, pa, line, col)
+                        }
+                    };
+                    match r {
+                        Ok(v) => acc = v,
+                        Err(e) => {
+                            acc = Value::Unit;
+                            err = Some(e);
+                            break 'all;
+                        }
+                    }
+                    continue;
+                }
+                match self.eval(body) {
+                    Ok(v) => {
+                        acc = v;
+                        if want_scan {
+                            out.push(acc.clone());
+                        }
+                    }
+                    Err(e) => {
+                        acc = Value::Unit; // moved out above; keep it initialized
+                        err = Some(e);
+                        break 'all;
+                    }
+                }
+            }
+            from = to;
+        }
+        self.take_heads = saved_heads;
+        // Restore the shadowed bindings (or clear ours) — always, even on error.
+        self.env.remove(pa);
+        if let Some(b) = saved_a {
+            self.env.insert(pa.to_string(), b);
+        }
+        // Only touch `pb` when it is a DISTINCT name. When a user names both
+        // binders the same (`(a, a)` — explicitly legal, last-write-wins), `pa`
+        // and `pb` are one environment entry: `saved_b` was already `None`
+        // (removed by the `pa` line), and an unconditional `remove(pb)` here
+        // would delete the outer binding we JUST restored from `saved_a`,
+        // leaving the name undefined after the fold (the VM keeps it). Skip it.
+        if pb != pa {
+            self.env.remove(pb);
+            if let Some(b) = saved_b {
+                self.env.insert(pb.to_string(), b);
+            }
+        }
+        // A stage too short to reach a chunk's end looks at the wire as it ends, so nested short
+        // stages are seen too (ADR 0074).
+        if err.is_none() && self.budget.is_none() {
+            err = self.wire_check(line, col).err();
+        }
+        match err {
+            Some(e) => Err(e),
+            None if want_scan => Ok(Value::array(out)),
+            None => Ok(acc),
         }
     }
 
@@ -733,62 +773,93 @@ impl super::Interp {
         body: &Expr,
         line: usize,
         col: usize,
+        visit: F,
+    ) -> Result<Option<Value>, HelixError>
+    where
+        F: FnMut(&Value, Value) -> Result<Option<Value>, HelixError>,
+    {
+        // The folding sandbox pays for every element up front (ADR 0050); a budget takes a
+        // step per element (ADR 0074), in the loop's looks.
+        if self.metered && self.fold_mode && !crate::fold::charge(items.len() as u64 + 1) {
+            return Err(crate::fold::abort_err(line, col));
+        }
+        self.pattern_loop(names, items, body, line, col, visit)
+    }
+
+    /// [`Self::eval_pattern_loop`]'s loop.
+    #[inline(always)]
+    fn pattern_loop<F>(
+        &mut self,
+        names: &[String],
+        items: &crate::value::ArrayData,
+        body: &Expr,
+        line: usize,
+        col: usize,
         mut visit: F,
     ) -> Result<Option<Value>, HelixError>
     where
         F: FnMut(&Value, Value) -> Result<Option<Value>, HelixError>,
     {
-        // The folding sandbox pays for every element up front (ADR 0050).
-        if self.fold_mode && !crate::fold::charge(items.len() as u64 + 1) {
-            return Err(crate::fold::abort_err(line, col));
-        }
         let saved: Vec<Option<Binding>> = names.iter().map(|n| self.env.remove(n)).collect();
         for n in names.iter() {
             self.env
                 .insert(n.to_string(), Binding { value: Value::Unit, mutable: false });
         }
         let mut outcome: Result<Option<Value>, HelixError> = Ok(None);
-        // `iter_values()`, NOT `to_values()`. On a packed array the latter expands every
-        // element into a boxed `Value` up front purely to iterate it: for a 100M-element
-        // `Int` array that is a 1.6 GB `Vec` allocated before the first element is even
-        // examined, and `handle_alloc_error` ABORTS the process when it cannot be had —
-        // the tree-walker's half of the ADR 0024 violation, and the reason a guard on the
-        // comprehension's *output* could never fix the walker. Iterating boxes one element
-        // at a time and allocates nothing.
-        for el in items.iter_values() {
-            // Rewrite the binder value(s) for this element: a single binder takes it
-            // directly; several destructure it (identical to the old per-element path).
-            let bind_err = if names.len() == 1 {
-                self.env.get_mut(&names[0]).unwrap().value = el.clone();
-                None
-            } else {
-                match pattern_parts(&el, names.len(), line, col) {
-                    Ok(parts) => {
-                        for (n, v) in names.iter().zip(parts) {
-                            self.env.get_mut(n).unwrap().value = v;
-                        }
-                        None
-                    }
-                    Err(e) => Some(e),
-                }
-            };
-            if let Some(e) = bind_err {
+        // Chunks of `look_every() + 1` elements, with a look before each but the first (ADR
+        // 0074): at the wire every 4096, or at the budget, which takes the element's step,
+        // before every one. Inside a chunk the loop is the one that runs without limits.
+        let chunk = self.look_every() + 1;
+        let len = items.len();
+        let mut from = 0;
+        'all: while from < len {
+            if (from != 0 || chunk == 1)
+                && let Err(e) = self.look(line, col)
+            {
                 outcome = Err(e);
                 break;
             }
-            match self.eval(body) {
-                Ok(v) => match visit(&el, v) {
-                    Ok(None) => {}
-                    other => {
-                        outcome = other;
-                        break;
+            let to = len.min(from + chunk);
+            // One element at a time, as `iter_values()` gives them, NOT `to_values()`: on
+            // a packed array that expands every element into a boxed `Value` up front (a
+            // 1.6 GB `Vec` for 100M `Int`s, and `handle_alloc_error` ABORTS when it cannot
+            // be had: the walker's half of the ADR 0024 violation).
+            for el in (from..to).map(|i| items.get(i)) {
+                // Rewrite the binder value(s) for this element: a single binder takes it
+                // directly; several destructure it (identical to the old per-element path).
+                let bind_err = if names.len() == 1 {
+                    self.env.get_mut(&names[0]).unwrap().value = el.clone();
+                    None
+                } else {
+                    match pattern_parts(&el, names.len(), line, col) {
+                        Ok(parts) => {
+                            for (n, v) in names.iter().zip(parts) {
+                                self.env.get_mut(n).unwrap().value = v;
+                            }
+                            None
+                        }
+                        Err(e) => Some(e),
                     }
-                },
-                Err(e) => {
+                };
+                if let Some(e) = bind_err {
                     outcome = Err(e);
-                    break;
+                    break 'all;
+                }
+                match self.eval(body) {
+                    Ok(v) => match visit(&el, v) {
+                        Ok(None) => {}
+                        other => {
+                            outcome = other;
+                            break 'all;
+                        }
+                    },
+                    Err(e) => {
+                        outcome = Err(e);
+                        break 'all;
+                    }
                 }
             }
+            from = to;
         }
         // Restore each shadowed binding (or clear ours), even on early exit / error.
         for (n, b) in names.iter().zip(saved) {
@@ -796,6 +867,10 @@ impl super::Interp {
             if let Some(b) = b {
                 self.env.insert(n.to_string(), b);
             }
+        }
+        // A stage too short to reach a chunk's end looks at the wire as it ends (ADR 0074).
+        if outcome.is_ok() && self.budget.is_none() {
+            self.wire_check(line, col)?;
         }
         outcome
     }

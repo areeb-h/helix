@@ -580,10 +580,15 @@ harmless otherwise). *Step 4:* marks what `helix::embed` must still change.
 | `src/interp/builtins/mod.rs:14` | `ASSERTIONS_RUN` | per-run | a process-wide counter that only `helix test` reads, resetting it per file | an embedded app's assertions add to it and nothing reads it |
 | `src/interp/builtins/output.rs:20,22` | `CAPTURING`, `CAPTURE` | per-run | armed only by `helix test` | off in every other run, embedded included |
 | `src/interp/builtins/output.rs:583` | `START` | per-run | the origin of `clock_monotonic()`, once per process | its values only mean differences; a later run's are larger, which no program can tell from a long-running one |
-| `src/interp/builtins/output.rs:190` | `stdin@a_read_int` | environment | `read_int()` reads the process's stdin, on the command line | *Step 4, done:* in an embedded runtime it is an error and reads nothing (the process's stdin is its host's; an app's input is its events) |
+| `src/limits.rs:1056,1059,1071` | `LINES`, `stdin@stdin_line` | environment | `read_int()` reads the process's stdin, on the command line (`stdin_line`); a reader thread (`helix-stdin`), started by the first read a limit could interrupt, then reads every later line in order, so a read a stop or a deadline ends leaves its line to the next read | *Step 4, done:* in an embedded runtime `read_int` is an error and reads nothing (the process's stdin is its host's; an app's input is its events), so `LINES` is never made there |
+| `src/limits.rs:768` | `HERE` | per-run | per thread: what the next run is asked for (`--steps`, `--timeout`, an embedding's stop), the running step budget and the runtime's armed trip wire, installed by `run_program_then` for the run and restored after; and the thread's worker for long library calls (`off_thread`), kept from the first such call until the thread ends | ADR 0074: the only state of interruption and budgets outside the engines. The wire itself is per runtime (`App` holds it, an `Arc`); `--timeout`'s watchdog thread (`helix-deadline`) is the command line's only, never started embedded |
+| `src/limits.rs:750` | `catch_unwind@start` | policy | a library call on the runtime thread's worker (`off_thread`, `Worker::start`): its panic is carried back and resumed on the runtime's thread, as if the call had run there, and the worker lives on for the next | ADR 0074, ADR 0024 |
+| `src/limits.rs:1172` | `catch_unwind@helix_jit_poll` | policy | the JIT's poll helper, called from native code: a panic must not unwind across `extern "C"`, so it stops the native code instead | ADR 0074, ADR 0024 |
 | `src/python.rs:227` | `GLOBALS` | per-run | the embedded CPython's `__main__` dictionary (`python` feature) | shared by every run in a process, as CPython is. *Step 4, done:* a `python` build runs one embedded app in a process's life (`launch::Refused::PythonOnce`, `RAN`); the `mobile` build has no `python` |
 | `src/pg/connect.rs:141` | `libc::setsockopt` | per-run | per socket: keep-alive on one connection | not process state |
-| `src/pg/stream.rs:404` | `libc::poll` | per-run | per descriptor | not process state |<!-- process-state:end -->
+| `src/pg/stream.rs:404` | `libc::poll` | per-run | per descriptor | not process state |
+| `src/http/wait.rs:140–184` | `use rustix::io`, `rustix::io::ioctl_fionbio`, `rustix::io::fcntl_setfd`, `rustix::io::FdFlags`, `rustix::io::FdFlags::CLOEXEC` | per-run | per socket: an HTTP connection is opened without blocking and then made blocking again, and (on Apple platforms, which cannot ask for it as the socket is made) closed on exec; `Errno` is the connect's answer | ADR 0074: not process state |
+| `src/subprocess.rs:221` | `rustix::io::Errno`, `rustix::io::Errno::INTR` | per-run | the answer of a `poll` on one child's pipes | ADR 0074: not process state |<!-- process-state:end -->
 
 **By category**, 209 sites under 156 names in 73 rows: **immutable** 39 sites (15 rows),
 **policy** 60 (18; 45 of them the rayon-pool uses), **per-run** 41 (16), **environment** 69
@@ -612,7 +617,16 @@ marked *Step 4* now say what was done.
   live as long as the process; neither runs in an embedded runtime (see `RERUN` and
   `ENV_GENERATION` above). *Step 4, done:* `listen` is refused there and `--watch` is the
   command line's, so the runtime's own thread is the only one an embedded app starts, and
-  `stop` joins it.
+  `stop` joins it. *ADR 0074:* with one exception, so that `stop` is not kept waiting by a
+  builtin: a matrix product, determinant, inverse or solve above 2²⁸ multiply-adds (`heavy`)
+  runs in faer on a worker thread (`helix-blocking`) while the runtime's thread watches the
+  trip wire. The worker is the runtime thread's, kept in `HERE` between calls, and ends when
+  that thread does. A stop abandons the call: the worker holds only its own inputs (`Send`, no
+  Helix value or state), finishes it by itself (its arguments' size, under ADR 0024's caps),
+  drops its answer and ends; the next call starts another. `stop` joins the runtime's thread,
+  not these. Requests, stream reads and child
+  processes are waited on by the runtime's own thread, in slices (`src/http/wait.rs`), and
+  `primes` and `lll` look at the wire as they go: none starts a thread.
 - *Dependencies' own reads,* outside Helix's code: ureq 3 reads `ALL_PROXY`/`HTTPS_PROXY`/
   `HTTP_PROXY`/`NO_PROXY` while building its default config, and Helix's every agent then sets
   `proxy(None)` (src/http.rs, src/net.rs), so the read decides nothing; rayon reads

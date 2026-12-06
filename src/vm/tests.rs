@@ -478,6 +478,8 @@
             &prog.search_kernels,
             &prog.fused_kernels,
             &prog.scan_loops,
+            None,
+            None,
         );
         match exec(&prog, jit.as_ref()) {
             Ok(mut s) => Ok(format!("{}", s.pop().unwrap_or(Value::Unit))),
@@ -3246,6 +3248,8 @@
             &prog.search_kernels,
             &prog.fused_kernels,
             &prog.scan_loops,
+            None,
+            None,
         );
         match exec(&prog, jit.as_ref()) {
             Ok(_) => None,
@@ -4663,6 +4667,8 @@
                 &prog.search_kernels,
                 &prog.fused_kernels,
                 &prog.scan_loops,
+                None,
+                None,
             );
             // `map_kernels` is non-empty for both spellings; what differs is whether a MIXED
             // kernel was emitted for index 0.
@@ -4723,6 +4729,8 @@
                 &prog.search_kernels,
                 &prog.fused_kernels,
                 &prog.scan_loops,
+                None,
+                None,
             );
             assert!(!prog.map_kernels.is_empty(), "no map kernel requested: {src}");
             jit.as_ref()
@@ -4773,6 +4781,8 @@
             &prog.search_kernels,
             &prog.fused_kernels,
             &prog.scan_loops,
+            None,
+            None,
         );
         assert!(exec(&prog, jit.as_ref()).is_ok());
         for src in ["fn f(x) = 10.0 / x\nf(0.0)", "fn f(x) = 10.0 / x\nf(-0.0)", "fn f(x) = 0.0 / x\nf(0.0)"] {
@@ -4792,7 +4802,7 @@
         let toks = lexer::lex("fn boom(n) = 1 + boom(n + 1)\nboom(0)").unwrap();
         let ast = parser::parse(toks).unwrap();
         let prog = bytecode::compile_with_types(&ast, None).unwrap();
-        let err = run(&prog, None).unwrap_err();
+        let err = run(&prog, None, None).unwrap_err();
         assert!(err.message.contains("maximum recursion depth"));
     }
 
@@ -4814,6 +4824,8 @@
             &prog.search_kernels,
             &prog.fused_kernels,
             &prog.scan_loops,
+            None,
+            None,
         );
         exec(&prog, jit.as_ref()).unwrap().pop().unwrap_or(Value::Unit)
     }
@@ -8591,6 +8603,8 @@ fn dd(i: Int, d: Int, acc: Float) = if i >= 1 then acc else dd(i + 1, d, acc + t
                 &prog.search_kernels,
                 &prog.fused_kernels,
                 &prog.scan_loops,
+                None,
+                None,
             )
         } else {
             None

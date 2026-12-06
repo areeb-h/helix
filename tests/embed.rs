@@ -881,3 +881,173 @@ fn a_change_of_theme_alone_reaches_the_host() {
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "no frame for the round that changed nothing");
     assert_eq!(app.stop(), Exit::Stopped);
 }
+
+// --- Interruption and budgets (ADR 0074). ------------------------------------------------------
+
+/// An app whose `update` never returns, in the three ways a program runs forever: a tail loop
+/// (which the JIT compiles to native code where the build has one), a recursion that is not a
+/// loop, and a comprehension over a range it does not finish. `inc` is an ordinary event, to
+/// show the app goes on.
+const SPINNER: &str = r#"import std.ui
+
+fn spin(n: Int) -> Int = spin(n + 1)
+# A record argument keeps the calls from being memoised: every one of them runs.
+fn tree(n: Int, c) = if n < 2 then n else tree(n - 1, c) + tree(n - 2, c)
+
+fn update(m, e) = match e.msg {
+  "inc" => {...m, n: m.n + 1},
+  "spin" => {...m, n: spin(0)},
+  "tree" => {...m, n: tree(200, {k: 1})},
+  "walk" => {...m, n: range(0, 1000000).reduce(0, (a, i) => a + range(0, 1000000).reduce(0, (b, j) => b + j % 7))},
+  _ => m,
+}
+
+fn view(m) = ui.column([ui.heading("Spinner"), ui.text("n = {m.n}")])
+
+fn main() = ui.app({title: "Spinner", init: {n: 0}, update: update, view: view})
+"#;
+
+/// The ADR's exit criterion: an embedded host stops an app in the middle of an `update` that
+/// never ends. `stop` returns `Exit::Stopped`, promptly, for each way of running forever.
+#[test]
+fn stop_ends_an_update_that_never_returns() {
+    let _one = one_at_a_time();
+    for msg in ["spin", "tree", "walk"] {
+        let (on_frame, rx) = frames_into();
+        let app = App::start(Config::new(Program::source("spinner.helix", SPINNER), on_frame)).expect("the app starts");
+        next_frame(&rx, "the first screen");
+        app.send(Event::from_json(&format!(r#"{{"msg":"{msg}","value":null,"mods":""}}"#)).unwrap()).unwrap();
+        // Let `update` get well into its loop.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(app.is_running(), "{msg}: the app ended by itself");
+        let asked = std::time::Instant::now();
+        assert_eq!(app.stop(), Exit::Stopped, "{msg}");
+        let took = asked.elapsed();
+        assert!(took < Duration::from_secs(2), "{msg}: `stop` took {took:?}");
+        // No frame follows a stop: the update never finished.
+        assert!(rx.try_iter().next().is_none(), "{msg}: a frame after the stop");
+    }
+}
+
+/// `stop` also ends an app asleep in a `sleep` inside `update`, without waiting it out.
+#[test]
+fn stop_wakes_an_update_asleep() {
+    let _one = one_at_a_time();
+    let text = SPINNER.replace(r#""inc" => {...m, n: m.n + 1},"#, "\"inc\" => {...m, n: m.n + 1},\n  \"nap\" => do {\n    s = sleep(600000)\n    {...m, n: 1}\n  },");
+    let (on_frame, rx) = frames_into();
+    let app = App::start(Config::new(Program::source("napper.helix", text), on_frame)).expect("the app starts");
+    next_frame(&rx, "the first screen");
+    app.send(Event::from_json(r#"{"msg":"nap","value":null,"mods":""}"#).unwrap()).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let asked = std::time::Instant::now();
+    assert_eq!(app.stop(), Exit::Stopped);
+    assert!(asked.elapsed() < Duration::from_secs(2), "`stop` waited for the sleep: {:?}", asked.elapsed());
+}
+
+/// The app for [`an_embedded_apps_requests_start_no_thread_and_stop_ends_their_wait`]: `go`
+/// fetches, then reads a stream line by line; `hang` asks a server that never answers.
+const FETCHER: &str = r#"import std.ui
+
+fn update(m, e) = match e.msg {
+  "go" => do {
+    r = http_get("http://{m.at}/get")
+    s = http_stream({method: "GET", url: "http://{m.at}/stream"})
+    a = s.next()
+    b = s.next()
+    {...m, got: "{r.body} {a} {b}"}
+  },
+  "hang" => {...m, got: http_get("http://{m.at}/hang").body},
+  _ => m,
+}
+
+fn view(m) = ui.column([ui.text("got: {m.got}")])
+
+fn main() = ui.app({title: "Fetcher", init: {at: "ADDRESS", got: ""}, update: update, view: view})
+"#;
+
+/// The threads of this process now (Linux).
+fn threads() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find_map(|l| l.strip_prefix("Threads:")).and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+}
+
+/// ADR 0074: an embedded app's wire is always armed, and still its requests and its stream reads
+/// start no thread: the app's own thread waits on the socket, in slices, looking at the wire
+/// between them. The server counts this process's threads while the app waits on each answer.
+/// And a host's `stop` ends a wait for an answer that never comes, promptly.
+///
+/// The network grant is the process's (one authority per process), so this runs in a process of
+/// its own: the test runs itself again.
+#[cfg(all(target_os = "linux", feature = "http"))]
+#[test]
+fn an_embedded_apps_requests_start_no_thread_and_stop_ends_their_wait() {
+    const NAME: &str = "an_embedded_apps_requests_start_no_thread_and_stop_ends_their_wait";
+    if std::env::var_os("HELIX_EMBED_NET_CHILD").is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env("HELIX_EMBED_NET_CHILD", "1")
+            .output()
+            .expect("run the test in a process of its own");
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("net child: ok"), "the child did not run the test\n{stdout}\n{stderr}");
+        return;
+    }
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = channel::<(&'static str, usize)>();
+    let server = std::thread::spawn(move || {
+        let mut hung = Vec::new();
+        for _ in 0..3 {
+            let (s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut first = String::new();
+            r.read_line(&mut first).unwrap();
+            let mut l = String::new();
+            while r.read_line(&mut l).unwrap() > 0 && l != "\r\n" {
+                l.clear();
+            }
+            let mut s = s;
+            // The app is waiting for the answer now.
+            std::thread::sleep(Duration::from_millis(100));
+            if first.starts_with("GET /get ") {
+                seen_tx.send(("get", threads())).unwrap();
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+            } else if first.starts_with("GET /stream ") {
+                s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\none\n").unwrap();
+                s.flush().unwrap();
+                // The app has read the first line and waits for the second.
+                std::thread::sleep(Duration::from_millis(100));
+                seen_tx.send(("next", threads())).unwrap();
+                s.write_all(b"two\n").unwrap();
+            } else {
+                // `/hang`: never answered.
+                seen_tx.send(("hang", threads())).unwrap();
+                hung.push(s);
+            }
+        }
+        hung
+    });
+    let (on_frame, rx) = frames_into();
+    let text = FETCHER.replace("ADDRESS", &at.to_string());
+    let app = App::start(Config { authority: Grants::none().network(), ..Config::new(Program::source("fetcher.helix", text), on_frame) })
+        .expect("the app starts");
+    next_frame(&rx, "the first screen");
+    let idle = threads();
+    app.send(Event::from_json(r#"{"msg":"go","value":null,"mods":""}"#).unwrap()).unwrap();
+    let frame = next_frame(&rx, "the answers");
+    assert!(frame.contains("got: ok one two"), "{frame}");
+    for _ in 0..2 {
+        let (what, n) = seen_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(n, idle, "a thread was started while the app waited on `{what}`");
+    }
+    app.send(Event::from_json(r#"{"msg":"hang","value":null,"mods":""}"#).unwrap()).unwrap();
+    let (_, n) = seen_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(n, idle, "a thread was started while the app waited on `hang`");
+    let asked = std::time::Instant::now();
+    assert_eq!(app.stop(), Exit::Stopped);
+    assert!(asked.elapsed() < Duration::from_secs(2), "`stop` waited for the answer: {:?}", asked.elapsed());
+    drop(server.join().unwrap());
+    println!("net child: ok");
+}

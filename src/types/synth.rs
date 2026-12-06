@@ -395,6 +395,17 @@ impl super::Checker {
         {
             return Err(crate::parser::for_needs_iterable(kind, line, col));
         }
+        // `within` runs its function under a scope of limits (ADR 0074) and is called only as
+        // itself: as a method it would be the builtin reached by the fallback, which both
+        // engines refuse at run time. Said here where the receiver is known not to hold a
+        // function of that name.
+        if free == "within"
+            && !self.env.contains_key("within")
+            && !matches!(&rt, Type::Unknown | Type::AnyRecord | Type::Never)
+            && !matches!(&rt, Type::Record(fs) if fs.iter().any(|(k, _)| k == "within"))
+        {
+            return Err(crate::limits::within_not_method(line, col));
+        }
         // `.is_missing()` is universal — and takes no arguments (matching the
         // runtime), so the checker agrees rather than waving the arity through.
         if name == "is_missing" {

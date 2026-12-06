@@ -270,7 +270,12 @@ pub(super) fn a_primes(name: &str, args: Vec<Value>, line: usize, col: usize) ->
             )
             .hint("the sieve buffer grows with n; sieve in segments for larger bounds."));
         }
-        Ok(Value::int_array(sieve_primes(n)))
+        // One Int asks for n marks: the sieve looks at the limits as it goes (ADR 0074).
+        let looks = crate::limits::Looks::new(n.max(0) as u128 * 3);
+        match sieve_primes(n, &looks) {
+            Some(found) => Ok(Value::int_array(found)),
+            None => Err(crate::limits::or_limit(HelixError::new("`primes` was stopped", line, col))),
+        }
     
 }
 
@@ -368,8 +373,10 @@ pub(super) fn a_lll(args: Vec<Value>, line: usize, col: usize) -> Result<Value, 
                 .ok_or_else(|| type_err("lll", "a numeric delta", &args[1], line, col))?,
             None => 0.75,
         };
-        let reduced =
-            crate::lattice::lll(basis, delta).map_err(|e| HelixError::new(e, line, col))?;
+        // Many rounds on a small basis: they look at the limits as they go (ADR 0074).
+        let looks = crate::limits::Looks::new(lll_work(basis.len(), basis.first().map_or(0, |r| r.len())));
+        let reduced = crate::lattice::lll(basis, delta, &|| looks.go())
+            .map_err(|e| crate::limits::or_limit(HelixError::new(e, line, col)))?;
         let out: Vec<Value> = reduced.into_iter().map(Value::float_array).collect();
         Ok(Value::array(out))
     
@@ -421,8 +428,9 @@ pub(super) fn a_lll_exact(args: Vec<Value>, line: usize, col: usize) -> Result<V
                 .ok_or_else(|| type_err("lll_exact", "a numeric delta", &args[1], line, col))?,
             None => 0.75,
         };
-        let reduced = crate::lattice::lll_exact(basis, delta)
-            .map_err(|e| HelixError::new(e, line, col))?;
+        let looks = crate::limits::Looks::new(lll_work(basis.len(), basis.first().map_or(0, |r| r.len())));
+        let reduced = crate::lattice::lll_exact(basis, delta, &|| looks.go())
+            .map_err(|e| crate::limits::or_limit(HelixError::new(e, line, col)))?;
         use num_traits::ToPrimitive;
         let mut out: Vec<Value> = Vec::with_capacity(reduced.len());
         for row in reduced {
@@ -566,4 +574,12 @@ pub(super) fn a_clamp(name: &str, args: Vec<Value>, line: usize, col: usize) -> 
             args[0].clone()
         })
     
+}
+
+/// What `lll` may cost, for [`crate::limits::Looks`]: its rounds grow with the basis' size, and
+/// each is a Gram-Schmidt pass of n²·d. A generous n⁴·d (the rounds are not bounded by the
+/// size alone, so any basis past a few rows counts as large).
+fn lll_work(n: usize, d: usize) -> u128 {
+    let n = n as u128;
+    n * n * n * n * (d as u128).max(1) * 64
 }

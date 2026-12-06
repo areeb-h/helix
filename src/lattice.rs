@@ -26,12 +26,16 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 /// `mu[i][j]` (for `j < i`) is the GS coefficient and `bnorm[i] = |b*ᵢ|²`. A zero
 /// `bnorm[j]` (a linearly dependent row) yields a zero coefficient rather than a
 /// division by zero; callers reject rank-deficient input up front.
-fn gram_schmidt(b: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<f64>) {
+fn gram_schmidt(b: &[Vec<f64>], go: &dyn Fn() -> bool) -> Option<(Vec<Vec<f64>>, Vec<f64>)> {
     let n = b.len();
     let mut bstar: Vec<Vec<f64>> = Vec::with_capacity(n);
     let mut mu = vec![vec![0.0_f64; n]; n];
     let mut bnorm = vec![0.0_f64; n];
     for i in 0..n {
+        // A stop or a deadline (ADR 0074), each row: a row is i·d of the n²·d.
+        if !go() {
+            return None;
+        }
         let mut row = b[i].clone();
         for j in 0..i {
             let c = if bnorm[j] > 0.0 { dot(&b[i], &bstar[j]) / bnorm[j] } else { 0.0 };
@@ -43,7 +47,7 @@ fn gram_schmidt(b: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<f64>) {
         bnorm[i] = dot(&row, &row);
         bstar.push(row);
     }
-    (mu, bnorm)
+    Some((mu, bnorm))
 }
 
 /// Size-reduce row `k` against row `l` (`l < k`), updating `mu[k][*]`. Size reduction
@@ -68,7 +72,7 @@ fn reduce(k: usize, l: usize, b: &mut [Vec<f64>], mu: &mut [Vec<f64>]) {
 /// larger ⇒ more reduced but slower). Returns the reduced basis (the *same lattice*
 /// — a unimodular transform — with short, nearly-orthogonal vectors), or a message
 /// for a malformed, oversized, or rank-deficient basis.
-pub fn lll(mut b: Vec<Vec<f64>>, delta: f64) -> Result<Vec<Vec<f64>>, String> {
+pub fn lll(mut b: Vec<Vec<f64>>, delta: f64, go: &dyn Fn() -> bool) -> Result<Vec<Vec<f64>>, String> {
     let n = b.len();
     if n == 0 {
         return Err("`lll` needs at least one basis vector".to_string());
@@ -92,7 +96,9 @@ pub fn lll(mut b: Vec<Vec<f64>>, delta: f64) -> Result<Vec<Vec<f64>>, String> {
         return Err("`lll` basis entries must be finite numbers".to_string());
     }
 
-    let (mut mu, mut bnorm) = gram_schmidt(&b);
+    let Some((mut mu, mut bnorm)) = gram_schmidt(&b, go) else {
+        return Err("`lll` was stopped".to_string());
+    };
     // Rank check: a GS norm negligible relative to the basis scale means the rows
     // are linearly dependent — LLL is undefined, so reject it clearly.
     // Rank check relative to *each row's own* norm: a GS residual negligible
@@ -118,6 +124,10 @@ pub fn lll(mut b: Vec<Vec<f64>>, delta: f64) -> Result<Vec<Vec<f64>>, String> {
         if iters > max_iters {
             return Err("`lll` did not converge (numerically unstable basis?)".to_string());
         }
+        // A stop or a deadline (ADR 0074): the caller raises the limit's error.
+        if !go() {
+            return Err("`lll` was stopped".to_string());
+        }
         reduce(k, k - 1, &mut b, &mut mu);
         if bnorm[k] >= (delta - mu[k][k - 1] * mu[k][k - 1]) * bnorm[k - 1] {
             for l in (0..k - 1).rev() {
@@ -126,7 +136,9 @@ pub fn lll(mut b: Vec<Vec<f64>>, delta: f64) -> Result<Vec<Vec<f64>>, String> {
             k += 1;
         } else {
             b.swap(k, k - 1);
-            let (nmu, nbnorm) = gram_schmidt(&b);
+            let Some((nmu, nbnorm)) = gram_schmidt(&b, go) else {
+                return Err("`lll` was stopped".to_string());
+            };
             mu = nmu;
             bnorm = nbnorm;
             k = (k - 1).max(1);
@@ -162,12 +174,15 @@ fn dot_rat(a: &[BigRational], b: &[BigRational]) -> BigRational {
 /// Exact Gram–Schmidt of integer rows: `mu[i][j]` (`j < i`) is the rational GS
 /// coefficient and `bnorm[i] = |b*ᵢ|²` is the exact squared GS norm (zero exactly
 /// iff row `i` lies in the span of the earlier rows).
-fn gram_schmidt_exact(b: &[Vec<BigInt>]) -> (Vec<Vec<BigRational>>, Vec<BigRational>) {
+fn gram_schmidt_exact(b: &[Vec<BigInt>], go: &dyn Fn() -> bool) -> Option<(Vec<Vec<BigRational>>, Vec<BigRational>)> {
     let n = b.len();
     let mut bstar: Vec<Vec<BigRational>> = Vec::with_capacity(n);
     let mut mu = vec![vec![BigRational::zero(); n]; n];
     let mut bnorm = vec![BigRational::zero(); n];
     for i in 0..n {
+        if !go() {
+            return None;
+        }
         let bi: Vec<BigRational> = b[i].iter().map(|x| BigRational::from(x.clone())).collect();
         let mut row = bi.clone();
         for j in 0..i {
@@ -184,7 +199,7 @@ fn gram_schmidt_exact(b: &[Vec<BigInt>]) -> (Vec<Vec<BigRational>>, Vec<BigRatio
         bnorm[i] = dot_rat(&row, &row);
         bstar.push(row);
     }
-    (mu, bnorm)
+    Some((mu, bnorm))
 }
 
 /// Exact size reduction of row `k` against row `l` (`l < k`): subtract the nearest
@@ -228,7 +243,7 @@ fn rational_from_f64(x: f64) -> BigRational {
 
 /// Exact LLL over an **integer** lattice. Same contract as [`lll`] but every entry
 /// is a `BigInt`, so the result is correct regardless of scale. `delta ∈ (0.25, 1.0]`.
-pub fn lll_exact(mut b: Vec<Vec<BigInt>>, delta: f64) -> Result<Vec<Vec<BigInt>>, String> {
+pub fn lll_exact(mut b: Vec<Vec<BigInt>>, delta: f64, go: &dyn Fn() -> bool) -> Result<Vec<Vec<BigInt>>, String> {
     let n = b.len();
     if n == 0 {
         return Err("`lll_exact` needs at least one basis vector".to_string());
@@ -257,7 +272,9 @@ pub fn lll_exact(mut b: Vec<Vec<BigInt>>, delta: f64) -> Result<Vec<Vec<BigInt>>
     }
     let delta = rational_from_f64(delta);
 
-    let (mut mu, mut bnorm) = gram_schmidt_exact(&b);
+    let Some((mut mu, mut bnorm)) = gram_schmidt_exact(&b, go) else {
+        return Err("`lll_exact` was stopped".to_string());
+    };
     // Exact rank check: a GS norm is exactly zero iff the row is dependent.
     if bnorm.iter().any(|x| x.is_zero()) {
         return Err("`lll_exact` basis vectors must be linearly independent".to_string());
@@ -272,6 +289,9 @@ pub fn lll_exact(mut b: Vec<Vec<BigInt>>, delta: f64) -> Result<Vec<Vec<BigInt>>
         if iters > max_iters {
             return Err("`lll_exact` did not converge".to_string());
         }
+        if !go() {
+            return Err("`lll_exact` was stopped".to_string());
+        }
         reduce_exact(k, k - 1, &mut b, &mut mu);
         let mkk = mu[k][k - 1].clone();
         let bound = (&delta - &mkk * &mkk) * &bnorm[k - 1];
@@ -282,7 +302,9 @@ pub fn lll_exact(mut b: Vec<Vec<BigInt>>, delta: f64) -> Result<Vec<Vec<BigInt>>
             k += 1;
         } else {
             b.swap(k, k - 1);
-            let (nmu, nbnorm) = gram_schmidt_exact(&b);
+            let Some((nmu, nbnorm)) = gram_schmidt_exact(&b, go) else {
+                return Err("`lll_exact` was stopped".to_string());
+            };
             mu = nmu;
             bnorm = nbnorm;
             k = (k - 1).max(1);
@@ -298,12 +320,12 @@ mod tests {
     /// Squared lattice volume (∏ |b*ᵢ|²) — invariant under LLL's unimodular reduction,
     /// so it's a clean check that the reduced basis spans the same lattice.
     fn vol_sq(b: &[Vec<f64>]) -> f64 {
-        gram_schmidt(b).1.iter().product()
+        gram_schmidt(b, &|| true).unwrap().1.iter().product()
     }
 
     /// Verify the basis is genuinely LLL-reduced: size-reduced and Lovász-satisfied.
     fn is_reduced(b: &[Vec<f64>], delta: f64) -> bool {
-        let (mu, bnorm) = gram_schmidt(b);
+        let (mu, bnorm) = gram_schmidt(b, &|| true).unwrap();
         let n = b.len();
         for i in 0..n {
             for j in 0..i {
@@ -328,7 +350,7 @@ mod tests {
             vec![3.0, 5.0, 6.0],
         ];
         let v0 = vol_sq(&b); // |det| = 3, so vol_sq = 9
-        let r = lll(b, 0.75).unwrap();
+        let r = lll(b, 0.75, &|| true).unwrap();
         assert!((vol_sq(&r) - v0).abs() < 1e-6, "volume changed");
         assert!(is_reduced(&r, 0.75));
     }
@@ -343,7 +365,7 @@ mod tests {
             vec![0.0, 1.0, 0.0, (scale * l3).round()],
             vec![0.0, 0.0, 1.0, (scale * l6).round()],
         ];
-        let r = lll(b, 0.99).unwrap();
+        let r = lll(b, 0.99, &|| true).unwrap();
         // some reduced vector's first three entries are ±[1,1,-1] with a ~0 residual
         let found = r.iter().any(|v| {
             let rel: Vec<i64> = v[0..3].iter().map(|x| x.round() as i64).collect();
@@ -354,16 +376,16 @@ mod tests {
 
     #[test]
     fn identity_is_already_reduced() {
-        let r = lll(vec![vec![1.0, 0.0], vec![0.0, 1.0]], 0.75).unwrap();
+        let r = lll(vec![vec![1.0, 0.0], vec![0.0, 1.0]], 0.75, &|| true).unwrap();
         assert!(is_reduced(&r, 0.75));
         assert!((vol_sq(&r) - 1.0).abs() < 1e-9);
     }
 
     #[test]
     fn rejects_dependent_oversized_and_bad_delta() {
-        assert!(lll(vec![vec![1.0, 2.0], vec![2.0, 4.0]], 0.75).is_err()); // dependent
-        assert!(lll(vec![vec![1.0, 0.0], vec![0.0, 1.0]], 1.5).is_err()); // bad delta
-        assert!(lll(vec![vec![1.0], vec![2.0]], 0.75).is_err()); // m < n
+        assert!(lll(vec![vec![1.0, 2.0], vec![2.0, 4.0]], 0.75, &|| true).is_err()); // dependent
+        assert!(lll(vec![vec![1.0, 0.0], vec![0.0, 1.0]], 1.5, &|| true).is_err()); // bad delta
+        assert!(lll(vec![vec![1.0], vec![2.0]], 0.75, &|| true).is_err()); // m < n
     }
 
     // ----- exact integer LLL -----
@@ -382,7 +404,7 @@ mod tests {
             ivec(&[0, 1, 0, 5]),
             ivec(&[0, 0, 1, 8]), // 3 + 5 = 8
         ];
-        let r = lll_exact(b, 0.99).unwrap();
+        let r = lll_exact(b, 0.99, &|| true).unwrap();
         let want = ivec(&[1, 1, -1, 0]);
         let want_neg = ivec(&[-1, -1, 1, 0]);
         assert!(r.iter().any(|v| *v == want || *v == want_neg), "relation not exact: {r:?}");
@@ -400,7 +422,7 @@ mod tests {
             vec![BigInt::from(0), BigInt::from(1), BigInt::from(0), b_],
             vec![BigInt::from(0), BigInt::from(0), BigInt::from(1), c],
         ];
-        let r = lll_exact(basis, 0.99).unwrap();
+        let r = lll_exact(basis, 0.99, &|| true).unwrap();
         let want = ivec(&[1, 1, -1, 0]);
         let want_neg = ivec(&[-1, -1, 1, 0]);
         assert!(r.iter().any(|v| *v == want || *v == want_neg), "big-scale relation missed: {r:?}");
@@ -412,7 +434,7 @@ mod tests {
     fn exact_classic_example_reduces() {
         use num_traits::ToPrimitive;
         let b = vec![ivec(&[1, 1, 1]), ivec(&[-1, 0, 2]), ivec(&[3, 5, 6])];
-        let r = lll_exact(b, 0.75).unwrap();
+        let r = lll_exact(b, 0.75, &|| true).unwrap();
         let rf: Vec<Vec<f64>> =
             r.iter().map(|row| row.iter().map(|x| x.to_f64().unwrap()).collect()).collect();
         assert!(is_reduced(&rf, 0.75));
@@ -421,8 +443,8 @@ mod tests {
 
     #[test]
     fn exact_rejects_dependent_and_bad_delta() {
-        assert!(lll_exact(vec![ivec(&[1, 2]), ivec(&[2, 4])], 0.75).is_err()); // dependent
-        assert!(lll_exact(vec![ivec(&[1, 0]), ivec(&[0, 1])], 1.5).is_err()); // bad delta
-        assert!(lll_exact(vec![ivec(&[1]), ivec(&[2])], 0.75).is_err()); // m < n
+        assert!(lll_exact(vec![ivec(&[1, 2]), ivec(&[2, 4])], 0.75, &|| true).is_err()); // dependent
+        assert!(lll_exact(vec![ivec(&[1, 0]), ivec(&[0, 1])], 1.5, &|| true).is_err()); // bad delta
+        assert!(lll_exact(vec![ivec(&[1]), ivec(&[2])], 0.75, &|| true).is_err()); // m < n
     }
 }

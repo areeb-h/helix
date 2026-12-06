@@ -257,12 +257,10 @@ pub(super) fn a_read_int(name: &str, args: Vec<Value>, line: usize, col: usize) 
             return Err(HelixError::new("an embedded app has no standard input, so `read_int` cannot read one", line, col)
                 .hint("an app a host embeds gets its input as events (`update`), from its host."));
         }
-        use std::io::BufRead;
-        let mut buf = String::new();
-        match std::io::stdin().lock().read_line(&mut buf) {
-            Ok(0) => Ok(Value::Missing), // EOF
-            Ok(_) => Ok(buf.trim().parse::<i64>().map(Value::Int).unwrap_or(Value::Missing)),
-            Err(_) => Ok(Value::Missing),
+        // A deadline or a stop ends the wait for a line (ADR 0074): `stdin_line`.
+        match crate::limits::stdin_line()? {
+            None => Ok(Value::Missing), // EOF
+            Some(buf) => Ok(buf.trim().parse::<i64>().map(Value::Int).unwrap_or(Value::Missing)),
         }
     
 }
@@ -289,7 +287,8 @@ pub(super) fn a_sleep(name: &str, args: Vec<Value>, line: usize, col: usize) -> 
                 col,
             ));
         }
-        std::thread::sleep(std::time::Duration::from_secs_f64(ms / 1000.0));
+        // Woken by a deadline or a host's stop (ADR 0074).
+        crate::limits::sleep(std::time::Duration::from_secs_f64(ms / 1000.0))?;
         Ok(Value::Unit)
     
 }

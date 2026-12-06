@@ -345,13 +345,48 @@ pub fn accept(handle: &Rc<NetHandle>, line: usize, col: usize) -> Result<Value, 
     // hostile client (a header bomb, a mid-request disconnect) must never take down the
     // accept loop; only a genuine *listener* failure is returned to the program.
     loop {
-        let (stream, peer) = listener
-            .accept()
-            .map_err(|e| HelixError::new(format!("accept failed: {e}"), line, col))?;
+        let accepted = if crate::limits::interruptible() { accept_within_limits(listener)? } else { listener.accept() };
+        let (stream, peer) = accepted.map_err(|e| HelixError::new(format!("accept failed: {e}"), line, col))?;
         match finish_connection(stream, peer, line, col) {
             Ok(conn) => return Ok(conn),
             Err(_) => continue,
         }
+    }
+}
+
+/// `listener.accept()` where a deadline or a host's stop ends the wait for a client (ADR 0074):
+/// in slices, between polls of the limit.
+fn accept_within_limits(listener: &std::net::TcpListener) -> Result<std::io::Result<(TcpStream, std::net::SocketAddr)>, HelixError> {
+    #[cfg(unix)]
+    {
+        use rustix::event::{PollFd, PollFlags};
+        crate::limits::wait_for(|d| {
+            let d = d.unwrap_or_default();
+            let mut fds = [PollFd::new(listener, PollFlags::IN)];
+            let t = rustix::event::Timespec { tv_sec: d.as_secs() as i64, tv_nsec: d.subsec_nanos() as rustix::event::Nsecs };
+            matches!(rustix::event::poll(&mut fds, Some(&t)), Ok(n) if n > 0).then_some(())
+        })?;
+        Ok(listener.accept())
+    }
+    #[cfg(not(unix))]
+    {
+        // No readiness wait here: ask without blocking, and sleep the slice between asks.
+        if let Err(e) = listener.set_nonblocking(true) {
+            return Ok(Err(e));
+        }
+        let got = crate::limits::wait_for(|d| match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(d.unwrap_or_default());
+                None
+            }
+            other => Some(other),
+        });
+        let _ = listener.set_nonblocking(false);
+        let got = got?;
+        if let Ok((s, _)) = &got {
+            let _ = s.set_nonblocking(false);
+        }
+        Ok(got)
     }
 }
 
@@ -404,6 +439,8 @@ pub fn stream_next(handle: &Rc<NetHandle>, line: usize, col: usize) -> Result<Va
         return Ok(Value::Missing); // already at EOF
     };
     let mut buf = String::new();
+    // A line the reader already holds costs no wait. Otherwise the socket's read waits here, in
+    // slices when a deadline or a host's stop can end the evaluation (ADR 0074, `http::wait`).
     match rdr.read_line(&mut buf) {
         Ok(0) => {
             *guard = None; // EOF — drop the reader (closes the connection)
@@ -423,9 +460,11 @@ pub fn stream_next(handle: &Rc<NetHandle>, line: usize, col: usize) -> Result<Va
                 .hint("the server sent nothing within `timeout_ms`; retry `.next()`, or `.close()` to give up."))
         }
         // Any other read error ends the stream (a reset/broken connection is, for the
-        // program's purposes, the end) — drop the reader and report EOF.
+        // program's purposes, the end) — drop the reader and report EOF. Unless a limit ended
+        // the read: then the evaluation ends with it.
         Err(_) => {
             *guard = None;
+            crate::limits::after_blocking()?;
             Ok(Value::Missing)
         }
     }
@@ -528,7 +567,10 @@ fn finish_connection(
     col: usize,
 ) -> Result<Value, HelixError> {
     let peer = peer_value(&peer);
-    stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
+    // No longer than a running deadline leaves (ADR 0074): a request that has not arrived by
+    // then is a bad one, skipped, and the next wait reports the limit.
+    let read_for = crate::limits::clamp_ms(Some(READ_TIMEOUT.as_millis() as u64)).map_or(READ_TIMEOUT, |m| Duration::from_millis(m.max(1)));
+    stream.set_read_timeout(Some(read_for)).ok();
     // Read the request from a clone so the original stream stays free for the reply
     // (both refer to the same socket; the read clone is dropped when this returns).
     let read_side = stream
@@ -1271,9 +1313,19 @@ pub fn wait(
     line: usize,
     col: usize,
 ) -> Result<Value, HelixError> {
+    // No longer than a running deadline leaves (ADR 0074), which then ends the wait with its
+    // error. A host's stop needs no poll: it wakes its link, and the loop ends below.
+    let left = crate::limits::before_wait();
+    let timeout_ms = match left {
+        Some(l) => timeout_ms.min(l.as_millis().min(i64::MAX as u128) as i64),
+        None => timeout_ms,
+    };
     if let NetHandle::Local(link) = &**handle {
         let _ = conns;
         link.wait(timeout_ms);
+        if left.is_some() {
+            crate::limits::after_blocking()?;
+        }
         // An embedding host that stopped its app (ADR 0069 D3): the loop ends at this wait.
         if link.stopped_by_host() {
             return Err(crate::localnet::host_stop(line, col));
@@ -1346,6 +1398,9 @@ pub fn wait(
                 abandon(&mut pending.borrow_mut());
             }
         }
+    }
+    if left.is_some() {
+        crate::limits::after_blocking()?;
     }
     Ok(Value::Unit)
 }

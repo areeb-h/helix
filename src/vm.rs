@@ -15,6 +15,7 @@
 //! functions the tree-walker uses, so the VM is observationally identical.
 
 use rustc_hash::FxHashMap;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crate::ast::BinOp;
 use crate::bytecode::{Op, Program};
@@ -96,7 +97,8 @@ fn binary(op: &BinOp, a: Value, b: Value, line: usize, col: usize) -> Result<Val
 
 /// Heap-frame recursion guard. Far higher than the tree-walker's stack-bound
 /// limit (frames are small heap allocations), yet still catches infinite
-/// recursion long before it can exhaust memory.
+/// recursion long before it can exhaust memory. Compared in [`refuel`] only: the fuel is
+/// never more than the frames left below it.
 const VM_MAX_DEPTH: usize = crate::interp::MAX_CALL_DEPTH;
 
 /// Upper bound on the memoization table, so a pathological program can't grow it
@@ -237,8 +239,221 @@ fn memo_key_for(idx: usize, args: &[Value]) -> Option<MemoKey> {
 /// What a comprehension iterates: a materialized array, or — for a fused
 /// `range(...)` — a lazy integer counter (no array allocated at all).
 enum CompSource {
-    Array { arr: std::rc::Rc<crate::value::ArrayData>, idx: usize },
-    Range { cur: i64, end: i64 },
+    /// `lim`: the end of the elements whose steps the stage has already taken (ADR 0074).
+    Array { arr: std::rc::Rc<crate::value::ArrayData>, idx: usize, lim: usize },
+    Range { cur: i64, end: i64, lim: i64 },
+}
+
+/// Most elements a stage takes the steps of at once, when the run has no limits: between two
+/// of its looks at the fuel. The element test is then against the chunk's end, the test the
+/// stage always made against its length.
+const STAGE_CHUNK: i64 = 4096;
+
+/// How many of a new stage's `left` elements run before it looks at the fuel: their steps
+/// are taken now. Without limits a chunk, so the element test is the only one; under limits
+/// none, and each element's step is taken where it runs (`next_element_*`), so a limit trips
+/// exactly where the tree-walker's does, with native code the body calls counting against
+/// the same fuel.
+#[inline(always)]
+fn first_chunk(left: i64, fuel: &std::sync::atomic::AtomicI64, metered: bool) -> i64 {
+    if metered {
+        return 0;
+    }
+    let f = fuel.load(Relaxed);
+    let n = left.min(f).clamp(0, STAGE_CHUNK);
+    fuel.store(f - n, Relaxed);
+    n
+}
+
+/// One element's step, taken where it runs, and then (without limits) the steps of up to a
+/// chunk of the `left` after it. Returns how many that was.
+#[inline(always)]
+fn element_steps(
+    left: i64,
+    fuel: &std::sync::atomic::AtomicI64,
+    budget: Option<&crate::limits::Budget>,
+    wire: &crate::limits::Wire,
+    depth: usize,
+    line: usize,
+    col: usize,
+) -> Result<i64, HelixError> {
+    let f = fuel.load(Relaxed) - 1;
+    fuel.store(f, Relaxed);
+    if f < 0 {
+        refuel(fuel, budget, wire, depth, false, line, col)?;
+    }
+    if budget.is_some() {
+        return Ok(0);
+    }
+    let f = fuel.load(Relaxed);
+    let n = (left - 1).min(f).clamp(0, STAGE_CHUNK - 1);
+    fuel.store(f - n, Relaxed);
+    Ok(n)
+}
+
+/// A stage past the elements it took the steps of, with elements left (ADR 0074): take the
+/// next element's step, and a chunk's without limits. Out of the loop: without limits it runs
+/// once per `STAGE_CHUNK` elements.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn next_element_array(
+    arr: &crate::value::ArrayData,
+    idx: &mut usize,
+    lim: &mut usize,
+    fuel: &std::sync::atomic::AtomicI64,
+    budget: Option<&crate::limits::Budget>,
+    wire: &crate::limits::Wire,
+    depth: usize,
+    line: usize,
+    col: usize,
+) -> Result<Option<Value>, HelixError> {
+    let more = element_steps((arr.len() - *idx) as i64, fuel, budget, wire, depth, line, col)?;
+    *lim = *idx + 1 + more as usize;
+    let el = arr.get(*idx);
+    *idx += 1;
+    Ok(Some(el))
+}
+
+/// [`next_element_array`] for a range.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn next_element_range(
+    cur: &mut i64,
+    end: i64,
+    lim: &mut i64,
+    fuel: &std::sync::atomic::AtomicI64,
+    budget: Option<&crate::limits::Budget>,
+    wire: &crate::limits::Wire,
+    depth: usize,
+    line: usize,
+    col: usize,
+) -> Result<Option<Value>, HelixError> {
+    let more = element_steps(end.saturating_sub(*cur), fuel, budget, wire, depth, line, col)?;
+    *lim = *cur + 1 + more;
+    let el = Value::Int(*cur);
+    *cur += 1;
+    Ok(Some(el))
+}
+
+/// A memoised call returned under limits (ADR 0074): what computing it cost, from the count
+/// where it began (`memo_marks`, by frame depth) to now, so a later hit charges the same.
+#[inline(never)]
+fn memo_record(
+    b: &crate::limits::Budget,
+    memo_marks: &mut Vec<(usize, u64)>,
+    memo_cost: &mut FxHashMap<MemoKey, u64>,
+    depth: usize,
+    key: &MemoKey,
+) {
+    while memo_marks.last().is_some_and(|m| m.0 > depth) {
+        memo_marks.pop();
+    }
+    if let Some((_, at)) = memo_marks.pop_if(|m| m.0 == depth) {
+        memo_cost.insert(key.clone(), b.used() - at);
+    }
+}
+
+/// A poisoned native call is discarded and the bytecode runs the same calls again: under
+/// limits, what the native code counted is taken back first.
+#[inline(always)]
+fn rewind_if(budget: Option<&crate::limits::Budget>, mark: u64, poisoned: bool) {
+    if let Some(b) = budget
+        && poisoned
+    {
+        b.rewind(mark);
+    }
+}
+
+/// `within(limits, f)` begins (ADR 0074): the limits checked, a scope of them opened, and a
+/// handler pushed for the call of `f` that follows, as `try` does. Out of the loop: rare.
+#[inline(never)]
+fn op_within_begin(
+    (frame_depth, locals_len, iters_len, catch_ip): (usize, usize, usize, usize),
+    stack: &mut Vec<Value>,
+    handlers: &mut Vec<Handler>,
+    withins: &mut Vec<(usize, usize)>,
+    budget: Option<&crate::limits::Budget>,
+    line: usize,
+    col: usize,
+) -> Result<(), HelixError> {
+    // The compiler emits `WithinBegin` only after pushing the limits and then the function
+    // (the `"within"` arm in `bytecode.rs`), and `WithinOk` only after the call's value: the
+    // pops below cannot find the stack empty.
+    let f = stack.pop().unwrap();
+    let limits = stack.pop().unwrap();
+    let (steps, ms) = crate::limits::parse_within(&limits, line, col)?;
+    if !matches!(f, Value::VmFunc { .. } | Value::Closure(_)) {
+        return Err(crate::limits::within_not_function(&f, line, col));
+    }
+    // A program that names `within` is compiled to count (`run`): only a caller that runs
+    // bytecode some other way reaches an uncounted loop here.
+    let Some(b) = budget else {
+        return Err(crate::limits::within_unmetered(line, col));
+    };
+    let scope = b.push_scope(steps, ms);
+    withins.push((handlers.len(), scope));
+    handlers.push(Handler { stack_len: stack.len(), frame_depth, locals_len, iters_len, catch_ip });
+    stack.push(f);
+    Ok(())
+}
+
+/// `within`'s function returned: its scope closes, and its value is answered as `try`'s.
+#[inline(never)]
+fn op_within_ok(
+    stack: &mut Vec<Value>,
+    handlers: &mut Vec<Handler>,
+    withins: &mut Vec<(usize, usize)>,
+    budget: Option<&crate::limits::Budget>,
+) {
+    handlers.pop();
+    if let Some((_, scope)) = withins.pop()
+        && let Some(b) = budget
+    {
+        b.truncate_scopes(scope);
+    }
+    let v = stack.pop().unwrap();
+    stack.push(crate::interp::try_ok(v));
+}
+
+/// The fuel's slow path (ADR 0074, ADR 0088): it ran out at a step, `push` if the step may
+/// push a frame at `depth`. Under limits the budget polls (the wire, a deadline, a step limit)
+/// and starts the next chunk; without, the wire is looked at here. Then the depth: a push past
+/// the limit is refused with the error it always had, and the next chunk is never more than
+/// the frames left below the limit, so no push passes it without coming here first.
+#[cold]
+#[inline(never)]
+fn refuel(
+    fuel: &std::sync::atomic::AtomicI64,
+    budget: Option<&crate::limits::Budget>,
+    wire: &crate::limits::Wire,
+    depth: usize,
+    push: bool,
+    line: usize,
+    col: usize,
+) -> Result<(), HelixError> {
+    match budget {
+        Some(b) => {
+            if b.poll() {
+                return Err(b.trip_error());
+            }
+        }
+        None => {
+            if wire.ceiling().load(Relaxed) == 0 {
+                return Err(crate::limits::past_ceiling_of(wire, line, col));
+            }
+        }
+    }
+    if push && depth > VM_MAX_DEPTH {
+        return Err(crate::error::recursion_depth_err(VM_MAX_DEPTH, line, col));
+    }
+    let room = VM_MAX_DEPTH.saturating_sub(depth) as i64;
+    match budget {
+        Some(b) => b.set_room(room),
+        None => fuel.store(room.min(crate::limits::WIRE_INTERVAL), Relaxed),
+    }
+    Ok(())
 }
 
 /// Materialize a lazy `range` value (`ArrayData::Range`) on the top of the stack into a packed
@@ -2445,13 +2660,29 @@ fn tri_slow(v: Option<&Value>, line: usize, col: usize) -> Result<Option<bool>, 
 /// Execute a compiled program, printing output and returning the first runtime
 /// error (if any) for the caller to render. `jit`, when present, supplies native
 /// code for eligible integer functions.
-pub fn run(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<(), HelixError> {
-    exec(program, jit).map(|_| ())
+pub fn run(
+    program: &Program,
+    jit: Option<&crate::jit::Jit>,
+    budget: Option<&crate::limits::Budget>,
+) -> Result<(), HelixError> {
+    exec_in(program, jit, budget).map(|_| ())
 }
 
-/// The execution core. Returns the final operand stack so tests can inspect the
-/// last computed value; [`run`] discards it.
+/// The execution core without limits. Returns the final operand stack so tests can inspect
+/// the last computed value; [`run`] discards it.
+#[cfg(test)]
 fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, HelixError> {
+    exec_in(program, jit, None)
+}
+
+/// The execution core: one loop for every run (ADR 0074, ADR 0088). A run with limits and a
+/// run with none take the same steps from a fuel counter, which is also how the loop keeps to
+/// the depth limit; only the slow path, when the fuel runs out, tells them apart.
+fn exec_in(
+    program: &Program,
+    jit: Option<&crate::jit::Jit>,
+    budget: Option<&crate::limits::Budget>
+) -> Result<Vec<Value>, HelixError> {
     // Resolve each user function index to its native entry points once (if
     // JIT'd), so the hot `CallFn` path is a single array lookup.
     let jit_for_idx: Vec<Option<crate::jit::NativeFn>> = program
@@ -2478,6 +2709,23 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
     // A throwaway interpreter purely as the host for builtin dispatch (`print`,
     // math fns, `read_csv`, …) — builtins are pure functions of their args.
     let mut host = Interp::new();
+    // The runtime's trip wire (ADR 0074), looked at by the fuel's slow path.
+    let wire = host.wire();
+    // THE FUEL (ADR 0074, ADR 0088): steps left before the slow path, taken one at a call's
+    // entry and a tail call's hop and a chunk at a time by a comprehension stage. Under limits
+    // it is the budget's own; with none, the wire's, refilled with the depth headroom (never
+    // more than `WIRE_INTERVAL`, so a stop is seen). Either way a frame push never passes the
+    // depth limit without the slow path, which is where the depth is compared: the test a call
+    // makes is the one it always made, against the fuel instead of `VM_MAX_DEPTH`.
+    let fuel: &std::sync::atomic::AtomicI64 = match budget {
+        Some(b) => b.fuel(),
+        None => {
+            // Empty, so the first step takes the slow path, which sets the headroom; and a
+            // wire that already tripped is seen there.
+            wire.fuel().store(0, Relaxed);
+            wire.fuel()
+        }
+    };
 
     let mut globals: Vec<Value> = program.global_init.clone();
     let mut stack: Vec<Value> = Vec::with_capacity(256);
@@ -2494,6 +2742,15 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
     // Shared empty upvalue list for every non-closure frame — cloning is a refcount
     // bump, so a plain call allocates nothing for upvalues.
     let no_upvalues: std::rc::Rc<Vec<Value>> = std::rc::Rc::new(Vec::new());
+
+    // ADR 0074, limited runs only. The recorded cost of each memoised result (a hit charges
+    // what computing it took, so the count is the tree-walker's, which has no memo), and where
+    // each memoised call began: `(frame depth, steps used)`, popped by its `Return` (a frame a
+    // tail call reused, or an unwind discarded, leaves an entry deeper than any live one,
+    // dropped by the next `Return` above it). Open `within` scopes: `(handler index, scope)`.
+    let mut memo_cost: FxHashMap<MemoKey, u64> = FxHashMap::default();
+    let mut memo_marks: Vec<(usize, u64)> = Vec::new();
+    let mut withins: Vec<(usize, usize)> = Vec::new();
 
     let main = &program.funcs[0];
     locals.resize(main.n_locals as usize, Value::Unit);
@@ -2517,6 +2774,44 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
         // after its unwind. An arm that is done with its op says `continue 'ops`; the end
         // of the program is the closure's `Ok`.
         let step: Result<(), HelixError> = (|| {
+        // One step (ADR 0074): a call's entry (`push`: it may push a frame) or a tail call's
+        // hop. One decrement and one test; the rest is `refuel`'s, out of line.
+        macro_rules! take_step {
+            ($push:expr) => {{
+                let f = fuel.load(Relaxed) - 1;
+                fuel.store(f, Relaxed);
+                if f < 0 {
+                    refuel(fuel, budget, &wire, frames.len(), $push, ln!(), cl!())?;
+                }
+            }};
+        }
+        // After native code. Under limits it counts its own steps, and at a tripped limit it
+        // stops and returns what it had, which is never used: the trip leaves the fuel below
+        // zero, and the limit is raised here, before anything sees the value. Without limits
+        // native code never touches the fuel, so this is one test that is never taken.
+        macro_rules! native_done {
+            () => {{
+                if fuel.load(Relaxed) < 0 {
+                    refuel(fuel, budget, &wire, frames.len(), false, 0, 0)?;
+                }
+            }};
+        }
+        // A native kernel (`TryJit*`). Under limits native code counts its own steps: one that
+        // declined or was poisoned has them taken back (the bytecode after it runs the same
+        // elements again), and one that stopped at a limit or the wire is raised before its
+        // value is used.
+        macro_rules! kernel {
+            ($after:expr, $op:expr) => {{
+                let mark = budget.map_or(0, |b| b.mark());
+                ip = $op?;
+                if let Some(b) = budget
+                    && ip != *$after as usize
+                {
+                    b.rewind(mark);
+                }
+                native_done!();
+            }};
+        }
         // THE RUNNING FRAME'S STATE LIVES IN LOCALS, reloaded only when the frame changes.
         // `ip`, the code and position tables and the locals base used to be read back out
         // of `frames` for every instruction — index the frame, bounds-check the function,
@@ -2585,6 +2880,9 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                     }
                 };
                 let start = stack.len() - nargs;
+                // The call's step is taken where the call is decided: before a memo lookup
+                // (a hit then charges what the body cost), or as the frame is pushed. A
+                // native specialization counts its own entry, so it is not stepped here.
 
                 // Memoization fast path (preferred over the JIT for the pure,
                 // overlapping-recursive functions the analysis flagged): a cache
@@ -2595,15 +2893,26 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 if program.memoizable[idx]
                     && let Some(key) = memo_key_for(idx, &stack[start..])
                 {
-                    if let Some(cached) = memo.get(&key) {
+                    take_step!(false);
+                    if let Some(cached) = memo.get(&key)
+                        // Under limits a hit costs what the call cost when it ran, and a hit
+                        // the budget cannot afford runs for real, to trip where it would.
+                        && budget.is_none_or(|b| memo_cost.get(&key).is_some_and(|k| b.try_charge(*k)))
+                    {
                         let cached = cached.clone();
                         stack.truncate(start);
                         stack.push(cached);
                         continue 'ops;
                     }
                     let callee = &program.funcs[idx];
+                    // The step before the lookup was this call's; the push below is checked
+                    // here, for the one depth the step's headroom does not cover (a call
+                    // from the deepest frame, whose memo hit would push nothing).
                     if frames.len() > VM_MAX_DEPTH {
                         return Err(crate::error::recursion_depth_err(VM_MAX_DEPTH, ln!(), cl!()));
+                    }
+                    if let Some(b) = budget {
+                        memo_marks.push((frames.len() + 1, b.used()));
                     }
                     let base = locals.len();
                     locals.extend(stack.drain(start..));
@@ -2649,6 +2958,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         // for the whole run, so the code stays mapped), and `iargs` holds exactly
                         // `nargs == nf.arity` values, checked above.
                         let r = unsafe { crate::jit::call_i64(ptr, &iargs) };
+                        native_done!();
                         stack.push(Value::Int(r));
                         continue 'ops;
                     }
@@ -2658,6 +2968,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         // SAFETY: `ptr` is `nf.f64_ptr`, the `extern "C" fn(f64 x arity) -> f64`
                         // specialization, and `fargs` holds exactly `nargs == nf.arity` values.
                         let r = unsafe { crate::jit::call_f64(ptr, &fargs) };
+                        native_done!();
                         stack.push(Value::Float(r));
                         continue 'ops;
                     }
@@ -2683,13 +2994,18 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                             .collect();
                         let mut poison: i8 = 0;
                         iargs.push(&raw mut poison as i64);
+                        let mark = budget.map_or(0, |b| b.mark());
                         // SAFETY: `m.ptr` is the mixed specialization: `arity` `i64` slots (each
                         // argument's runtime type matched `float_mask` above, Floats passed as
                         // bits) plus the trailing `*mut i8` poison slot (`MixedFn`), so `iargs` has
                         // `arity + 1` entries; the last is the address of the local `poison`, live
                         // and writable for the whole call.
                         let r = unsafe { crate::jit::call_i64(m.ptr, &iargs) };
+                        // A poisoned run is discarded and the bytecode below runs the same
+                        // calls again: what the native code counted is taken back first.
+                        rewind_if(budget, mark, poison != 0);
                         if poison == 0 {
+                            native_done!();
                             stack.truncate(start);
                             stack.push(if m.ret_float {
                                 Value::Float(f64::from_bits(r as u64))
@@ -2735,15 +3051,14 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                             // Int arguments then one Int per slot in that same order (any non-Int
                             // global set `all_int_caps` false and skipped the call).
                             let r = unsafe { crate::jit::call_i64(*ptr, &iargs) };
+                            native_done!();
                             stack.push(Value::Int(r));
                             continue 'ops;
                         }
                     }
                 }
                 let callee = &program.funcs[idx];
-                if frames.len() > VM_MAX_DEPTH {
-                    return Err(crate::error::recursion_depth_err(VM_MAX_DEPTH, ln!(), cl!()));
-                }
+                take_step!(true);
                 let base = locals.len();
                 // `drain` moves the args straight into the callee's locals with
                 // no intermediate allocation (vs `split_off`'s fresh `Vec`).
@@ -3224,10 +3539,12 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         // call on bytecode and raises the interpreter's exact error.
                         let mut poison: i8 = 0;
                         iargs.push(&raw mut poison as i64);
+                        let mark = budget.map_or(0, |b| b.mark());
                         // SAFETY: as in `CallFn`: `m.ptr` is the mixed specialization, `iargs` its
                         // `arity` bit-pattern slots (types matched to `float_mask` above) plus the
                         // address of the live local `poison`.
                         let r = unsafe { crate::jit::call_i64(m.ptr, &iargs) };
+                        rewind_if(budget, mark, poison != 0);
                         if poison == 0 {
                             Some(if m.ret_float {
                                 Value::Float(f64::from_bits(r as u64))
@@ -3241,6 +3558,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         None
                     };
                     if let Some(ret) = native {
+                        native_done!();
                         stack.truncate(start);
                         let frame = frames.pop().unwrap();
                         locals.truncate(frame.base);
@@ -3253,7 +3571,10 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 // already-evaluated args into the callee's parameter slots, and re-point the
                 // frame at the callee from ip 0. `frames`/`locals` never grow, so tail
                 // recursion (an accept loop, a state machine) is constant-space and can't hit
-                // VM_MAX_DEPTH. `ip = 0` overrides the loop's default `ip + 1` advance.
+                // the depth limit. `ip = 0` overrides the loop's default `ip + 1` advance.
+                // The hop's step is taken here (a native callee counted its own). A hop pushes
+                // no frame, so the slow path does not compare the depth.
+                take_step!(false);
                 let start = stack.len() - nargs;
                 let base = frame_base;
                 locals.truncate(base);
@@ -3321,9 +3642,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                     settle_short(&mut stack, callee.n_params as usize, &callee.defaults, nargs, || &**name, ln!(), cl!())?
                 };
                 let start = stack.len() - nargs;
-                if frames.len() > VM_MAX_DEPTH {
-                    return Err(crate::error::recursion_depth_err(VM_MAX_DEPTH, ln!(), cl!()));
-                }
+                take_step!(true);
                 let base = locals.len();
                 locals.extend(stack.drain(start..)); // args → callee locals
                 stack.pop(); // discard the function value (now on top)
@@ -3344,6 +3663,10 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 if let Some(key) = frame.memo_key.map(|k| *k) {
                     if memo.len() >= MEMO_MAX_ENTRIES {
                         memo.clear();
+                        memo_cost.clear();
+                    }
+                    if let Some(b) = budget {
+                        memo_record(b, &mut memo_marks, &mut memo_cost, frames.len() + 1, &key);
                     }
                     memo.insert(key, ret.clone());
                 }
@@ -3567,9 +3890,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         stack.pop();
                         let callee = &program.funcs[idx];
                         let args = crate::interp::settle_args(name, callee.n_params as usize, &callee.defaults, args, ln!(), cl!())?;
-                        if frames.len() > VM_MAX_DEPTH {
-                            return Err(crate::error::recursion_depth_err(VM_MAX_DEPTH, ln!(), cl!()));
-                        }
+                        take_step!(true);
                         let base = locals.len();
                         locals.extend(args);
                         locals.resize(base + callee.n_locals as usize, Value::Unit);
@@ -3629,13 +3950,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                                 {
                                     let callee = &program.funcs[idx];
                                     let args = crate::interp::settle_args(name, callee.n_params as usize, &callee.defaults, args, ln!(), cl!())?;
-                                    if frames.len() > VM_MAX_DEPTH {
-                                        return Err(crate::error::recursion_depth_err(
-                                            VM_MAX_DEPTH,
-                                            ln!(),
-                                            cl!(),
-                                        ));
-                                    }
+                                    take_step!(true);
                                     let base = locals.len();
                                     locals.extend(args);
                                     locals.resize(base + callee.n_locals as usize, Value::Unit);
@@ -3653,12 +3968,14 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                                 }
                                 if *d
                                     .ufcs_name
-                                    .get_or_init(|| crate::registry::is_builtin_name(name))
+                                    .get_or_init(|| crate::registry::is_builtin_name(name) && name.as_str() != "within")
                                 {
                                     let mut bargs = Vec::with_capacity(args.len() + 1);
                                     bargs.push(recv);
                                     bargs.extend(args);
                                     host.call_builtin(name, bargs, ln!(), cl!())
+                                } else if name.as_str() == "within" {
+                                    Err(crate::limits::within_not_method(ln!(), cl!()))
                                 } else {
                                     Err(e)
                                 }
@@ -3724,7 +4041,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 match v {
                     Value::Array(a) => {
                         iters.push(CompIter {
-                            source: CompSource::Array { arr: a, idx: 0 },
+                            source: CompSource::Array { lim: first_chunk(a.len() as i64, fuel, budget.is_some()) as usize, arr: a, idx: 0 },
                             cur_val: Value::Unit,
                             builder: crate::value::ColumnBuilder::default(),
                         });
@@ -3750,7 +4067,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 }
             }
             Op::TryJitReduce { loop_idx, acc_slot, after } => {
-                ip = op_try_jit_reduce(
+                kernel!(after, op_try_jit_reduce(
                     loop_idx,
                     acc_slot,
                     after,
@@ -3760,25 +4077,25 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                     program,
                     frame_base,
                     ip,
-                )?;
+                ));
             }
             Op::TryJitMap { kernel_idx, after } => {
-                ip = op_try_jit_map(kernel_idx, after, &mut stack, jit, program, ip, ln!(), cl!())?;
+                kernel!(after, op_try_jit_map(kernel_idx, after, &mut stack, jit, program, ip, ln!(), cl!()));
             }
             Op::TryJitSearch { kernel_idx, want, after } => {
-                ip = op_try_jit_search(kernel_idx, want, after, &mut stack, jit, program, ip)?;
+                kernel!(after, op_try_jit_search(kernel_idx, want, after, &mut stack, jit, program, ip));
             }
             Op::TryJitFilter { kernel_idx, after } => {
-                ip = op_try_jit_filter(kernel_idx, after, &mut stack, jit, program, ip)?;
+                kernel!(after, op_try_jit_filter(kernel_idx, after, &mut stack, jit, program, ip));
             }
             Op::TryJitScan { loop_idx, after } => {
-                ip = op_try_jit_scan(loop_idx, after, &mut stack, jit, program, ip)?;
+                kernel!(after, op_try_jit_scan(loop_idx, after, &mut stack, jit, program, ip));
             }
             Op::TryJitFused { kernel_idx, after } => {
-                ip = op_try_jit_fused(kernel_idx, after, &mut stack, jit, program, ip)?;
+                kernel!(after, op_try_jit_fused(kernel_idx, after, &mut stack, jit, program, ip));
             }
             Op::TryJitNestedReduce { inner_loop_idx, after } => {
-                ip = op_try_jit_nested_reduce(inner_loop_idx, after, &mut stack, jit, program, ip)?;
+                kernel!(after, op_try_jit_nested_reduce(inner_loop_idx, after, &mut stack, jit, program, ip));
             }
             Op::CompInitRange => {
                 // Pop [start, end], validate as integers (matching `range`), and
@@ -3797,28 +4114,36 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                     .hint("ranges are materialized eagerly — keep them under 100 million elements."));
                 }
                 iters.push(CompIter {
-                    source: CompSource::Range { cur: start, end },
+                    source: CompSource::Range { cur: start, end, lim: start + first_chunk(end.saturating_sub(start), fuel, budget.is_some()) },
                     cur_val: Value::Unit,
                     builder: crate::value::ColumnBuilder::default(),
                 });
             }
             Op::CompNext(binder, end_target, keep_cur) => {
                 let li = iters.len() - 1;
+                // The element test is against `lim`, the end of the elements whose steps the
+                // stage has taken (ADR 0074): a chunk of them without limits, so this is the
+                // test it always made against its length. Past it, with elements left, the
+                // next element's step is taken out of line.
                 let next = match &mut iters[li].source {
-                    CompSource::Array { arr, idx } => {
-                        if *idx < arr.len() {
+                    CompSource::Array { arr, idx, lim } => {
+                        if *idx < *lim {
                             let el = arr.get(*idx);
                             *idx += 1;
                             Some(el)
+                        } else if *idx < arr.len() {
+                            next_element_array(arr, idx, lim, fuel, budget, &wire, frames.len(), ln!(), cl!())?
                         } else {
                             None
                         }
                     }
-                    CompSource::Range { cur, end } => {
-                        if *cur < *end {
+                    CompSource::Range { cur, end, lim } => {
+                        if *cur < *lim {
                             let el = Value::Int(*cur);
                             *cur += 1;
                             Some(el)
+                        } else if *cur < *end {
+                            next_element_range(cur, *end, lim, fuel, budget, &wire, frames.len(), ln!(), cl!())?
                         } else {
                             None
                         }
@@ -3981,6 +4306,14 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 };
                 stack.push(crate::interp::try_err(msg, help));
             }
+            Op::WithinBegin(catch_ip) => {
+                let at = (frames.len(), locals.len(), iters.len(), *catch_ip as usize);
+                op_within_begin(at, &mut stack, &mut handlers, &mut withins, budget, ln!(), cl!())?;
+            }
+            Op::WithinOk(end_ip) => {
+                op_within_ok(&mut stack, &mut handlers, &mut withins, budget);
+                ip = *end_ip as usize;
+            }
             Op::Pop => {
                 stack.pop();
             }
@@ -3988,6 +4321,42 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
         }
         }
         })();
+        // ADR 0074: a tripped limit is caught by nothing but the `within` whose limit it is
+        // (none, for the run's own): every `try` and every other `within` it passes is
+        // unwound, as an uncaught error unwinds them. An error raised while the limit stood
+        // (native code's result, never used) is the limit's.
+        // A tripped wire is caught by nothing at all: the run is over, whatever the error that
+        // noticed it.
+        if step.is_err()
+            && let Some(e) = wire.error()
+        {
+            return Err(e);
+        }
+        let step = match (budget, step) {
+            (Some(b), r) if b.tripped() => {
+                let _ = r;
+                let scope = b.tripped_scope().unwrap_or(0);
+                let Some(k) = withins.iter().rposition(|w| w.1 == scope) else {
+                    return Err(b.trip_error());
+                };
+                let e = b.trip_error();
+                // Its handler on top, for the pop below.
+                handlers.truncate(withins[k].0 + 1);
+                withins.truncate(k + 1);
+                Err(e)
+            }
+            (_, r) => r,
+        };
+        // An error caught by a `within`'s handler closes that scope (and with it any trip of
+        // it: that is the `within`'s to answer, which it does at `TryErr`).
+        if step.is_err()
+            && let Some(b) = budget
+            && let Some(&(h, scope)) = withins.last()
+            && h + 1 == handlers.len()
+        {
+            withins.pop();
+            b.truncate_scopes(scope);
+        }
         match step {
             // The program ran off the end of `main`.
             Ok(()) => break,

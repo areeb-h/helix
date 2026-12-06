@@ -28,6 +28,7 @@ use super::analysis::{
 /// Compile every eligible numeric function — and every JIT-eligible `reduce` loop
 /// the compiler flagged — to native code, or `None` if nothing is eligible (so the
 /// caller skips JIT setup).
+#[allow(clippy::too_many_arguments)] // the kernels by kind, and the run's budget and wire
 pub fn build(
     program: &[Stmt],
     reduce_loops: &[crate::bytecode::ReduceLoop],
@@ -36,6 +37,8 @@ pub fn build(
     search_kernels: &[crate::bytecode::ArrayKernel],
     fused_kernels: &[crate::bytecode::FusedKernel],
     scan_loops: &[crate::bytecode::ReduceLoop],
+    budget: Option<&std::rc::Rc<crate::limits::Budget>>,
+    wire: Option<&std::sync::Arc<crate::limits::Wire>>,
 ) -> Option<Jit> {
     // The native call transmutes Cranelift output to `extern "C"`, so native code may
     // exist only on a target where the convention we generate IS that one and the rest
@@ -70,7 +73,14 @@ pub fn build(
         crate::jit::note_setup_failed();
         return None;
     };
-    let host = HostFns::declare(&mut module)?;
+    // A budget's code counts its steps through the fuel; a run with only a wire compares
+    // against its ceiling, which any thread may read, so parallel kernels stay parallel.
+    let watch = match (budget, wire) {
+        (Some(b), _) => Some(Watched::Fuel(b.fuel_ptr() as i64)),
+        (None, Some(w)) => Some(Watched::Ceiling(w.ceiling().as_ptr() as i64, w.fuel().as_ptr() as i64)),
+        (None, None) => None,
+    };
+    let host = HostFns::declare(&mut module, watch)?;
     let mut compiled: Vec<(String, NumKind, FuncId, usize)> = Vec::new();
 
     // Only the i64 specialization is type-safe: with all-`Int` args every op (and
@@ -133,6 +143,8 @@ pub fn build(
                 vars.insert(pname.as_str(), var);
             }
 
+            // Entering the function is a step (ADR 0074).
+            emit_entry_step(&mut builder, &mut module, host.poll, kind.cl_type());
             if tail_loop.contains(f.name) {
                 // Tail-self-recursive: lower as a native LOOP. Every tail self-call
                 // rebinds the parameter Variables and jumps back to `hdr` — no native
@@ -154,7 +166,7 @@ pub fn build(
                 builder.def_var(ret, zero);
                 builder.ins().jump(hdr, &[]);
                 builder.switch_to_block(hdr);
-                let tl = TailLoop { self_name: f.name, params: &param_vars, hdr, exit, ret };
+                let tl = TailLoop { self_name: f.name, params: &param_vars, hdr, exit, ret, poll: host.poll };
                 gen_tail(&mut builder, f.body, &mut vars, &fn_ids, &mut module, kind, &tl);
                 builder.seal_block(hdr);
                 builder.switch_to_block(exit);
@@ -234,6 +246,7 @@ pub fn build(
                     }
                 }
 
+                emit_entry_step(&mut builder, &mut module, host.poll, kind.cl_type());
                 let hdr = builder.create_block();
                 let exit = builder.create_block();
                 let ret = builder.declare_var(kind.cl_type());
@@ -248,7 +261,7 @@ pub fn build(
                 // self-call's arguments against this slice, so the trailing capture
                 // variables are never rebound — which is exactly right: a global cannot
                 // change while native code is running, so a capture is loop-invariant.
-                let tl = TailLoop { self_name: f.name, params: &param_vars, hdr, exit, ret };
+                let tl = TailLoop { self_name: f.name, params: &param_vars, hdr, exit, ret, poll: host.poll };
                 gen_tail(&mut builder, f.body, &mut vars, &fn_ids, &mut module, kind, &tl);
                 builder.seal_block(hdr);
                 builder.switch_to_block(exit);
@@ -369,6 +382,7 @@ pub fn build(
             // pointer; every float comparison bails to `poison_blk` on an unordered
             // (NaN) operand, which stores 1 and returns — the VM then discards the
             // result and re-runs on bytecode, raising the interpreter's exact error.
+            emit_entry_step(&mut builder, &mut module, host.poll, I64);
             let poison_ptr = builder.block_params(entry)[f.params.len()];
             let hdr = builder.create_block();
             let exit = builder.create_block();
@@ -606,7 +620,7 @@ pub fn build(
                 scan_ids.push(None);
                 continue;
             };
-            match define_scan_loop(&mut module, &mut ctx, &mut bctx, id, rl, &fn_ids) {
+            match define_scan_loop(&mut module, &mut ctx, &mut bctx, id, rl, &fn_ids, &host) {
                 Some(()) => scan_ids.push(Some(id)),
                 None => scan_ids.push(None),
             }
@@ -707,6 +721,9 @@ pub fn build(
 
     Some(Jit {
         _module: module,
+        _budget: budget.cloned(),
+        // Only code that compares against the wire holds it: with a budget, the fuel's poll does.
+        _wire: if budget.is_none() { wire.cloned() } else { None },
         by_name,
         cap_fns,
         reduce_ptrs,
@@ -1050,10 +1067,120 @@ fn define_array_kernels(
 struct HostFns {
     unary: HashMap<&'static str, FuncId>,
     pow: FuncId,
+    /// The run's limits (ADR 0074), when it has any: code is generated with a step at each
+    /// function entry, tail-call hop and loop element, and without one otherwise.
+    poll: Option<Poll>,
+}
+
+/// What generated code watches (ADR 0074), by address.
+#[derive(Clone, Copy)]
+enum Watched {
+    /// A budget's fuel: the steps left before the slow path.
+    Fuel(i64),
+    /// A wire's ceiling: 0 once it has tripped; and its fuel, the VM's, which code that stops
+    /// at the ceiling sets to -1 as it stops, for the VM's test after each native call.
+    Ceiling(i64, i64),
+}
+
+/// Where generated code takes its steps or looks at the wire (ADR 0074): with a budget, the
+/// address of its fuel, which each step decrements, and the helper it calls when that goes
+/// negative ([`crate::limits::helix_jit_poll`]: `1` means stop); with only a wire, the address
+/// of its ceiling, which each step compares with 0.
+#[derive(Clone, Copy)]
+enum Poll {
+    Fuel { fuel: i64, func: FuncId },
+    Ceiling { addr: i64, fuel: i64 },
+}
+
+/// A compiled function's entry step. A stop returns zero at once — what the native caller
+/// then computes is discarded with it — so after a trip every call returns and every loop
+/// exits on its next step: a recursion that is not a loop (`fib(60)`) unwinds in as many
+/// returns as it is deep, rather than finishing its tree one poll per call.
+fn emit_entry_step(b: &mut FunctionBuilder, module: &mut JITModule, poll: Option<Poll>, ty: Type) {
+    if poll.is_none() {
+        return;
+    }
+    let stop = b.create_block();
+    // `emit_step` leaves the builder in its empty continuation; fill the stop block, then return.
+    let Some(cont) = emit_step(b, module, poll, Some(stop)) else {
+        return;
+    };
+    b.switch_to_block(stop);
+    b.seal_block(stop);
+    b.set_cold_block(stop);
+    let z = if ty == F64 { b.ins().f64const(0.0) } else { b.ins().iconst(ty, 0) };
+    b.ins().return_(&[z]);
+    b.switch_to_block(cont);
+}
+
+/// One step in generated code: decrement the fuel and, past zero, call the poll helper; or
+/// compare the wire's ceiling with 0. With `on_stop`, a stop branches there (a loop's exit,
+/// which returns what it has; the VM raises the limit before anything reads it, so the value
+/// is never used); without, the code goes on. Nothing at all when the run has neither.
+/// Answers the block it leaves the builder in (the code after the step), if it emitted one.
+fn emit_step(b: &mut FunctionBuilder, module: &mut JITModule, poll: Option<Poll>, on_stop: Option<Block>) -> Option<Block> {
+    match poll {
+        None => None,
+        Some(Poll::Ceiling { addr, fuel }) => {
+            // An atomic load: another thread stores the 0, and a plain load of an address no
+            // store in the loop touches may be hoisted out of it. On x86-64 it is a plain `mov`.
+            let a = b.ins().iconst(I64, addr);
+            let c = b.ins().atomic_load(I64, MemFlagsData::trusted(), a);
+            let cont = b.create_block();
+            match on_stop {
+                Some(exit) => {
+                    // Stopping: the VM's fuel to -1 first (atomic: parallel kernels' workers
+                    // stop together), so the VM raises the stop before it uses the value.
+                    let stopping = b.create_block();
+                    b.ins().brif(c, cont, &[], stopping, &[]);
+                    b.set_cold_block(stopping);
+                    b.switch_to_block(stopping);
+                    b.seal_block(stopping);
+                    let fa = b.ins().iconst(I64, fuel);
+                    let m1 = b.ins().iconst(I64, -1);
+                    b.ins().atomic_store(MemFlagsData::trusted(), m1, fa);
+                    b.ins().jump(exit, &[]);
+                }
+                None => {
+                    b.ins().jump(cont, &[]);
+                }
+            }
+            b.switch_to_block(cont);
+            b.seal_block(cont);
+            Some(cont)
+        }
+        Some(Poll::Fuel { fuel, func }) => {
+            let addr = b.ins().iconst(I64, fuel);
+            let f = b.ins().load(I64, MemFlagsData::trusted(), addr, 0);
+            let f2 = b.ins().iadd_imm_s(f, -1);
+            b.ins().store(MemFlagsData::trusted(), f2, addr, 0);
+            let low = b.ins().icmp_imm_s(IntCC::SignedLessThan, f2, 0);
+            let slow = b.create_block();
+            let cont = b.create_block();
+            b.ins().brif(low, slow, &[], cont, &[]);
+            b.set_cold_block(slow);
+            b.switch_to_block(slow);
+            b.seal_block(slow);
+            let fref = module.declare_func_in_func(func, b.func);
+            let call = b.ins().call(fref, &[]);
+            let stop = b.inst_results(call)[0];
+            match on_stop {
+                Some(exit) => {
+                    b.ins().brif(stop, exit, &[], cont, &[]);
+                }
+                None => {
+                    b.ins().jump(cont, &[]);
+                }
+            }
+            b.switch_to_block(cont);
+            b.seal_block(cont);
+            Some(cont)
+        }
+    }
 }
 
 impl HostFns {
-    fn declare(module: &mut JITModule) -> Option<HostFns> {
+    fn declare(module: &mut JITModule, watch: Option<Watched>) -> Option<HostFns> {
         let mut sig1 = module.make_signature();
         sig1.call_conv = c_abi(module);
         sig1.params.push(AbiParam::new(F64));
@@ -1069,7 +1196,18 @@ impl HostFns {
         sig2.params.push(AbiParam::new(F64));
         sig2.returns.push(AbiParam::new(F64));
         let pow = module.declare_function("jit_host_pow", Linkage::Import, &sig2).ok()?;
-        Some(HostFns { unary, pow })
+        let poll = match watch {
+            Some(Watched::Fuel(fuel)) => {
+                let mut sig0 = module.make_signature();
+                sig0.call_conv = c_abi(module);
+                sig0.returns.push(AbiParam::new(I64));
+                let func = module.declare_function("helix_jit_poll", Linkage::Import, &sig0).ok()?;
+                Some(Poll::Fuel { fuel, func })
+            }
+            Some(Watched::Ceiling(addr, fuel)) => Some(Poll::Ceiling { addr, fuel }),
+            None => None,
+        };
+        Some(HostFns { unary, pow, poll })
     }
 
     /// Call the unary host function for `name` on an `f64`. The analyses admit only names
@@ -1198,6 +1336,9 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("ceil", jit_libcall_ceil as *const () as *const u8);
     builder.symbol("floor", jit_libcall_floor as *const () as *const u8);
     builder.symbol("trunc", jit_libcall_trunc as *const () as *const u8);
+    // ADR 0074: the helper generated code calls when its fuel runs out (declared only when the
+    // run has limits).
+    builder.symbol("helix_jit_poll", crate::limits::helix_jit_poll as *const () as *const u8);
     Some(JITModule::new(builder))
 }
 
@@ -1223,6 +1364,7 @@ fn define_scan_loop<'a>(
     fid: FuncId,
     rl: &'a crate::bytecode::ReduceLoop,
     fn_ids: &HashMap<&'a str, FuncId>,
+    host: &HostFns,
 ) -> Option<()> {
     ctx.func.signature.call_conv = c_abi(module);
     for _ in 0..5 {
@@ -1274,6 +1416,8 @@ fn define_scan_loop<'a>(
 
     b.switch_to_block(body_blk);
     b.seal_block(body_blk);
+    // Each element is a step (ADR 0074); a stop leaves by the exit with what it has.
+    emit_step(&mut b, module, host.poll, Some(exit_blk));
     let r = gen_value(&mut b, &rl.bodies[0], &mut vars, fn_ids, module, NumKind::Int);
     b.def_var(acc, r);
     let jv = b.use_var(j);
@@ -1438,7 +1582,11 @@ fn define_reduce_loop(
     // add is associative + commutative, so `init + Σ term` is BIT-IDENTICAL regardless of grouping —
     // ~2.3× per core (breaks the latency chain). The caps/index machinery rides `vars` unchanged; a
     // range under the length K degrades gracefully to the tail (== the single-accumulator loop).
-    if let Some(term) = reduce_multiacc_term(rl) {
+    // Not under a budget (ADR 0074): the single-accumulator loop below steps once per element,
+    // so a limit trips on the element it would trip on everywhere else.
+    if host.poll.is_none()
+        && let Some(term) = reduce_multiacc_term(rl)
+    {
         const K: i64 = 4;
         // `main_end = start + (n/K)*K` — the largest K-multiple within `[start,end)`, computed once
         // (i128-safe span is already VM-capped at 100M), so the strided loop never overflows `x+K`.
@@ -1554,6 +1702,8 @@ fn define_reduce_loop(
 
     b.switch_to_block(body_blk);
     b.seal_block(body_blk);
+    // Each element is a step (ADR 0074); a stop leaves by the exit with what it has.
+    emit_step(&mut b, module, host.poll, Some(exit_blk));
     let mut vars: HashMap<&str, Variable> = HashMap::new();
     if scalar {
         vars.insert(rl.pa.as_str(), acc_vars[0]);
@@ -1824,6 +1974,8 @@ fn define_array_kernel<'a>(
 
     b.switch_to_block(body_blk);
     b.seal_block(body_blk);
+    // Each element is a step (ADR 0074); a stop leaves by the exit with what it has.
+    emit_step(&mut b, module, host.poll, Some(exit_blk));
     // elem = src[i]
     let iv2 = b.use_var(i_var);
     let ioff = b.ins().imul_imm_s(iv2, 8);
@@ -2108,6 +2260,8 @@ fn define_fused_kernel<'a>(
     // body: load the element, run stages, run the sink.
     b.switch_to_block(body);
     b.seal_block(body);
+    // Each element is a step (ADR 0074); a stop leaves by the exit with what it has.
+    emit_step(&mut b, module, host.poll, Some(exit));
     let elem = if k.source_is_range {
         b.use_var(idx_var) // the counter value itself
     } else {
@@ -2276,6 +2430,8 @@ struct TailLoop<'p> {
     hdr: Block,
     exit: Block,
     ret: Variable,
+    /// The run's step point, for each hop (ADR 0074).
+    poll: Option<Poll>,
 }
 
 /// Generate a tail-self-recursive function body as a native loop. Tail positions — `if`
@@ -2339,6 +2495,8 @@ fn gen_tail<'a>(
             for (var, v) in tl.params.iter().zip(argv) {
                 b.def_var(*var, v);
             }
+            // The hop is a step; a stop leaves the loop with what `ret` holds.
+            emit_step(b, module, tl.poll, Some(tl.exit));
             b.ins().jump(tl.hdr, &[]);
         }
         other => {
@@ -2798,6 +2956,7 @@ fn gen_tail_mixed<'a>(
             for (var, v) in tl.params.iter().zip(argv) {
                 b.def_var(*var, v);
             }
+            emit_step(b, module, tl.host.poll, Some(tl.exit));
             b.ins().jump(tl.hdr, &[]);
         }
         other => {
@@ -4061,7 +4220,7 @@ mod tests {
     #[test]
     fn generated_code_uses_this_targets_c_convention() {
         if !crate::jit::target_supported() {
-            assert!(build(&[], &[], &[], &[], &[], &[], &[]).is_none());
+            assert!(build(&[], &[], &[], &[], &[], &[], &[], None, None).is_none());
             return;
         }
         let module = make_module().expect("the JIT module builds on a supported target");

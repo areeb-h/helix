@@ -363,6 +363,13 @@ pub enum Op {
     /// The catch target: wrap the caught error message (top of stack) in the
     /// err-record `{ok:false, value:missing, error:msg}`.
     TryErr,
+    /// `within(limits, f)` (ADR 0074): pop `f` and the limits, check them, open a scope of
+    /// limits, install a handler resuming at the operand (a `TryErr`), and push `f` back for
+    /// the `CallValue` that follows.
+    WithinBegin(u32),
+    /// `f` returned: close the scope and the handler, wrap the value in the ok-record and
+    /// jump to the operand.
+    WithinOk(u32),
     /// Discard the top of the stack (an expression-statement's value).
     Pop,
     /// Return the top of the stack from the current function frame.
@@ -880,4 +887,7 @@ pub struct Program {
     /// name to a global's runtime value inside a DataFrame predicate
     /// (`df.where(age > threshold)`) — the column-verb `resolve_var`.
     pub global_names: std::rc::Rc<Vec<String>>,
+    /// The lines of the program's `within` calls (ADR 0074): one outside the standard library
+    /// makes it run with limits (`run::run_program_then`).
+    pub within_lines: Vec<usize>,
 }

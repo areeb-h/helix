@@ -619,6 +619,8 @@ mod tests {
             // anywhere else. Like `app_window` it opens no port and connects to nothing: its
             // requests come only from the host that embeds the runtime.
             "host_link",
+            // Limits on one call (ADR 0074): it can only stop work sooner, and reaches nothing.
+            "within",
         ];
         for b in crate::registry::BUILTINS {
             if b.pure || effect_of(b.path).gated() {

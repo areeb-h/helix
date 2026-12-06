@@ -4,7 +4,7 @@ A running note so the thread is not lost between sessions. **Newest first.** Eve
 is measured or gated unless it says otherwise — a claim without a number in this file is a
 claim nobody checked.
 
-Last updated: 2026-11-29 (the Released list and "In flight"; the sections below them are
+Last updated: 2026-12-05 (the Released list and "In flight"; the sections below them are
 dated by the release they describe).
 
 ---
@@ -120,8 +120,19 @@ carries one has to be cut as `minor` by hand. This cycle is one.
 
 ## In flight for the next release
 
-Nothing yet: everything that was on `main` since v0.15.0 is in v0.16.0. After the tag,
-`scripts/post-release.sh 0.16.0` re-arms the tree and reopens CHANGELOG.md's "Unreleased".
+- **Interruption and budgets** (ADR 0074, milestone 1, 2026-12-05). `App::stop` ends an
+  app mid-`update`; `helix run --timeout`, `--steps`, `--count-steps`; `within(limits, f)`. An
+  infinite loop — a tail loop, deep recursion, a comprehension over a huge range, nested short
+  stages, a JIT-compiled loop — stops within its deadline on all three engines
+  (`tests/cli.rs`, the `NEVER_ENDS` programs), and an embedded host stops one mid-`update`
+  (`tests/embed.rs`). A stop or a deadline is a trip wire: it drops the call-depth ceiling the
+  engines already compared with, so with no limit nothing is counted and no clock is read.
+  Against `main`: every command-line benchmark equal or faster, per event and start-up within
+  0.1% (a clock tick +0.12%), the phone build +172 KB (the tables and the size budget are in
+  the ADR). Steps are counted only when asked for,
+  the same count on every engine. Not yet observing a stop: `sqlite_query`, PostgreSQL
+  statements, `python` and `polars` (plans in the ADR); data-proportional builtins are bounded
+  by ADR 0024's caps.
 
 ## What landed in v0.12.0
 

@@ -15,10 +15,12 @@ Stripped, x86_64 Linux. A figure is only as current as its date: re-measure (`st
 | default | — | `gate` | 21.1 MB | 2026-11-02 |
 | appliance (ADR 0032) | `--no-default-features --features appliance` | `gate` | 14.0 MB | 2026-11-02 |
 | oracle: default + polars | `--features dataframes` | `gate` | 82.2 MB | 2026-11-02 |
-| mobile, x86_64 | `--no-default-features --features mobile` | `release` | 16.1 MB | 2026-11-28 |
-| mobile, `aarch64-linux-android` | the same, cross-built in CI | `release` | 11.5 MB (CI budget 12.7 MB) | 2026-11-28 |
+| mobile, x86_64 | `--no-default-features --features mobile` | `release` | 16.9 MB (16,920,080 B) | 2026-12-05 |
+| mobile, `aarch64-linux-android` | the same, cross-built (NDK r30, API 28) | `release` | 12.2 MB (12,174,552 B; CI budget 12.7 MB) | 2026-12-05 |
 
-The appliance and oracle rows were not re-measured on 2026-11-28; the default build grew 2.2 MB
+The phone rows of 2026-12-05 are ADR 0074's measurement: `main` (12132fe, with the condition
+change) was 16,709,328 and 12,002,712 bytes, and interruption and budgets add 210,752 and
+171,840 (the ADR breaks them down). The appliance and oracle rows were not re-measured on 2026-11-28; the default build grew 2.2 MB
 between the two dates. SQLite (`db`) and PostgreSQL (`postgres`) are in none of these builds.
 
 > **Dateline 2026-09-01 (v0.9.0) — this document is now history, and says so at the top

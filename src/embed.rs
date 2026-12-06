@@ -28,7 +28,8 @@
 //! **Frames** go out through [`Config::on_frame`] and **output** (`print`, `emit`, `write`,
 //! `elog`) through [`Config::on_output`], both called on the runtime's thread — marshalling a
 //! frame to the platform's UI thread is the host's job, and a callback must not wait for the
-//! thread that calls [`App::stop`], which waits for the runtime. **Events** go in through
+//! thread that calls [`App::stop`], which stops the program wherever it is and then waits for
+//! the runtime's thread. **Events** go in through
 //! [`App::send`] from any thread. The frames and events are exactly those of the frame
 //! protocol (`docs/frames.md`): the first frame is the whole screen, the rest are patches, the
 //! same bytes the command line sends a browser over SSE for the same events.
@@ -92,7 +93,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -371,7 +371,8 @@ impl std::error::Error for ModelError {}
 pub struct App {
     tx: Option<Sender<Incoming>>,
     thread: Option<JoinHandle<Exit>>,
-    stopping: Arc<AtomicBool>,
+    /// The runtime's trip wire (ADR 0074): `stop` trips it.
+    stopping: Arc<crate::limits::Wire>,
     hold: Option<crate::launch::Running<'static>>,
 }
 
@@ -388,7 +389,7 @@ impl App {
         // The receiver is alive (it is here), so this cannot fail.
         let _ = tx.send(subscribe);
         let (ready_tx, ready_rx) = sync_channel::<Result<(), StartError>>(1);
-        let stopping = Arc::new(AtomicBool::new(false));
+        let stopping = crate::limits::Wire::new(None);
         let stop_flag = stopping.clone();
         let runtime = Runtime { program, args, record, restore, on_frame, on_output, rx, ready: ready_tx, stopping: stop_flag };
         let thread = std::thread::Builder::new()
@@ -482,17 +483,25 @@ impl App {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
-    /// Stop the app: its loop ends at its next wait, the runtime's thread is joined, and this is
-    /// how it ended — [`Exit::Stopped`], or how it had already ended by itself. No frame and no
-    /// output arrive after this returns.
+    /// Stop the app: the program ends wherever it is — waiting for an event, or in the middle of
+    /// an `update` or a `view`, at its next function call, comprehension chunk or slice of a
+    /// wait (ADR 0074: a stop is an error no `try` catches) — the runtime's thread is joined,
+    /// and this is how it ended: [`Exit::Stopped`], or how it had already ended by itself. No
+    /// frame and no output arrive after this returns. To give an `update` a deadline, call this
+    /// from a timer of your own: the runtime starts none.
     pub fn stop(mut self) -> Exit {
         self.end()
     }
 
     fn end(&mut self) -> Exit {
-        self.stopping.store(true, Ordering::SeqCst);
-        // Letting go of the link is the stop: the loop's next wait sees it (`localnet`).
+        // The wire is the stop (ADR 0074): the program's next call sees it, mid-`update` or
+        // mid-`view`, and so do a `sleep` (woken by the unpark) and the loop's wait (woken by
+        // letting go of the link).
+        self.stopping.stop();
         drop(self.tx.take());
+        if let Some(t) = &self.thread {
+            t.thread().unpark();
+        }
         let exit = match self.thread.take() {
             Some(t) => t.join().unwrap_or_else(|p| Exit::Panicked(panic_text(&*p))),
             None => Exit::Stopped,
@@ -521,7 +530,7 @@ struct Runtime {
     on_output: OnOutput,
     rx: Receiver<Incoming>,
     ready: SyncSender<Result<(), StartError>>,
-    stopping: Arc<AtomicBool>,
+    stopping: Arc<crate::limits::Wire>,
 }
 
 impl Runtime {
@@ -557,6 +566,9 @@ impl Runtime {
             }),
             restore,
         }));
+        // The run's wire is the host's stop (ADR 0074): every call compares against it, so
+        // `stop` ends the program wherever it is.
+        crate::limits::request(Some(crate::limits::Request { wire: Some(stopping.clone()), ..Default::default() }));
         crate::tape::record_to(record.map(PathBuf::into_os_string));
         let ran = match program {
             Program::Source { name, text } => crate::run::run_entry(crate::run::Entry::Source(name, text), &args, "app", &mut said(&ready)),
@@ -572,7 +584,7 @@ impl Runtime {
     }
 
     /// How the run ended, and — when it ended before running — `start`'s answer.
-    fn finish(ran: Result<(), String>, ready: &SyncSender<Result<(), StartError>>, stopping: &AtomicBool) -> Exit {
+    fn finish(ran: Result<(), String>, ready: &SyncSender<Result<(), StartError>>, stopping: &crate::limits::Wire) -> Exit {
         // The pipeline did not reach the engine: a load error, a ceiling refused, or `--help`
         // answered. `start` is still waiting for this (once it has its answer, nothing reads the
         // channel again, and a send to it fails quietly).
@@ -583,7 +595,7 @@ impl Runtime {
         });
         match ran {
             Ok(()) => Exit::Finished,
-            Err(e) if stopping.load(Ordering::SeqCst) && e.starts_with(&format!("error: {}\n", crate::localnet::HOST_STOPPED)) => Exit::Stopped,
+            Err(e) if stopping.stopped() && e.starts_with(&format!("error: {}\n", crate::localnet::HOST_STOPPED)) => Exit::Stopped,
             Err(e) => Exit::Failed(e),
         }
     }

@@ -1429,7 +1429,15 @@ pub static BUILTIN_DOCS: &[DocEntry] = &[
         doc: "Pause the program for ms milliseconds (wall clock; fractional ms honoured).",
         example: "sleep(250)",
         example_out: "",
-        notes: "",
+        notes: "Ends early with the run's own limit when `--timeout`, a `within` deadline or the embedding host's stop comes first (ADR 0074).",
+    },
+    DocEntry {
+        name: "within",
+        sig: "within(limits, f)",
+        doc: "Call f() under limits of its own — {ms?, steps?} — and answer like try: {ok, value, error, help}.",
+        example: "within({steps: 1000}, () => range(10).map(it * 2))",
+        example_out: "{error: missing, help: missing, ok: true, value: [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]}",
+        notes: "A STEP is one call of a function (f's own call included) or one element entering map, filter, where, count_where, position, any, all, reduce, scan or map_values; builtins take none. The count is the same on every engine, so a step limit trips at the same place every run. `ms` is wall-clock time from the call. When f runs past either, within answers {ok: false, error: \"…\"} and the program goes on; any other error of f's is answered the same way. A limit is NOT an error `try` can catch: a run's own `--steps`/`--timeout`, an enclosing within's limit, or the host's stop passes through every try (and every inner within) to the scope that set it. Call it directly, never as a method or a value. Keywords: timeout, deadline, budget, fuel, sandbox, limit, interrupt.",
     },
 ];
 
