@@ -16,9 +16,10 @@
     `a3a029a`). Section D extends it to every effect an app performs.
   - [ADR 0074](https://github.com/areeb-h/helix/blob/claude/budgets/docs/adr/0074-interruption-and-budgets.md)
     (branch `claude/budgets`): the stop wire, per runtime. Section D's tasks use it.
-  - [ADR 0079](https://github.com/areeb-h/helix/blob/claude/perf-gates/docs/adr/0079-performance-gates-in-ci.md)
-    (branch `claude/perf-gates`): the gates every cost below is held to (report at 0.3%, fail at
-    1%).
+  - [ADR 0079](0079-performance-gates-in-ci.md): the gates every cost below is held to (fail at
+    3× each group's measured noise, never under 0.05%; only a correctness or security fix lets a
+    number go up).
+  - [ADR 0088](0088-engines.md): the engines' roles; the VM is the only engine on phones.
   - [ADR 0076](https://github.com/areeb-h/helix/blob/claude/std-compiled/docs/adr/0076-std-front-end-once.md)
     (branch `claude/std-compiled`): where start-up goes, and the cut that does std's half of the
     front end once.
