@@ -281,6 +281,7 @@ rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 default = ["http", "mimalloc", "native-df", "bio", "jit", "regex"]
 # Swap in the mimalloc global allocator (a pure runtime win; see src/main.rs).
 mimalloc = ["dep:libmimalloc-sys"]
+mimalloc-secure = ["mimalloc", "libmimalloc-sys/secure"]
 # `http_get` — fetch data over HTTP(S) from a Helix program.
 http = ["dep:ureq"]
 # The polars DataFrame engine behind the ADR 0012 seam — since ADR 0033 Stage 4 the ORACLE,
@@ -350,7 +351,7 @@ appliance = ["http", "mimalloc", "native-df"]
 # UI app, and an app that wants one builds `--features mobile,db`. Listed member by member
 # rather than as `appliance` + `regex`, so a change to the server profile cannot change
 # what ships on a phone.
-mobile = ["http", "mimalloc", "native-df", "regex"]
+mobile = ["http", "mimalloc-secure", "native-df", "regex"]
 # Enable the embedded-CPython bridge: `cargo build --features python`. It hands whole
 # frames across via Arrow, and the polars crate (with pyo3-polars) is how it carries them:
 # a frame of EITHER engine converts to that exactly (src/backend/polars.rs, `to_python_df`)

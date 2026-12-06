@@ -122,6 +122,8 @@ jobs:
           perf --version || ls /usr/lib/linux-tools*/ || true
           export PATH="$(ls -d /usr/lib/linux-tools/*/ 2>/dev/null | head -1):$PATH"
           python3 bench/perf/alloc_perfstat.py target/perfgate/perfgate "$SCUDO" 5
+          echo "ALLOC pass secure-mimalloc callgrind"
+          python3 bench/perf/run.py noise --bin-dir target/perfgate/perfgate --group "$G" --runs $RUNS --out perf-mi.json
       - name: Keep the numbers
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
