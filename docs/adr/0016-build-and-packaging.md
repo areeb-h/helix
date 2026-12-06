@@ -54,6 +54,17 @@ Three facts shaped the design:
    `src/main.rs`). One millisecond keeps the immediate purge's RSS and the delayed
    purge's throughput. One allocator across glibc/musl/macOS/Windows; the documented
    fix for musl's malloc; safe with the `python` feature.
+
+   *Amended 2026-12:* the allocator is `helix::Allocator` (`src/alloc.rs`), not the
+   `mimalloc` crate's `MiMalloc`. `MiMalloc` sends every allocation to `mi_malloc_aligned`,
+   and in mimalloc v3 that call over-allocates from the next size class whenever its fast path
+   misses on a size that is not a power of two, without refilling the class's page, so the
+   miss repeats (39% more allocator instructions on a loop of 24- to 96-byte objects, and an
+   event the gate measured two ways depending on which classes were in that state).
+   `helix::Allocator` calls `mi_malloc`, `mi_zalloc` and `mi_realloc` when the alignment is at
+   most a word, or at most 16 and no larger than the size (std's `System` rule, plus the word
+   alignment every mimalloc block has), and the aligned calls otherwise. The options above are
+   unchanged.
 2. **Profile-guided optimization on x86_64-unknown-linux-gnu only** — the sole target
    where the JIT exists and cargo-pgo is fully supported natively. Instrument with thin
    LTO (throwaway), train on the representative `bench/crosslang` workloads (B1–B7, JIT
