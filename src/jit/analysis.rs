@@ -178,22 +178,33 @@ fn reaches<'p>(program: &'p [Stmt], e: &Expr, path: &mut Vec<&'p str>, done: &mu
 }
 
 /// Whether `e` is built only of the forms an inlined body may hold ([`reads_only`]'s, whatever
-/// the names): a body with anything else (a string, a record, a list) cannot become a kernel
-/// by inlining, so [`inline_calls`] asks nothing of its calls.
-fn inline_shape(e: &Expr) -> bool {
+/// the names), and so may become a kernel by inlining: a body with anything else (a string, a
+/// record, a list) cannot, and nothing is asked of its calls. Sets `any` once a call in it may
+/// be inlined: one to a function [`inline_in`] would replace, with arguments it admits. One
+/// walk, so a body that declines costs that and no more.
+fn inline_scan(e: &Expr, binders: &[&str], inlinable: &dyn Fn(&str) -> Option<Inlinable>, any: &mut bool) -> bool {
+    let mut go = |x: &Expr| inline_scan(x, binders, inlinable, any);
     match e {
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Ident { .. } => true,
-        Expr::Unary { expr, .. } => inline_shape(expr),
-        Expr::Binary { left, right, .. } | Expr::Index { recv: left, index: right, .. } => {
-            inline_shape(left) && inline_shape(right)
+        Expr::Unary { expr, .. } => go(expr),
+        Expr::Binary { left, right, .. } | Expr::Index { recv: left, index: right, .. } => go(left) && go(right),
+        Expr::If { cond, then_branch, else_branch, .. } => go(cond) && go(then_branch) && go(else_branch),
+        Expr::Call { name, args, .. } => {
+            if !args.iter().all(&mut go) {
+                return false;
+            }
+            if !*any
+                && !binders.contains(&name.as_str())
+                && args.iter().all(inline_arg_ok)
+                && inlinable(name).is_some_and(|f| f.0.len() == args.len())
+            {
+                *any = true;
+            }
+            true
         }
-        Expr::If { cond, then_branch, else_branch, .. } => {
-            inline_shape(cond) && inline_shape(then_branch) && inline_shape(else_branch)
-        }
-        Expr::Call { args, .. } => args.iter().all(inline_shape),
-        Expr::Method { recv, args, named, .. } => named.is_empty() && inline_shape(recv) && args.iter().all(inline_shape),
-        Expr::Lambda { defaults, body, .. } => defaults.is_empty() && inline_shape(body),
-        Expr::Let { bindings, body, .. } => bindings.iter().all(|(_, v)| inline_shape(v)) && inline_shape(body),
+        Expr::Method { recv, args, named, .. } => named.is_empty() && go(recv) && args.iter().all(go),
+        Expr::Lambda { defaults, body, .. } => defaults.is_empty() && go(body),
+        Expr::Let { bindings, body, .. } => bindings.iter().all(|(_, v)| go(v)) && go(body),
         _ => false,
     }
 }
@@ -284,16 +295,8 @@ fn subst_params(e: &mut Expr, map: &[(&str, &Expr)], arg_names: &[&str], bound: 
 /// Asked of a kernel body only once the body as written has declined, so a body that
 /// compiled before compiles as it did.
 pub fn inline_calls(body: &Expr, binders: &[&str], inlinable: &dyn Fn(&str) -> Option<Inlinable>) -> Option<Expr> {
-    if !inline_shape(body) {
-        return None;
-    }
     let mut any = false;
-    crate::visit::walk_expr(body, &mut |x| {
-        if let Expr::Call { name, .. } = x {
-            any |= !binders.contains(&name.as_str()) && inlinable(name).is_some();
-        }
-    });
-    if !any {
+    if !inline_scan(body, binders, inlinable, &mut any) || !any {
         return None;
     }
     let mut out = body.clone();
