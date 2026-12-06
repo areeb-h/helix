@@ -14,7 +14,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use crate::ast::{BinOp, Expr, Stmt, UnOp};
-use crate::bytecode::{CaptureKind, Op};
+use crate::bytecode::CaptureKind;
 
 #[allow(unused_imports)]
 use super::*;
@@ -1349,33 +1349,36 @@ pub fn lazy<'p>(program: &'p [Stmt], prog: &'p crate::bytecode::Program, tuning:
         return None;
     }
     let sites = Sites::of(prog);
-    // A function that calls itself is a loop: every call of it is many. What the bytecode
-    // compiler made of it says so without another pass over the source.
-    let mut calls_self: HashSet<&'p str> = HashSet::new();
-    for (i, chunk) in prog.funcs.iter().enumerate().skip(1) {
-        let own = |idx: &u32| *idx as usize == i;
-        if chunk.code.iter().any(|op| matches!(op, Op::CallFn { idx, .. } | Op::TailCallFn { idx, .. } if own(idx))) {
-            calls_self.insert(prog.func_names[i].as_str());
-        }
-    }
     let int_fns: &HashSet<String> = &prog.jit_fns;
     let mixed_fns: &MixedSigTable = &prog.mixed_sigs;
-    // A COLD entry for every function that may compile: the VM counts its calls in it.
-    let tables = Tables::new(|s| site_count(&sites, s), Slot::Unasked);
-    {
-        let mut fns = tables.fns.borrow_mut();
-        for (i, name) in prog.func_names.iter().enumerate().skip(1) {
-            let is_loop = calls_self.contains(name.as_str());
-            if int_fns.contains(name) || mixed_fns.contains_key(name) || is_loop {
-                let mut nf = NativeFn::none(prog.funcs[i].n_params);
-                nf.heat = if is_loop { 1 } else { tuning.fn_calls.max(1) };
-                fns.insert(name.clone(), nf);
-            }
-        }
-        if fns.is_empty() && sites.is_empty() {
-            return None;
+    // A COLD entry, by index, for every function that may compile: the VM counts its calls
+    // in it. A function that calls itself is a loop, every call of it many, so it is hot at
+    // its first; the bytecode compiler says which (`Chunk::calls_self`). Made without hashing
+    // a name per function: only the few that may compile are looked for.
+    let cold = |i: usize, heat: u32| {
+        let mut nf = NativeFn::none(prog.funcs[i].n_params);
+        nf.heat = heat;
+        Some(nf)
+    };
+    let mut cells: Vec<Option<NativeFn>> = vec![None; prog.funcs.len()];
+    let mut calls_self: HashSet<&'p str> = HashSet::new();
+    for (i, chunk) in prog.funcs.iter().enumerate().skip(1) {
+        if chunk.calls_self {
+            calls_self.insert(prog.func_names[i].as_str());
+            cells[i] = cold(i, 1);
         }
     }
+    for name in int_fns.iter().chain(mixed_fns.keys()) {
+        for (i, n) in prog.func_names.iter().enumerate().skip(1) {
+            if n == name && cells[i].is_none() {
+                cells[i] = cold(i, tuning.fn_calls.max(1));
+            }
+        }
+    }
+    if sites.is_empty() && cells.iter().all(Option::is_none) {
+        return None;
+    }
+    let tables = Tables::new(|s| site_count(&sites, s), Slot::Unasked);
     let state = Lazy {
         program,
         sites,
@@ -1389,7 +1392,12 @@ pub fn lazy<'p>(program: &'p [Stmt], prog: &'p crate::bytecode::Program, tuning:
         waiting: Default::default(),
         fns: HashMap::new(),
     };
-    Some(Jit::new(tables, sites.families(), 0, tuning, Engine::Lazy(std::cell::RefCell::new(state))))
+    let jit = Jit::new(tables, sites.families(), 0, tuning, Engine::Lazy(std::cell::RefCell::new(state)));
+    jit.set_fn_cells(crate::jit::FnCells {
+        fns: cells.into_iter().map(std::cell::Cell::new).collect(),
+        caps: prog.funcs.iter().map(|_| std::cell::OnceCell::new()).collect(),
+    });
+    Some(jit)
 }
 
 /// All stages and the reduce sink of a fused pipeline must be JIT-eligible.
@@ -4517,8 +4525,10 @@ mod tests {
                 (nf.i64_ptr.is_some(), nf.f64_ptr.is_some(), nf.mixed.map(|m| m.map(|m| m.float_mask)), nf.arity)
             };
             let eager_fns = eager.as_ref().map(|e| e.tables.fns.borrow().clone()).unwrap_or_default();
-            let cold: Vec<(String, NativeFn)> =
-                lazy.tables.fns.borrow().iter().map(|(n, nf)| (n.clone(), *nf)).collect();
+            let cells = lazy.fn_cells(&prog.func_names, &prog.global_names);
+            let cold: Vec<(String, NativeFn)> = (0..prog.func_names.len())
+                .filter_map(|i| cells.fns[i].get().map(|nf| (prog.func_names[i].clone(), nf)))
+                .collect();
             for (name, mut nf) in cold {
                 assert!(nf.heat > 0, "{}: `{name}` starts settled", path.display());
                 let mut cap = None;

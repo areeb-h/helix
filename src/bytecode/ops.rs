@@ -838,6 +838,10 @@ pub struct Chunk {
     /// Trailing parameter defaults, as values (`(x, n = 10) => …` carries `[10]`). A call
     /// short of `n_params` by at most this many is padded from here (`settle_short`).
     pub defaults: Vec<Value>,
+    /// Whether this named function calls itself: a loop, which the lazy JIT (ADR 0090)
+    /// compiles at its first call.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub calls_self: bool,
 }
 
 /// A fully compiled program ready for the VM. `funcs[0]` is `main`; `funcs[1..]`

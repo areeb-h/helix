@@ -110,6 +110,10 @@ struct Builder {
     /// The capturable environment of the *enclosing* function (its locals + its
     /// upvalues, in enclosing-frame terms). Empty for `main` and top-level `fn`s.
     enclosing: Vec<(String, CaptureSrc)>,
+    /// The function-table index of the named function being compiled, if this is one.
+    own: Option<u32>,
+    /// Whether it calls itself ([`Chunk::calls_self`]).
+    calls_self: bool,
 }
 
 impl Builder {
@@ -123,6 +127,8 @@ impl Builder {
             max_slot: 0,
             upvalues: Vec::new(),
             enclosing: Vec::new(),
+            own: None,
+            calls_self: false,
         }
     }
 
@@ -602,6 +608,7 @@ pub fn compile_with_types(program: &[Stmt], types: Option<crate::types::TypeMap>
         n_params: 0,
         n_locals: main.max_slot,
         defaults: Vec::new(),
+        calls_self: false,
     };
     c.funcs[0] = Some(main_chunk);
 
@@ -690,6 +697,7 @@ fn rejected_fn_chunk(name: &str, arity: u32) -> Chunk {
         n_params: arity,
         n_locals: b.max_slot.max(arity),
         defaults: Vec::new(),
+        calls_self: false,
     }
 }
 
@@ -1384,6 +1392,7 @@ impl Compiler {
         };
 
         let mut fb = Builder::new();
+        fb.own = Some(idx as u32);
         for (pname, _) in params {
             fb.declare_local(pname);
         }
@@ -1407,6 +1416,7 @@ impl Compiler {
             n_params: params.len() as u32,
             n_locals: fb.max_slot,
             defaults: crate::interp::trailing_defaults(defaults),
+            calls_self: fb.calls_self,
         };
         self.funcs[idx] = Some(chunk);
         Ok(idx as u32)
@@ -1464,6 +1474,7 @@ impl Compiler {
             n_params: params.len() as u32,
             n_locals: fb.max_slot,
             defaults: defaults.iter().filter_map(crate::interp::const_default_value).collect(),
+            calls_self: false,
         };
         self.funcs[idx as usize] = Some(chunk);
         Ok((idx, captures))
@@ -1742,6 +1753,7 @@ impl Compiler {
                         for a in args {
                             self.compile_expr(b, a)?;
                         }
+                        b.calls_self |= b.own == Some(idx);
                         b.emit(Op::CallFn { idx, nargs: args.len() as u32 }, *line, *col);
                     }
                     // A value-bound function: load the value, then the args, and

@@ -565,8 +565,16 @@ impl<'p> Jit<'p> {
         }
     }
 
+    /// Start with `cells` as the functions' entries by index ([`Jit::fn_cells`]): the lazy
+    /// JIT's cold entries, made with the JIT.
+    #[cfg(feature = "jit")]
+    pub(crate) fn set_fn_cells(&self, cells: FnCells) {
+        let _ = self.fn_cells.set(cells);
+    }
+
     /// The functions' entries by index for a program whose functions are `func_names` and
-    /// globals `global_names`, made the first time it is asked for.
+    /// globals `global_names`, made the first time it is asked for (the lazy JIT's are made
+    /// with it).
     pub fn fn_cells(&self, func_names: &[String], global_names: &[String]) -> &FnCells {
         self.fn_cells.get_or_init(|| FnCells {
             fns: func_names.iter().map(|n| std::cell::Cell::new(self.lookup(n))).collect(),
