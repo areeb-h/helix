@@ -716,36 +716,26 @@ fn diff_node(old: &Node, new: &Node, path: &mut Vec<usize>, ops: &mut Vec<Value>
         (
             Node::El { tag: ta, key: ka, attrs: aa, kids: ca },
             Node::El { tag: tb, key: kb, attrs: ab, kids: cb },
-        ) if ta == tb && ka == kb => diff_el(aa, ab, ca, cb, path, ops),
+        ) if ta == tb && ka == kb => {
+            let set: Vec<Value> = ab
+                .iter()
+                .filter(|(k, v)| aa.iter().find(|(ok, _)| ok == k).map(|(_, ov)| ov) != Some(v))
+                .map(|(k, v)| Value::array(vec![s(k), s(v)]))
+                .collect();
+            let remove: Vec<Value> =
+                aa.iter().filter(|(k, _)| !ab.iter().any(|(nk, _)| nk == k)).map(|(k, _)| s(k)).collect();
+            if !set.is_empty() || !remove.is_empty() {
+                ops.push(op(vec![
+                    ("op", s("attrs")),
+                    ("path", path_value(path)),
+                    ("set", Value::array(set)),
+                    ("remove", Value::array(remove)),
+                ]));
+            }
+            diff_kids(ca, cb, path, ops);
+        }
         _ => ops.push(op(vec![("op", s("replace")), ("path", path_value(path)), ("node", wire(new))])),
     }
-}
-
-/// Two elements of the same tag and key: their attributes, then their children.
-fn diff_el(
-    aa: &[(String, String)],
-    ab: &[(String, String)],
-    ca: &[Node],
-    cb: &[Node],
-    path: &mut Vec<usize>,
-    ops: &mut Vec<Value>,
-) {
-    let set: Vec<Value> = ab
-        .iter()
-        .filter(|(k, v)| aa.iter().find(|(ok, _)| ok == k).map(|(_, ov)| ov) != Some(v))
-        .map(|(k, v)| Value::array(vec![s(k), s(v)]))
-        .collect();
-    let remove: Vec<Value> =
-        aa.iter().filter(|(k, _)| !ab.iter().any(|(nk, _)| nk == k)).map(|(k, _)| s(k)).collect();
-    if !set.is_empty() || !remove.is_empty() {
-        ops.push(op(vec![
-            ("op", s("attrs")),
-            ("path", path_value(path)),
-            ("set", Value::array(set)),
-            ("remove", Value::array(remove)),
-        ]));
-    }
-    diff_kids(ca, cb, path, ops);
 }
 
 fn key_of(n: &Node) -> Option<&str> {
@@ -818,26 +808,9 @@ fn diff_kids(old: &[Node], new: &[Node], path: &mut Vec<usize>, ops: &mut Vec<Va
     let short = old.len().min(new.len());
     let mut i = 0;
     if old.len() != new.len() {
-        // What `diff_node` would do to a pair that is the same thing, done here, so the tags
-        // and keys are compared once.
-        while i < short {
+        while i < short && same(&old[i], &new[i]) {
             path.push(i);
-            match (&old[i], &new[i]) {
-                (Node::Text(a), Node::Text(b)) => {
-                    if a != b {
-                        ops.push(op(vec![("op", s("text")), ("path", path_value(path)), ("text", s(b))]));
-                    }
-                }
-                (Node::El { tag: ta, key: ka, attrs: aa, kids: ca }, Node::El { tag: tb, key: kb, attrs: ab, kids: cb })
-                    if ta == tb && ka == kb && (!field(ta) || same_field(aa, ab)) =>
-                {
-                    diff_el(aa, ab, ca, cb, path, ops)
-                }
-                _ => {
-                    path.pop();
-                    break;
-                }
-            }
+            diff_node(&old[i], &new[i], path, ops);
             path.pop();
             i += 1;
         }
