@@ -722,6 +722,7 @@ fn diff_node(old: &Node, new: &Node, path: &mut Vec<usize>, ops: &mut Vec<Value>
 }
 
 /// Two elements of the same tag and key: their attributes, then their children.
+#[inline(never)]
 fn diff_el(old: &Node, new: &Node, path: &mut Vec<usize>, ops: &mut Vec<Value>) {
     let (Node::El { attrs: aa, kids: ca, .. }, Node::El { attrs: ab, kids: cb, .. }) = (old, new) else { return };
     // Most elements keep every attribute as it was: the same pairs in the same order (a name is
