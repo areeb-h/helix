@@ -80,8 +80,8 @@ error under `relu(x)` underlines `relu`, not one character and not the whole lin
 ### D3 — How the checker is reused
 
 The checker runs unchanged, plus a **probe**: an optional recorder on `types::Checker`
-(`Option<Box<Probe>>`, `None` in every run, and absent from a build without the `lsp`
-feature) that, when present, records:
+(`Option<Box<Probe>>`, absent from a build without the `lsp` feature) that, when present,
+records:
 
 - the type of every positioned expression it synthesizes (identifiers, field reads, calls,
   method calls, indexing…), keyed by the node's `(line, col)` — the last record at a position
@@ -95,8 +95,12 @@ body's facts are its definition's. A build without `lsp` (`mobile`, `appliance`,
 app) has no probe at all: the field, `Probe`, `Fact` and the recording path are
 `#[cfg(feature = "lsp")]`, and `Checker::synth` is `synth_node` by another name
 (`#[inline(always)]`), so the checker it compiles is the one before this ADR. A build with `lsp`
-(the default `helix`) has one branch per synthesized node that a run never takes, to a
-`#[cold]` out-of-line recorder. Measured per commit in "As implemented".
+(the default `helix`) has no branch for it in a run either: there `Checker` takes a
+`const PROBE: bool` (default `false`), a run's checker is `Checker<false>`, whose `synth` is
+`synth_node`, and only the editor's `EditorBase` makes a `Checker<true>`, whose `synth` records.
+A first version tested `probe.is_none()` on every synthesized node; it cost the default CLI
+82K instructions on a run of the gallery, and the generic replaced it. Measured per commit in
+"As implemented".
 
 **Partial programs.** `types::check` stops at the first error. For the editor,
 `types::check_for_editor` runs the same pre-passes and then each top-level statement in turn,
