@@ -638,7 +638,7 @@ impl<'p> Compiler<'p> {
         let id = self.module.declare_function(&format!("reduce${i}"), Linkage::Local, &sig).ok()?;
         let Compiler { module, ctx, bctx, fn_ids, msig_table, mixed_ids, host, .. } = self;
         let mixed_tables = MixedTables { sigs: msig_table, ids: mixed_ids };
-        define_reduce_loop(module, ctx, bctx, id, rl, fn_ids, &mixed_tables, host)?;
+        define_reduce_loop(module, ctx, bctx, rl, fn_ids, &mixed_tables, host)?;
         self.commit(id).then_some(id)
     }
 
@@ -664,7 +664,7 @@ impl<'p> Compiler<'p> {
         }
         let id = self.module.declare_function(&format!("scan${i}"), Linkage::Local, &sig).ok()?;
         let Compiler { module, ctx, bctx, fn_ids, .. } = self;
-        define_scan_loop(module, ctx, bctx, id, rl, fn_ids)?;
+        define_scan_loop(module, ctx, bctx, rl, fn_ids)?;
         self.commit(id).then_some(id)
     }
 
@@ -715,7 +715,7 @@ impl<'p> Compiler<'p> {
         let tag = if int_src { "fusedi" } else { "fused" };
         let id = self.module.declare_function(&format!("{tag}${i}"), Linkage::Local, &sig).ok()?;
         let Compiler { module, ctx, bctx, fn_ids, host, .. } = self;
-        define_fused_kernel(module, ctx, bctx, id, k, fn_ids, host, int_src)?;
+        define_fused_kernel(module, ctx, bctx, k, fn_ids, host, int_src)?;
         self.commit(id).then_some(id)
     }
 
@@ -870,7 +870,7 @@ impl<'p> Compiler<'p> {
         let id = self.module.declare_function(&format!("{tag}${i}"), Linkage::Local, &sig).ok()?;
         let Compiler { module, ctx, bctx, fn_ids, msig_table, mixed_ids, host, .. } = self;
         define_array_kernel(
-            module, ctx, bctx, id, k, shape, fn_ids, elem_kind, mixed_root, value_scalars, float_caps, msig_table,
+            module, ctx, bctx, k, shape, fn_ids, elem_kind, mixed_root, value_scalars, float_caps, msig_table,
             mixed_ids, host,
         )?;
         self.commit(id).then_some(id)
@@ -1202,8 +1202,9 @@ impl<'p> Lazy<'p> {
         } else {
             let id = c.site(spec, i);
             let ok = c.finalize();
+            let entry = id.filter(|_| ok).map(|id| c.ptr(id));
             self.dead |= !ok;
-            slot.set(Slot::Done(id.filter(|_| ok).map(|id| c.ptr(id))));
+            slot.set(Slot::Done(entry));
         }
     }
 
@@ -1230,6 +1231,7 @@ impl<'p> Lazy<'p> {
         }
         let calls_self = self.calls_self.contains(name);
         let could = self.compiler.is_some() || self.may_compile(name, calls_self);
+        let idle = self.waiting.is_empty();
         let Some((c, background, threaded)) = (if could { self.compiler() } else { None }) else {
             tables.fns.borrow_mut().remove(name);
             self.fns.insert(name.to_string(), true);
@@ -1239,7 +1241,7 @@ impl<'p> Lazy<'p> {
             c.deferred = Some(Vec::new());
             let u = c.function(name);
             let batch = c.deferred.take().unwrap_or_default();
-            if batch.is_empty() && self.waiting.is_empty() {
+            if batch.is_empty() && idle {
                 // Nothing new to compile: what it has is finalized already (a kernel called it).
                 let ok = c.finalize();
                 if ok {
@@ -1268,12 +1270,12 @@ impl<'p> Lazy<'p> {
         }
         let u = c.function(name);
         let ok = c.finalize();
-        self.dead |= !ok;
         if ok {
             c.install_fn(tables, name, &u);
         } else {
             tables.fns.borrow_mut().remove(name);
         }
+        self.dead |= !ok;
         self.fns.insert(name.to_string(), true);
         true
     }
@@ -1614,7 +1616,6 @@ fn define_scan_loop<'a>(
     module: &mut JITModule,
     ctx: &mut cranelift_codegen::Context,
     bctx: &mut FunctionBuilderContext,
-    fid: FuncId,
     rl: &'a crate::bytecode::ReduceLoop,
     fn_ids: &HashMap<&'a str, FuncId>,
 ) -> Option<()> {
@@ -1701,7 +1702,6 @@ fn define_reduce_loop(
     module: &mut JITModule,
     ctx: &mut cranelift_codegen::Context,
     bctx: &mut FunctionBuilderContext,
-    fid: FuncId,
     rl: &crate::bytecode::ReduceLoop,
     fn_ids: &HashMap<&str, FuncId>,
     mixed: &MixedTables,
@@ -2077,7 +2077,6 @@ fn define_array_kernel<'a>(
     module: &mut JITModule,
     ctx: &mut cranelift_codegen::Context,
     bctx: &mut FunctionBuilderContext,
-    fid: FuncId,
     k: &'a crate::bytecode::ArrayKernel,
     shape: KernelShape,
     fn_ids: &HashMap<&'a str, FuncId>,
@@ -2385,7 +2384,6 @@ fn define_fused_kernel<'a>(
     module: &mut JITModule,
     ctx: &mut cranelift_codegen::Context,
     bctx: &mut FunctionBuilderContext,
-    fid: FuncId,
     k: &'a crate::bytecode::FusedKernel,
     fn_ids: &HashMap<&'a str, FuncId>,
     host: &HostFns,

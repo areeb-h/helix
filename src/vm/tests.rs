@@ -482,7 +482,7 @@
     /// a function's first calls run on the VM before the same call runs natively; and lazily
     /// on the background thread, where the VM runs on until the code is ready. Returns the
     /// eager answer, which the test then checks.
-    fn on_every_jit<R: PartialEq + std::fmt::Debug>(
+    fn on_every_jit<R: std::fmt::Debug>(
         ast: &[crate::ast::Stmt],
         prog: &bytecode::Program,
         run: impl Fn(Option<&crate::jit::Jit>) -> R,
@@ -503,7 +503,12 @@
         let background = crate::jit::Tuning { background: Some(true), ..at_first };
         for tuning in [at_first, part_way, background] {
             let lazy = crate::jit::lazy(ast, prog, tuning);
-            assert_eq!(run(lazy.as_ref()), answer, "the lazy JIT ({tuning:?}) disagrees with the eager one");
+            // Compared as printed: a `Value` has no `==` of its own, and what is printed is the answer.
+            assert_eq!(
+                format!("{:?}", run(lazy.as_ref())),
+                format!("{answer:?}"),
+                "the lazy JIT ({tuning:?}) disagrees with the eager one"
+            );
         }
         answer
     }
