@@ -224,13 +224,34 @@ against main `a1b2e7c`, five alternating rounds, medians of callgrind's instruct
 
 Base's own rounds range over 0.02% on start-up (stopwatch: 143,000,900 to 143,034,021) and
 0.1% on a stopwatch event (lap: 460,627 to 461,157), so what is not below base is within
-that; callgrind's dumps say where each number moved. D5.1's diff code (the view's functions,
-the iterators inlined into them and the drops of what they build) is 238,070 instructions
-*fewer* over the gallery's tab switches, because comparing the front run's tags and keys once
-let the attribute diff become a function of its own; it is +187 over all of the stopwatch's
-events (about 12 an event), and that window as a whole is 2,880 fewer. It changes no start-up
-function (the view's code at start-up: +0, +0, −98). D5.3 moves no view or start-up function:
-the script is the same length, so hashing it costs the same.
+that; callgrind's dumps say where each number moved. It changes no start-up function (the
+view's code at start-up: +0, +0, −98). D5.3 moves no view or start-up function: the script is
+the same length, so hashing it costs the same.
+
+D5.1 first put an element's half of `diff_node` in a function of its own, so the front run
+compared tags and keys once. On arm64 (ADR 0079's gate) that call, with ten arguments, cost
+the stopwatch's lap and reset 51 and 89 instructions over main, every round. The diff now
+has one function for an element, as main does: the front run asks `same` and calls
+`diff_node`, a second comparison of a tag and key that costs less than the call. And
+`diff_node` compares an element's attributes as a whole first: a name is never there twice
+(`unique`), so the same pairs in the same order are no change, found in one pass before the
+two searches that build `set` and `remove`. The operations are the same for every pair.
+Against main `b06118b`, perf.yml (CI run 47633802003):
+
+| | arm64 | x86-64 |
+|---|---:|---:|
+| events, gallery tab switch (3) | −1.81 to −1.91% | −1.67 to −1.69% |
+| events, stopwatch (4) | −0.38 to −0.57% | −0.36 to −0.57% |
+| idle, clock round | −0.23% | −0.22% |
+| start-up, stop | −0.010 to +0.001% | −0.006 to +0.007% |
+
+The layouts measured on arm64, lap / reset (main 434,438 / 377,802): `diff_el` with ten
+arguments 434,489 / 377,891; inlined everywhere 434,922 / 378,324; with the two nodes as
+arguments 434,458 / 377,859; never inlined the same; the front run by `same` without the
+attribute pass 434,534 / 377,931. With the attribute pass, the `diff_el` layout measured
+432,458 / 375,859 and the one kept 432,330 / 375,648. Start-up and stop move only inside their
+own rounds (arm64 start-up's noise is 0.011%): the first frame is one `replace`, which does not
+reach the code that changed.
 
 ## Consequences
 
@@ -243,8 +264,7 @@ the script is the same length, so hashing it costs the same.
   operations (an `insert` instead of a `replace` of every later sibling). The stopwatch fixture
   and every frame test are unchanged. Neither runtime fix may make a program slower or its
   start-up longer: every number is below base or inside base's own rounds, and Measured says
-  where each moved, the one cost in changed code included (D5.1: 187 instructions over the
-  stopwatch's events, in a window that is 2,880 fewer).
+  where each moved. Every event is now below main on both architectures (Measured).
 - rust-mobile stays on its current Helix pin, `34c9929`, which has host requests and lacks this
   ADR's runtime fixes. Main has no `ui.request` and `ui.simulate` until ADR 0087 step D gives
   keyed requests, and rust-mobile's `examples/device`, its `spike/device-check.sh` and
