@@ -231,6 +231,30 @@ def m_startup(c, app):
                                "self": top_self([d["file"] for d in start_dumps(dumps)])}}
 
 
+def print_edges(path, label):
+    """Measure only: every call edge in one dump whose callee is mimalloc's or the runtime's
+    teardown, with its calls and inclusive cost."""
+    import collections
+    edges = collections.Counter(); calls = collections.Counter()
+    fn = cfn = None; pending = None
+    for line in open(path, errors="replace"):
+        line = line.rstrip("\n")
+        if line.startswith("fn="):
+            fn = line[3:]
+        elif line.startswith("cfn="):
+            cfn = line[4:]
+        elif line.startswith("calls="):
+            pending = int(line[6:].split()[0])
+        elif pending is not None and line[:1].isdigit() or (pending is not None and line.startswith(("+", "-", "*"))):
+            parts = line.split()
+            if len(parts) >= 2:
+                edges[(fn, cfn)] += int(parts[1]); calls[(fn, cfn)] += pending
+            pending = None
+    for (a, b), c in sorted(edges.items(), key=lambda kv: -kv[1]):
+        if c >= 500 and re.search(r"mi_|thread|embed|exit|drop_glue<helix::embed|Runtime", b or ""):
+            print(f"EDGE\t{label}\t{c}\t{calls[(a, b)]}\t{(a or '')[:110]}\t->\t{(b or '')[:110]}")
+
+
 def m_events(c, app):
     work = os.path.join(c.out, f"events-{app}")
     os.makedirs(work, exist_ok=True)
@@ -263,6 +287,7 @@ def m_events(c, app):
         rep = min(later, key=lambda e: abs(e["send"] - med))["file"]
         out[f"events/{app}/{m}"] = {"value": int(med), "check": check, "self": top_self([rep])}
     if trig(dumps[-1]) == "end":
+        print_edges(dumps[-1]["file"], f"stop/{app}")
         out[f"stop/{app}"] = {"value": dumps[-1]["ir"], "check": "exit:stopped", "self": top_self([dumps[-1]["file"]])}
     return out
 
