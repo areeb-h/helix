@@ -13,11 +13,10 @@ license = "MIT"
 [dependencies]
 # `default-features = false`, as a phone host links it; the features below choose the rest.
 helix = { path = "../../..", default-features = false }
-mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [features]
-# The phone build (Cargo.toml's `mobile`: http + mimalloc + native-df + regex), and mimalloc as
-# this host's own global allocator, as the `helix` executable uses it.
+# The phone build (Cargo.toml's `mobile`: http + mimalloc + native-df + regex), and Helix's
+# allocator as this host's global allocator, as the `helix` executable uses it.
 default = ["mobile", "host-mimalloc"]
 mobile = ["helix/mobile"]
 # One member at a time, for the size experiments (`run.py size`).
@@ -25,8 +24,9 @@ http = ["helix/http"]
 native-df = ["helix/native-df"]
 regex = ["helix/regex"]
 helix-mimalloc = ["helix/mimalloc"]
-# The host's allocator. Off for DHAT, which sees only the system allocator.
-host-mimalloc = ["dep:mimalloc"]
+# The host's allocator, `helix::Allocator` (mimalloc), as the `helix` executable and a phone
+# use it. Off for DHAT, which sees only the system allocator.
+host-mimalloc = ["helix/mimalloc"]
 
 # The measuring host: start, events, idle, threads, memory (`embed-bench --help`).
 [[bin]]

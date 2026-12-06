@@ -25,7 +25,8 @@
 //! so the interpreter's internals are not a contract, and no signature of [`embed`] names one.
 //!
 //! A library sets nothing process-wide that a host chooses for itself: no global allocator
-//! (the executable installs mimalloc; a host picks its own), no panic hook, no signal
+//! (it offers one, [`Allocator`] with the `mimalloc` feature, which the executable installs
+//! and a host may), no panic hook, no signal
 //! disposition, no thread-pool size. Nor does it read the process it runs in: its environment,
 //! its executable's path and its arguments reach Helix only when the executable hands them over
 //! with `cli::enter`, so a host's are never read as authority, as code or as a place to write
@@ -157,6 +158,10 @@ mod style_palette;
 mod devwatch;
 mod desktop;
 pub mod embed;
+#[cfg(feature = "mimalloc")]
+mod alloc;
+#[cfg(feature = "mimalloc")]
+pub use alloc::Allocator;
 mod stdimage;
 mod strfmt;
 mod suggest;
