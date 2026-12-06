@@ -3241,46 +3241,61 @@ pub(crate) fn tail_loop_captures<'a>(
     kind: NumKind,
 ) -> Vec<(&'a str, Vec<&'a str>)> {
     let tail_loop = tail_loopable_set(funcs);
-    let mut out = Vec::new();
-    for f in funcs {
-        // Only loops, and only ones the plain analysis already rejected — a function
-        // that compiled without captures keeps its existing, cheaper entry point.
-        if !tail_loop.contains(f.name) || eligible.contains(f.name) || f.params.len() > MAX_ARITY {
-            continue;
-        }
-        let params: HashSet<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
-        let mut caps = Vec::new();
-        free_idents(f.body, &params, &mut caps);
-        // No free names → it was rejected for some other reason (a `/`, a Float, an
-        // ineligible callee), and captures cannot rescue it.
-        if caps.is_empty() || caps.len() > MAX_CAPTURES {
-            continue;
-        }
-        // A capture that names a user FUNCTION is not a global read — `free_idents` never
-        // records a callee, but a function used as a value would be, and it is not an i64.
-        if caps.iter().any(|c| funcs.iter().any(|g| g.name == *c)) {
-            continue;
-        }
-        // Now ask the REAL predicate whether the body is eligible once those names are
-        // treated as parameters. Same function the capture-free path uses, so the two
-        // cannot drift apart on what `i64`-closed means.
-        let mut widened = params.clone();
-        for c in &caps {
-            widened.insert(c);
-        }
-        // The SELF-call must be treated as eligible while re-checking. `eligible` cannot
-        // contain `f` — `f` is here precisely because it was rejected — but `gen_tail`
-        // lowers a tail self-call to a parameter rebind and a jump, never to a call
-        // instruction, so it needs no entry in `fn_ids` and no compiled callee. Every
-        // self-call is in tail position by `tail_loopable_set`, which is what makes that
-        // lowering total.
-        let mut callable = eligible.clone();
-        callable.insert(f.name);
-        if value_eligible(f.body, &callable, &widened, kind) {
-            out.push((f.name, caps));
-        }
+    funcs
+        .iter()
+        .filter_map(|f| Some((f.name, tail_loop_capture(f, funcs, eligible, kind, Some(&tail_loop))?)))
+        .collect()
+}
+
+/// [`tail_loop_captures`] for one function `f` of `funcs`: the globals it reads, when it
+/// compiles taking them. `tail_loop` is [`tail_loopable_set`]; `None` asks only whether
+/// every self-call is a tail call, which is cheaper and admits a superset (the lazy JIT's
+/// question of whether a function is worth setting the compiler up for, ADR 0090).
+pub(crate) fn tail_loop_capture<'a>(
+    f: &FnDef<'a>,
+    funcs: &[FnDef<'a>],
+    eligible: &HashSet<&'a str>,
+    kind: NumKind,
+    tail_loop: Option<&HashSet<&'a str>>,
+) -> Option<Vec<&'a str>> {
+    // Only loops, and only ones the plain analysis already rejected — a function
+    // that compiled without captures keeps its existing, cheaper entry point.
+    let is_loop = match tail_loop {
+        Some(t) => t.contains(f.name),
+        None => self_calls_tail_only(f.body, f.name, f.params.len()),
+    };
+    if !is_loop || eligible.contains(f.name) || f.params.len() > MAX_ARITY {
+        return None;
     }
-    out
+    let params: HashSet<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
+    let mut caps = Vec::new();
+    free_idents(f.body, &params, &mut caps);
+    // No free names → it was rejected for some other reason (a `/`, a Float, an
+    // ineligible callee), and captures cannot rescue it.
+    if caps.is_empty() || caps.len() > MAX_CAPTURES {
+        return None;
+    }
+    // A capture that names a user FUNCTION is not a global read — `free_idents` never
+    // records a callee, but a function used as a value would be, and it is not an i64.
+    if caps.iter().any(|c| funcs.iter().any(|g| g.name == *c)) {
+        return None;
+    }
+    // Now ask the REAL predicate whether the body is eligible once those names are
+    // treated as parameters. Same function the capture-free path uses, so the two
+    // cannot drift apart on what `i64`-closed means.
+    let mut widened = params.clone();
+    for c in &caps {
+        widened.insert(c);
+    }
+    // The SELF-call must be treated as eligible while re-checking. `eligible` cannot
+    // contain `f` — `f` is here precisely because it was rejected — but `gen_tail`
+    // lowers a tail self-call to a parameter rebind and a jump, never to a call
+    // instruction, so it needs no entry in `fn_ids` and no compiled callee. Every
+    // self-call is in tail position by `tail_loopable_set`, which is what makes that
+    // lowering total.
+    let mut callable = eligible.clone();
+    callable.insert(f.name);
+    value_eligible(f.body, &callable, &widened, kind).then_some(caps)
 }
 
 pub(crate) fn tail_loopable_set<'a>(funcs: &[FnDef<'a>]) -> HashSet<&'a str> {

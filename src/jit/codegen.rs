@@ -14,7 +14,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use crate::ast::{BinOp, Expr, Stmt, UnOp};
-use crate::bytecode::CaptureKind;
+use crate::bytecode::{CaptureKind, Op};
 
 #[allow(unused_imports)]
 use super::*;
@@ -25,73 +25,193 @@ use super::analysis::{
 };
 
 
-/// Compile every eligible numeric function — and every JIT-eligible `reduce` loop
-/// the compiler flagged — to native code, or `None` if nothing is eligible (so the
-/// caller skips JIT setup).
-pub fn build(
-    program: &[Stmt],
-    reduce_loops: &[crate::bytecode::ReduceLoop],
-    map_kernels: &[crate::bytecode::ArrayKernel],
-    filter_kernels: &[crate::bytecode::ArrayKernel],
-    search_kernels: &[crate::bytecode::ArrayKernel],
-    fused_kernels: &[crate::bytecode::FusedKernel],
-    scan_loops: &[crate::bytecode::ReduceLoop],
-) -> Option<Jit> {
-    // The native call transmutes Cranelift output to `extern "C"`, so native code may
-    // exist only on a target where the convention we generate IS that one and the rest
-    // of what `crate::jit::target_supported` lists has been established. On every other
-    // target, decline to JIT and let the VM run everything — correct, just not native.
-    // Likewise where the machine cannot publish code, or once the operating system has
-    // refused executable memory in this process (`Backend`): it will refuse again, and
-    // compiling first would be work thrown away.
-    if crate::jit::backend() != crate::jit::Backend::Ready {
-        return None;
+/// The kernel sites of a program, as the bytecode compiler laid them out.
+#[derive(Clone, Copy)]
+pub(crate) struct Sites<'p> {
+    pub(crate) reduce_loops: &'p [crate::bytecode::ReduceLoop],
+    pub(crate) map_kernels: &'p [crate::bytecode::ArrayKernel],
+    pub(crate) filter_kernels: &'p [crate::bytecode::ArrayKernel],
+    pub(crate) search_kernels: &'p [crate::bytecode::ArrayKernel],
+    pub(crate) fused_kernels: &'p [crate::bytecode::FusedKernel],
+    pub(crate) scan_loops: &'p [crate::bytecode::ReduceLoop],
+}
+
+impl<'p> Sites<'p> {
+    fn of(prog: &'p crate::bytecode::Program) -> Sites<'p> {
+        Sites {
+            reduce_loops: &prog.reduce_loops,
+            map_kernels: &prog.map_kernels,
+            filter_kernels: &prog.filter_kernels,
+            search_kernels: &prog.search_kernels,
+            fused_kernels: &prog.fused_kernels,
+            scan_loops: &prog.scan_loops,
+        }
     }
 
-    let funcs: Vec<FnDef> = program
-        .iter()
-        .filter_map(|s| match s {
-            Stmt::Func { name, params, body, .. } => Some(FnDef { name, params, body }),
-            _ => None,
-        })
-        .collect();
-    if funcs.is_empty()
-        && reduce_loops.is_empty()
-        && map_kernels.is_empty()
-        && filter_kernels.is_empty()
-        && search_kernels.is_empty()
-        && fused_kernels.is_empty()
-        && scan_loops.is_empty()
-    {
-        return None;
+    fn family(&self, f: Family) -> usize {
+        match f {
+            Family::Reduce => self.reduce_loops.len(),
+            Family::Map => self.map_kernels.len(),
+            Family::Filter => self.filter_kernels.len(),
+            Family::Search => self.search_kernels.len(),
+            Family::Fused => self.fused_kernels.len(),
+            Family::Scan => self.scan_loops.len(),
+        }
     }
 
-    let Some(mut module) = make_module() else {
-        crate::jit::note_setup_failed();
-        return None;
-    };
-    let host = HostFns::declare(&mut module)?;
-    let mut compiled: Vec<(String, NumKind, FuncId, usize)> = Vec::new();
+    fn families(&self) -> [usize; 6] {
+        [Family::Reduce, Family::Map, Family::Filter, Family::Search, Family::Fused, Family::Scan]
+            .map(|f| self.family(f))
+    }
 
-    // Only the i64 specialization is type-safe: with all-`Int` args every op (and
-    // returning a param) yields `Int`, exactly matching the interpreter. The f64
-    // specialization always returns `Float`, but a float-arg function can still
-    // produce an `Int` (a literal, or an Int-only subexpression) — so f64 codegen
-    // would diverge from the interpreter on result type. Float functions run on
-    // the VM instead (correct, and they're not hot after recursion is excluded).
-    let kind = NumKind::Int;
-    let int_eligible = eligible_set(&funcs, kind);
-    // Tail-self-recursive members of `int_eligible` compile as native loops (their
-    // recursion exclusion is lifted in `eligible_set` via this same pure predicate).
-    let tail_loop = tail_loopable_set(&funcs);
-    // All user-function names — so the f64 kernel's inline builtins (`sqrt`/`abs`/`min`/
-    // `max`) are recognized only when not shadowed by a user function of the same name.
-    let user_fns: HashSet<&str> = funcs.iter().map(|f| f.name).collect();
-    // Eligible user functions, declared first so kernels and other functions can call
-    // them. Kept alive for the kernel-compilation blocks below.
-    let mut fn_ids: HashMap<&str, FuncId> = HashMap::new();
-    if !int_eligible.is_empty() {
-        for f in &funcs {
+    fn is_empty(&self) -> bool {
+        self.families().iter().all(|&n| n == 0)
+    }
+}
+
+/// How one map, filter or search specialization is built from its site's stored kernel:
+/// its symbol prefix, its shape, the element kind it reads, its root, and its marshal.
+fn array_spec(spec: Spec) -> (&'static str, KernelShape, NumKind, Option<NumKind>, bool, bool) {
+    use NumKind::{Float as F, Int as I};
+    match spec {
+        Spec::Map => ("map", KernelShape::Map, I, None, false, false),
+        Spec::MapF64 => ("mapf", KernelShape::Map, F, None, false, false),
+        // The mixed `Int`-source → `Float` specialization (`range.map(j => j*0.001)`): reads
+        // `i64`, writes `f64`. `elem_kind` is ignored when mixed (the body is typed per node).
+        Spec::MapMixed => ("mapm", KernelShape::Map, I, Some(F), false, false),
+        // Its VALUE-SCALAR variant: captures ride as f64 bits, for when a runtime `Float`
+        // capture makes the Int-proven marshal decline.
+        Spec::MapMixedValue => ("mapmv", KernelShape::Map, I, Some(F), true, false),
+        // The Int-ROOTED mixed specialization: i64 in, i64 OUT, Float intermediates
+        // (`to_int(to_float(i) * 1.5)`). Same ABI as the plain i64 kernel.
+        Spec::MapMixedInt => ("mapmi", KernelShape::Map, I, Some(I), false, false),
+        // Its VALUE-SCALAR variant: `range(…).map(floor(it / s))` with a Float `s`.
+        Spec::MapMixedIntValue => ("mapmiv", KernelShape::Map, I, Some(I), true, false),
+        // The FLOATS-source typed maps: Int-proven or value-scalar captures, each with a
+        // Float root (`f64` out) or an Int root (`i64` out). A body has one root, so at most
+        // one of each pair builds; the VM tries the `f64` kernel first and these after it.
+        Spec::MapFsrc => ("mapft", KernelShape::Map, F, Some(F), false, false),
+        Spec::MapFsrcInt => ("mapfti", KernelShape::Map, F, Some(I), false, false),
+        Spec::MapFsrcValue => ("mapftv", KernelShape::Map, F, Some(F), true, false),
+        Spec::MapFsrcIntValue => ("mapftiv", KernelShape::Map, F, Some(I), true, false),
+        // FLOAT-PROVEN captures, the third marshal (`float_caps_map_eligible`): an Int or a
+        // Float source, a Float or an Int root, every capture a runtime Float.
+        Spec::MapMixedFc => ("mapmF", KernelShape::Map, I, Some(F), false, true),
+        Spec::MapMixedFcInt => ("mapmFi", KernelShape::Map, I, Some(I), false, true),
+        Spec::MapFsrcFc => ("mapftF", KernelShape::Map, F, Some(F), false, true),
+        Spec::MapFsrcFcInt => ("mapftFi", KernelShape::Map, F, Some(I), false, true),
+        Spec::Filter => ("filter", KernelShape::Filter, I, None, false, false),
+        // The f64 (`Floats`-source) filter: the predicate compiles under the `F64Proof`
+        // comparison subset; a NaN meeting an ordering comparison poisons at run time (the
+        // kernel returns -1) and the dispatch falls back to the bytecode loop for the
+        // interpreter's exact error.
+        Spec::FilterF64 => ("filterf", KernelShape::Filter, F, None, false, false),
+        // `any`/`all` as SEARCH kernels, from the same predicate analyses as the filters,
+        // lowered to "first index whose predicate equals `want`".
+        Spec::Search => ("search", KernelShape::Search, I, None, false, false),
+        Spec::SearchF64 => ("searchf", KernelShape::Search, F, None, false, false),
+        Spec::Reduce | Spec::Fused | Spec::FusedIsrc | Spec::Scan => unreachable!("not an array kernel"),
+    }
+}
+
+/// Which body a declared function id holds, by its index in [`Compiler::funcs`].
+#[derive(Clone, Copy)]
+enum FnBody {
+    /// The `i64` specialization.
+    Int(usize),
+    /// A mixed specialization: the function, and the reading.
+    Mixed(usize, usize),
+}
+
+/// The units one user function compiles to: its `i64` specialization, its mixed readings
+/// (id, float mask, whether the result is a Float), and its capture-taking tail loop.
+#[derive(Default)]
+struct FnUnits<'p> {
+    i64: Option<FuncId>,
+    mixed: Vec<(FuncId, u16, bool)>,
+    cap: Option<(FuncId, Vec<&'p str>)>,
+}
+
+/// Cranelift's work on one function, ready to copy into the module.
+struct Compiled {
+    id: FuncId,
+    align: u64,
+    bytes: Vec<u8>,
+    relocs: Vec<cranelift_module::ModuleReloc>,
+}
+
+/// Compiles a program's functions and kernel sites, all of them ([`build`]) or one at a time
+/// as they are asked for ([`lazy`]). A function is declared up front, so whatever calls it can
+/// be generated before it is; its body is generated when it is first needed, by its own
+/// compile or by a unit that calls it (see [`Compiler::commit`]).
+pub(crate) struct Compiler<'p> {
+    /// Every top-level function, in program order.
+    funcs: Vec<FnDef<'p>>,
+    sites: Sites<'p>,
+    module: JITModule,
+    /// What `module` compiles for; the background compiler compiles with the same.
+    isa: cranelift_codegen::isa::OwnedTargetIsa,
+    host: HostFns,
+    /// The functions with an `i64` specialization ([`eligible_set`]).
+    int_eligible: HashSet<&'p str>,
+    /// The tail-self-recursive ones, which compile as native loops.
+    tail_loop: HashSet<&'p str>,
+    /// Every user function's name, so a builtin a user function shadows is never compiled as
+    /// the builtin.
+    user_fns: HashSet<&'p str>,
+    /// The mixed readings ([`mixed_fn_sigs`]), in the shape the map analyses take.
+    msig_table: MixedSigTable,
+    /// The declared `i64` specializations, by name.
+    fn_ids: HashMap<&'p str, FuncId>,
+    /// The declared mixed specializations: their signatures, and their ids in reading order.
+    mixed_sigs: HashMap<&'p str, Vec<MixedSig>>,
+    mixed_ids: HashMap<&'p str, Vec<FuncId>>,
+    /// Each mixed reading's float mask and kinds, by id.
+    mixed_defs: HashMap<FuncId, (u16, Vec<NumKind>, NumKind)>,
+    /// The capture-taking tail loops ([`tail_loop_captures`]): the globals each reads.
+    cap_loops: HashMap<&'p str, Vec<&'p str>>,
+    bodies: HashMap<FuncId, FnBody>,
+    /// The functions generated so far: defined, or on their way to the background compiler.
+    emitted: HashSet<FuncId>,
+    ctx: cranelift_codegen::Context,
+    bctx: FunctionBuilderContext,
+    /// While a unit is gathered for the background compiler: its functions' IR, in order.
+    deferred: Option<Vec<(FuncId, cranelift_codegen::ir::Function)>>,
+    /// A function that generated code calls could not be generated, so nothing may be
+    /// finalized again: its relocation would have nothing to point at.
+    broken: bool,
+    /// Something was defined since the last finalize.
+    fresh: bool,
+}
+
+impl<'p> Compiler<'p> {
+    /// A compiler for `program`, with every function that has a specialization declared (so
+    /// that anything can call it), or `None` where Cranelift cannot be set up.
+    fn new(program: &'p [Stmt], sites: Sites<'p>) -> Option<Compiler<'p>> {
+        let funcs: Vec<FnDef<'p>> = fn_defs(program);
+        let Some((mut module, isa)) = make_module() else {
+            crate::jit::note_setup_failed();
+            return None;
+        };
+        let host = HostFns::declare(&mut module)?;
+        // Only the i64 specialization is type-safe: with all-`Int` args every op (and
+        // returning a param) yields `Int`, exactly matching the interpreter. The f64
+        // specialization always returns `Float`, but a float-arg function can still
+        // produce an `Int` (a literal, or an Int-only subexpression) — so f64 codegen
+        // would diverge from the interpreter on result type. Float functions run on
+        // the VM instead (correct, and they're not hot after recursion is excluded).
+        let kind = NumKind::Int;
+        let int_eligible = eligible_set(&funcs, kind);
+        // Tail-self-recursive members of `int_eligible` compile as native loops (their
+        // recursion exclusion is lifted in `eligible_set` via this same pure predicate).
+        let tail_loop = tail_loopable_set(&funcs);
+        // All user-function names — so the f64 kernel's inline builtins (`sqrt`/`abs`/`min`/
+        // `max`) are recognized only when not shadowed by a user function of the same name.
+        let user_fns: HashSet<&str> = funcs.iter().map(|f| f.name).collect();
+        let mut bodies = HashMap::new();
+        // Eligible user functions, declared first so kernels and other functions can call them.
+        let mut fn_ids: HashMap<&str, FuncId> = HashMap::new();
+        for (i, f) in funcs.iter().enumerate() {
             if int_eligible.contains(f.name) {
                 let mut sig = module.make_signature();
                 // The target's C convention, to match the `extern "C"` transmute (`c_abi`).
@@ -104,201 +224,45 @@ pub fn build(
                     .declare_function(&format!("{}${}", f.name, kind.suffix()), Linkage::Local, &sig)
                     .ok()?;
                 fn_ids.insert(f.name, id);
+                bodies.insert(id, FnBody::Int(i));
             }
         }
+        // TAIL LOOPS THAT READ A GLOBAL. `value_eligible`'s `Ident` arm admits only
+        // parameters, so one global read anywhere in a tail-recursive function dropped the
+        // whole loop to the bytecode VM — measured at 10M iterations, 0.01s compiled against
+        // 0.80s interpreted. These compile with the globals appended as trailing `i64`
+        // parameters, which the VM reads and marshals at dispatch.
+        //
+        // Like the MIXED specializations below, they are dispatched ONLY from the VM's
+        // `CallFn`: they live outside `fn_ids` / `int_eligible`, so no kernel and no other
+        // native can call them with the wrong signature, and `int_eligible_fns` — the
+        // bytecode compiler's view of what a kernel may call — is untouched.
+        let cap_loops: HashMap<&str, Vec<&str>> = tail_loop_captures(&funcs, &int_eligible, kind).into_iter().collect();
 
-        let mut ctx = module.make_context();
-        let mut bctx = FunctionBuilderContext::new();
-        for f in &funcs {
-            if !int_eligible.contains(f.name) {
-                continue;
-            }
-            ctx.func.signature.call_conv = c_abi(&module);
-            for _ in f.params {
-                ctx.func.signature.params.push(AbiParam::new(kind.cl_type()));
-            }
-            ctx.func.signature.returns.push(AbiParam::new(kind.cl_type()));
-
-            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut bctx);
-            let entry = builder.create_block();
-            builder.append_block_params_for_function_params(entry);
-            builder.switch_to_block(entry);
-            builder.seal_block(entry);
-
-            let mut vars: HashMap<&str, Variable> = HashMap::new();
-            for (i, (pname, _)) in f.params.iter().enumerate() {
-                let pv = builder.block_params(entry)[i];
-                let var = builder.declare_var(kind.cl_type());
-                builder.def_var(var, pv);
-                vars.insert(pname.as_str(), var);
-            }
-
-            if tail_loop.contains(f.name) {
-                // Tail-self-recursive: lower as a native LOOP. Every tail self-call
-                // rebinds the parameter Variables and jumps back to `hdr` — no native
-                // stack growth, exactly the VM's `TailCallFn` frame reuse. `hdr` stays
-                // unsealed until the body is generated (back-edges pending); Cranelift's
-                // seal-late Variable mechanism builds the loop phis.
-                let param_vars: Vec<Variable> =
-                    f.params.iter().map(|(p, _)| vars[p.as_str()]).collect();
-                let hdr = builder.create_block();
-                let exit = builder.create_block();
-                let ret = builder.declare_var(kind.cl_type());
-                // Dominating default so `exit`'s `use_var` is defined even for a body
-                // whose every path re-loops (`fn f(n) = f(n)` — which then spins exactly
-                // like the VM's TailCallFn would; this value is never read).
-                let zero = match kind {
-                    NumKind::Int => builder.ins().iconst(I64, 0),
-                    NumKind::Float => builder.ins().f64const(0.0),
-                };
-                builder.def_var(ret, zero);
-                builder.ins().jump(hdr, &[]);
-                builder.switch_to_block(hdr);
-                let tl = TailLoop { self_name: f.name, params: &param_vars, hdr, exit, ret };
-                gen_tail(&mut builder, f.body, &mut vars, &fn_ids, &mut module, kind, &tl);
-                builder.seal_block(hdr);
-                builder.switch_to_block(exit);
-                builder.seal_block(exit);
-                let rv = builder.use_var(ret);
-                builder.ins().return_(&[rv]);
-            } else {
-                let ret = gen_value(&mut builder, f.body, &mut vars, &fn_ids, &mut module, kind);
-                builder.ins().return_(&[ret]);
-            }
-            builder.finalize(module.target_config());
-
-            module.define_function(fn_ids[f.name], &mut ctx).ok()?;
-            module.clear_context(&mut ctx);
-
-            compiled.push((f.name.to_string(), kind, fn_ids[f.name], f.params.len()));
-        }
-    }
-
-    // TAIL LOOPS THAT READ A GLOBAL. `value_eligible`'s `Ident` arm admits only
-    // parameters, so one global read anywhere in a tail-recursive function dropped the
-    // whole loop to the bytecode VM — measured at 10M iterations, 0.01s compiled against
-    // 0.80s interpreted. These compile with the globals appended as trailing `i64`
-    // parameters, which the VM reads and marshals at dispatch.
-    //
-    // Like the MIXED specializations below, they are dispatched ONLY from the VM's
-    // `CallFn`: they live outside `fn_ids` / `int_eligible`, so no kernel and no other
-    // native can call them with the wrong signature, and `int_eligible_fns` — the
-    // bytecode compiler's view of what a kernel may call — is untouched.
-    let mut compiled_caps: Vec<(String, FuncId, Vec<String>, usize)> = Vec::new();
-    {
-        let cap_loops = tail_loop_captures(&funcs, &int_eligible, kind);
-        if !cap_loops.is_empty() {
-            let mut ctx = module.make_context();
-            let mut bctx = FunctionBuilderContext::new();
-            for (fname, caps) in &cap_loops {
-                let Some(f) = funcs.iter().find(|g| g.name == *fname) else {
-                    continue;
-                };
-                let nparams = f.params.len();
-                let total = nparams + caps.len();
-                let mut sig = module.make_signature();
-                sig.call_conv = c_abi(&module);
-                for _ in 0..total {
-                    sig.params.push(AbiParam::new(kind.cl_type()));
-                }
-                sig.returns.push(AbiParam::new(kind.cl_type()));
-                let id = module
-                    .declare_function(&format!("{fname}$caploop"), Linkage::Local, &sig)
-                    .ok()?;
-
-                ctx.func.signature.call_conv = c_abi(&module);
-                for _ in 0..total {
-                    ctx.func.signature.params.push(AbiParam::new(kind.cl_type()));
-                }
-                ctx.func.signature.returns.push(AbiParam::new(kind.cl_type()));
-
-                let mut builder = FunctionBuilder::new(&mut ctx.func, &mut bctx);
-                let entry = builder.create_block();
-                builder.append_block_params_for_function_params(entry);
-                builder.switch_to_block(entry);
-                builder.seal_block(entry);
-
-                // Parameters first, then the captures — the order `tail_loop_captures`
-                // returned them in, which is the order the VM marshals.
-                let mut vars: HashMap<&str, Variable> = HashMap::new();
-                let mut param_vars: Vec<Variable> = Vec::with_capacity(nparams);
-                for i in 0..total {
-                    let pv = builder.block_params(entry)[i];
-                    let var = builder.declare_var(kind.cl_type());
-                    builder.def_var(var, pv);
-                    let name: &str =
-                        if i < nparams { f.params[i].0.as_str() } else { caps[i - nparams] };
-                    vars.insert(name, var);
-                    if i < nparams {
-                        param_vars.push(var);
-                    }
-                }
-
-                let hdr = builder.create_block();
-                let exit = builder.create_block();
-                let ret = builder.declare_var(kind.cl_type());
-                let zero = match kind {
-                    NumKind::Int => builder.ins().iconst(I64, 0),
-                    NumKind::Float => builder.ins().f64const(0.0),
-                };
-                builder.def_var(ret, zero);
-                builder.ins().jump(hdr, &[]);
-                builder.switch_to_block(hdr);
-                // `params` is the REAL parameters only. `gen_tail`'s back-edge zips the
-                // self-call's arguments against this slice, so the trailing capture
-                // variables are never rebound — which is exactly right: a global cannot
-                // change while native code is running, so a capture is loop-invariant.
-                let tl = TailLoop { self_name: f.name, params: &param_vars, hdr, exit, ret };
-                gen_tail(&mut builder, f.body, &mut vars, &fn_ids, &mut module, kind, &tl);
-                builder.seal_block(hdr);
-                builder.switch_to_block(exit);
-                builder.seal_block(exit);
-                let rv = builder.use_var(ret);
-                builder.ins().return_(&[rv]);
-                builder.finalize(module.target_config());
-
-                module.define_function(id, &mut ctx).ok()?;
-                module.clear_context(&mut ctx);
-                compiled_caps.push((
-                    fname.to_string(),
-                    id,
-                    caps.iter().map(|c| c.to_string()).collect(),
-                    nparams,
-                ));
-            }
-        }
-    }
-
-    // MIXED (per-parameter Int/Float, from explicit annotations) tail-loop
-    // specializations — the mandelbrot-class scalar loops whose state is f64 but whose
-    // counter/result is i64, dispatched ONLY from the VM's `CallFn` (never from kernels
-    // or other natives, so they live outside `fn_ids` / `int_eligible` and cannot
-    // interfere with any existing path). The external signature is uniformly all-`i64`
-    // (bits ABI — see [`MixedFn`]); the prologue bitcasts Float params, the epilogue
-    // bitcasts a Float result.
-    let mut compiled_mixed: Vec<(String, FuncId, u16, bool, usize)> = Vec::new();
-    // Hoisted out of the block below so the MAP kernels can call these specializations too
-    // (a `Float`-parameter callee inside a map body): the sigs to marshal by, and their ids.
-    // A function can hold more than one READING (see `mixed_fn_readings`); both maps list
-    // them in the same order, so a reading's index is its key in each.
-    let mut mixed_sigs: HashMap<&str, Vec<MixedSig>> = HashMap::new();
-    let mut mixed_ids: HashMap<&str, Vec<FuncId>> = HashMap::new();
-    // The same signatures in the OWNED, name-keyed shape the map analyses take — the twin of
-    // what the bytecode compiler computed via `mixed_fn_sigs`, so compile gate and build gate
-    // are reading one table.
-    let msig_table: MixedSigTable = mixed_fn_sigs(program);
-    {
-        // PHASE 1 — eligibility + declaration, in program order. Each accepted
-        // function's signature enters `mixed_sigs` immediately, so a LATER mixed body
-        // may call an EARLIER one (`fn escape(px: Int, py: Int) = step(…)` — the
-        // define-before-use rule guarantees callees precede callers). Recursive
-        // functions qualify only in the tail-loopable shape; non-recursive ones
-        // compile straight-line with the same walker/codegen.
+        // MIXED (per-parameter Int/Float, from explicit annotations) tail-loop
+        // specializations — the mandelbrot-class scalar loops whose state is f64 but whose
+        // counter/result is i64, dispatched ONLY from the VM's `CallFn` (never from kernels
+        // or other natives, so they live outside `fn_ids` / `int_eligible` and cannot
+        // interfere with any existing path). The external signature is uniformly all-`i64`
+        // (bits ABI — see [`MixedFn`]); the prologue bitcasts Float params, the epilogue
+        // bitcasts a Float result. A function can hold more than one READING (see
+        // `mixed_fn_readings`); both maps list them in the same order, so a reading's index
+        // is its key in each.
+        let mut mixed_sigs: HashMap<&str, Vec<MixedSig>> = HashMap::new();
+        let mut mixed_ids: HashMap<&str, Vec<FuncId>> = HashMap::new();
+        let mut mixed_defs = HashMap::new();
+        // The same signatures in the OWNED, name-keyed shape the map analyses take — the twin
+        // of what the bytecode compiler computed via `mixed_fn_sigs`, so compile gate and
+        // build gate are reading one table.
+        let msig_table: MixedSigTable = mixed_fn_sigs(program);
+        // Eligibility + declaration, in program order. Each accepted function's signature
+        // enters `mixed_sigs` immediately, so a LATER mixed body may call an EARLIER one
+        // (`fn escape(px: Int, py: Int) = step(…)` — the define-before-use rule guarantees
+        // callees precede callers). Recursive functions qualify only in the tail-loopable
+        // shape; non-recursive ones compile straight-line with the same walker/codegen.
         let recursive = recursive_funcs(&funcs);
-        let mut mixed_defs: Vec<(&FnDef, usize, u16, Vec<NumKind>, NumKind)> = Vec::new();
-        for f in &funcs {
-            let readings =
-                mixed_fn_readings(f, &tail_loop, &recursive, &int_eligible, &mixed_sigs, &user_fns);
+        for (i, f) in funcs.iter().enumerate() {
+            let readings = mixed_fn_readings(f, &tail_loop, &recursive, &int_eligible, &mixed_sigs, &user_fns);
             let mut fsigs: Vec<MixedSig> = Vec::with_capacity(readings.len());
             let mut fids: Vec<FuncId> = Vec::with_capacity(readings.len());
             for (r, (mask, param_kinds, ret_kind)) in readings.into_iter().enumerate() {
@@ -312,482 +276,405 @@ pub fn build(
                     sig.params.push(AbiParam::new(I64));
                 }
                 sig.returns.push(AbiParam::new(I64));
-                let Ok(id) =
-                    module.declare_function(&format!("{}$mixed{r}", f.name), Linkage::Local, &sig)
+                let Ok(id) = module.declare_function(&format!("{}$mixed{r}", f.name), Linkage::Local, &sig)
                 else {
                     break;
                 };
                 fsigs.push(MixedSig { params: param_kinds.clone(), ret: ret_kind });
                 fids.push(id);
-                mixed_defs.push((f, r, mask, param_kinds, ret_kind));
+                bodies.insert(id, FnBody::Mixed(i, r));
+                mixed_defs.insert(id, (mask, param_kinds, ret_kind));
             }
             if !fsigs.is_empty() {
                 mixed_sigs.insert(f.name, fsigs);
                 mixed_ids.insert(f.name, fids);
             }
         }
+        let ctx = module.make_context();
+        Some(Compiler {
+            funcs,
+            sites,
+            module,
+            isa,
+            host,
+            int_eligible,
+            tail_loop,
+            user_fns,
+            msig_table,
+            fn_ids,
+            mixed_sigs,
+            mixed_ids,
+            mixed_defs,
+            cap_loops,
+            bodies,
+            emitted: HashSet::new(),
+            ctx,
+            bctx: FunctionBuilderContext::new(),
+            deferred: None,
+            broken: false,
+            fresh: false,
+        })
+    }
 
-        // PHASE 2 — define every declared body (each sees the FULL sig registry).
-        let mut ctx = module.make_context();
-        let mut bctx = FunctionBuilderContext::new();
-        for (f, r, mask, param_kinds, ret_kind) in mixed_defs {
-            let id = mixed_ids[f.name][r];
-            let n_slots = f.params.len() + 1;
-            ctx.func.signature.call_conv = c_abi(&module);
-            for _ in 0..n_slots {
-                ctx.func.signature.params.push(AbiParam::new(I64));
+    /// Define the function whose IR is in the context as `id` — in place, or gathered for the
+    /// background compiler — and then generate whatever it calls that is not generated yet.
+    /// False only when `id` itself was refused, which leaves nothing referring to it; a callee
+    /// that fails marks the compiler broken.
+    fn commit(&mut self, id: FuncId) -> bool {
+        let callees: Vec<FuncId> = self
+            .ctx
+            .func
+            .params
+            .user_named_funcs()
+            .values()
+            .filter(|n| n.namespace == 0)
+            .map(|n| FuncId::from_u32(n.index))
+            .filter(|c| self.bodies.contains_key(c))
+            .collect();
+        let defined = match &mut self.deferred {
+            Some(batch) => {
+                let func = std::mem::replace(&mut self.ctx.func, cranelift_codegen::ir::Function::new());
+                batch.push((id, func));
+                true
             }
-            ctx.func.signature.returns.push(AbiParam::new(I64));
-
-            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut bctx);
-            let entry = builder.create_block();
-            builder.append_block_params_for_function_params(entry);
-            builder.switch_to_block(entry);
-            builder.seal_block(entry);
-
-            // Params: raw i64 slots; Float ones are bitcast back to f64 (pure bit move).
-            let mut vars: HashMap<&str, Variable> = HashMap::new();
-            let mut env: HashMap<&str, NumKind> = HashMap::new();
-            let mut param_vars: Vec<Variable> = Vec::with_capacity(f.params.len());
-            for (j, (pname, _)) in f.params.iter().enumerate() {
-                let raw = builder.block_params(entry)[j];
-                let k = param_kinds[j];
-                let var = builder.declare_var(k.cl_type());
-                let val = match k {
-                    NumKind::Int => raw,
-                    NumKind::Float => builder.ins().bitcast(F64, MemFlagsData::new(), raw),
-                };
-                builder.def_var(var, val);
-                vars.insert(pname.as_str(), var);
-                env.insert(pname.as_str(), k);
-                param_vars.push(var);
+            None => self.module.define_function(id, &mut self.ctx).is_ok(),
+        };
+        self.fresh |= defined && self.deferred.is_none();
+        self.module.clear_context(&mut self.ctx);
+        if !defined {
+            return false;
+        }
+        self.emitted.insert(id);
+        for c in callees {
+            if !self.emitted.contains(&c) && !self.body(c) {
+                self.broken = true;
             }
+        }
+        true
+    }
 
-            // Same loop skeleton as the i64 tail branch (see `gen_tail`): unsealed
-            // header, dominating ret default, back-edges rebind the param Variables.
-            // Plus the poison machinery: the trailing param is the `*mut i8` poison
-            // pointer; every float comparison bails to `poison_blk` on an unordered
-            // (NaN) operand, which stores 1 and returns — the VM then discards the
-            // result and re-runs on bytecode, raising the interpreter's exact error.
-            let poison_ptr = builder.block_params(entry)[f.params.len()];
+    /// Generate and commit the body of the declared function `id`.
+    fn body(&mut self, id: FuncId) -> bool {
+        match self.bodies.get(&id).copied() {
+            Some(FnBody::Int(i)) => {
+                self.gen_int(i);
+                self.commit(id)
+            }
+            Some(FnBody::Mixed(i, _)) => {
+                self.gen_mixed(i, id);
+                self.commit(id)
+            }
+            None => false,
+        }
+    }
+
+    /// The `i64` specialization of `funcs[i]`, into the context.
+    fn gen_int(&mut self, i: usize) {
+        let kind = NumKind::Int;
+        let Compiler { funcs, module, ctx, bctx, fn_ids, tail_loop, .. } = self;
+        let f = &funcs[i];
+        ctx.func.signature.call_conv = c_abi(module);
+        for _ in f.params {
+            ctx.func.signature.params.push(AbiParam::new(kind.cl_type()));
+        }
+        ctx.func.signature.returns.push(AbiParam::new(kind.cl_type()));
+
+        let mut builder = FunctionBuilder::new(&mut ctx.func, bctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+
+        let mut vars: HashMap<&str, Variable> = HashMap::new();
+        for (i, (pname, _)) in f.params.iter().enumerate() {
+            let pv = builder.block_params(entry)[i];
+            let var = builder.declare_var(kind.cl_type());
+            builder.def_var(var, pv);
+            vars.insert(pname.as_str(), var);
+        }
+
+        if tail_loop.contains(f.name) {
+            // Tail-self-recursive: lower as a native LOOP. Every tail self-call
+            // rebinds the parameter Variables and jumps back to `hdr` — no native
+            // stack growth, exactly the VM's `TailCallFn` frame reuse. `hdr` stays
+            // unsealed until the body is generated (back-edges pending); Cranelift's
+            // seal-late Variable mechanism builds the loop phis.
+            let param_vars: Vec<Variable> = f.params.iter().map(|(p, _)| vars[p.as_str()]).collect();
             let hdr = builder.create_block();
             let exit = builder.create_block();
-            let poison_blk = builder.create_block();
-            let ret = builder.declare_var(ret_kind.cl_type());
-            let zero = match ret_kind {
-                NumKind::Int => builder.ins().iconst(I64, 0),
-                NumKind::Float => builder.ins().f64const(0.0),
-            };
+            let ret = builder.declare_var(kind.cl_type());
+            // Dominating default so `exit`'s `use_var` is defined even for a body
+            // whose every path re-loops (`fn f(n) = f(n)` — which then spins exactly
+            // like the VM's TailCallFn would; this value is never read).
+            let zero = builder.ins().iconst(I64, 0);
             builder.def_var(ret, zero);
             builder.ins().jump(hdr, &[]);
             builder.switch_to_block(hdr);
-            let tl = MixedTail {
-                self_name: f.name,
-                params: &param_vars,
-                param_kinds: &param_kinds,
-                hdr,
-                exit,
-                ret,
-                poison_blk,
-                poison_ptr,
-                sigs: &mixed_sigs,
-                ids: &mixed_ids,
-                host: &host,
-            };
-            gen_tail_mixed(&mut builder, f.body, &mut vars, &mut env, &mut module, &tl);
+            let tl = TailLoop { self_name: f.name, params: &param_vars, hdr, exit, ret };
+            gen_tail(&mut builder, f.body, &mut vars, fn_ids, module, kind, &tl);
             builder.seal_block(hdr);
-            // poison_blk: unreachable when the body has no float comparisons — filled
-            // regardless (Cranelift accepts filled unreachable blocks, as with the
-            // all-paths-loop exit in the i64 tail branch).
-            builder.switch_to_block(poison_blk);
-            builder.seal_block(poison_blk);
-            let one8 = builder.ins().iconst(I8, 1);
-            builder.ins().store(MemFlagsData::trusted(), one8, poison_ptr, 0);
-            let z64 = builder.ins().iconst(I64, 0);
-            builder.ins().return_(&[z64]);
             builder.switch_to_block(exit);
             builder.seal_block(exit);
             let rv = builder.use_var(ret);
-            let out = match ret_kind {
-                NumKind::Int => rv,
-                NumKind::Float => builder.ins().bitcast(I64, MemFlagsData::new(), rv),
+            builder.ins().return_(&[rv]);
+        } else {
+            let ret = gen_value(&mut builder, f.body, &mut vars, fn_ids, module, kind);
+            builder.ins().return_(&[ret]);
+        }
+        builder.finalize(module.target_config());
+    }
+
+    /// The capture-taking tail loop of `funcs[i]`, declared, generated and committed.
+    fn gen_cap(&mut self, i: usize, caps: &[&'p str]) -> Option<FuncId> {
+        let kind = NumKind::Int;
+        let Compiler { funcs, module, ctx, bctx, fn_ids, .. } = self;
+        let f = &funcs[i];
+        let nparams = f.params.len();
+        let total = nparams + caps.len();
+        let mut sig = module.make_signature();
+        sig.call_conv = c_abi(module);
+        for _ in 0..total {
+            sig.params.push(AbiParam::new(kind.cl_type()));
+        }
+        sig.returns.push(AbiParam::new(kind.cl_type()));
+        let id = module.declare_function(&format!("{}$caploop", f.name), Linkage::Local, &sig).ok()?;
+
+        ctx.func.signature = sig;
+        let mut builder = FunctionBuilder::new(&mut ctx.func, bctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+
+        // Parameters first, then the captures — the order `tail_loop_captures`
+        // returned them in, which is the order the VM marshals.
+        let mut vars: HashMap<&str, Variable> = HashMap::new();
+        let mut param_vars: Vec<Variable> = Vec::with_capacity(nparams);
+        for j in 0..total {
+            let pv = builder.block_params(entry)[j];
+            let var = builder.declare_var(kind.cl_type());
+            builder.def_var(var, pv);
+            let name: &str = if j < nparams { f.params[j].0.as_str() } else { caps[j - nparams] };
+            vars.insert(name, var);
+            if j < nparams {
+                param_vars.push(var);
+            }
+        }
+
+        let hdr = builder.create_block();
+        let exit = builder.create_block();
+        let ret = builder.declare_var(kind.cl_type());
+        let zero = builder.ins().iconst(I64, 0);
+        builder.def_var(ret, zero);
+        builder.ins().jump(hdr, &[]);
+        builder.switch_to_block(hdr);
+        // `params` is the REAL parameters only. `gen_tail`'s back-edge zips the
+        // self-call's arguments against this slice, so the trailing capture
+        // variables are never rebound — which is exactly right: a global cannot
+        // change while native code is running, so a capture is loop-invariant.
+        let tl = TailLoop { self_name: f.name, params: &param_vars, hdr, exit, ret };
+        gen_tail(&mut builder, f.body, &mut vars, fn_ids, module, kind, &tl);
+        builder.seal_block(hdr);
+        builder.switch_to_block(exit);
+        builder.seal_block(exit);
+        let rv = builder.use_var(ret);
+        builder.ins().return_(&[rv]);
+        builder.finalize(module.target_config());
+        self.commit(id).then_some(id)
+    }
+
+    /// The mixed reading `id` of `funcs[i]`, into the context.
+    fn gen_mixed(&mut self, i: usize, id: FuncId) {
+        let Compiler { funcs, module, ctx, bctx, mixed_sigs, mixed_ids, mixed_defs, host, .. } = self;
+        let f = &funcs[i];
+        let (_, param_kinds, ret_kind) = &mixed_defs[&id];
+        let ret_kind = *ret_kind;
+        let n_slots = f.params.len() + 1;
+        ctx.func.signature.call_conv = c_abi(module);
+        for _ in 0..n_slots {
+            ctx.func.signature.params.push(AbiParam::new(I64));
+        }
+        ctx.func.signature.returns.push(AbiParam::new(I64));
+
+        let mut builder = FunctionBuilder::new(&mut ctx.func, bctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+
+        // Params: raw i64 slots; Float ones are bitcast back to f64 (pure bit move).
+        let mut vars: HashMap<&str, Variable> = HashMap::new();
+        let mut env: HashMap<&str, NumKind> = HashMap::new();
+        let mut param_vars: Vec<Variable> = Vec::with_capacity(f.params.len());
+        for (j, (pname, _)) in f.params.iter().enumerate() {
+            let raw = builder.block_params(entry)[j];
+            let k = param_kinds[j];
+            let var = builder.declare_var(k.cl_type());
+            let val = match k {
+                NumKind::Int => raw,
+                NumKind::Float => builder.ins().bitcast(F64, MemFlagsData::new(), raw),
             };
-            builder.ins().return_(&[out]);
-            builder.finalize(module.target_config());
-
-            module.define_function(id, &mut ctx).ok()?;
-            module.clear_context(&mut ctx);
-            compiled_mixed.push((
-                f.name.to_string(),
-                id,
-                mask,
-                ret_kind == NumKind::Float,
-                f.params.len(),
-            ));
+            builder.def_var(var, val);
+            vars.insert(pname.as_str(), var);
+            env.insert(pname.as_str(), k);
+            param_vars.push(var);
         }
+
+        // Same loop skeleton as the i64 tail branch (see `gen_tail`): unsealed
+        // header, dominating ret default, back-edges rebind the param Variables.
+        // Plus the poison machinery: the trailing param is the `*mut i8` poison
+        // pointer; every float comparison bails to `poison_blk` on an unordered
+        // (NaN) operand, which stores 1 and returns — the VM then discards the
+        // result and re-runs on bytecode, raising the interpreter's exact error.
+        let poison_ptr = builder.block_params(entry)[f.params.len()];
+        let hdr = builder.create_block();
+        let exit = builder.create_block();
+        let poison_blk = builder.create_block();
+        let ret = builder.declare_var(ret_kind.cl_type());
+        let zero = match ret_kind {
+            NumKind::Int => builder.ins().iconst(I64, 0),
+            NumKind::Float => builder.ins().f64const(0.0),
+        };
+        builder.def_var(ret, zero);
+        builder.ins().jump(hdr, &[]);
+        builder.switch_to_block(hdr);
+        let tl = MixedTail {
+            self_name: f.name,
+            params: &param_vars,
+            param_kinds,
+            hdr,
+            exit,
+            ret,
+            poison_blk,
+            poison_ptr,
+            sigs: mixed_sigs,
+            ids: mixed_ids,
+            host,
+        };
+        gen_tail_mixed(&mut builder, f.body, &mut vars, &mut env, module, &tl);
+        builder.seal_block(hdr);
+        // poison_blk: unreachable when the body has no float comparisons — filled
+        // regardless (Cranelift accepts filled unreachable blocks, as with the
+        // all-paths-loop exit in the i64 tail branch).
+        builder.switch_to_block(poison_blk);
+        builder.seal_block(poison_blk);
+        let one8 = builder.ins().iconst(I8, 1);
+        builder.ins().store(MemFlagsData::trusted(), one8, poison_ptr, 0);
+        let z64 = builder.ins().iconst(I64, 0);
+        builder.ins().return_(&[z64]);
+        builder.switch_to_block(exit);
+        builder.seal_block(exit);
+        let rv = builder.use_var(ret);
+        let out = match ret_kind {
+            NumKind::Int => rv,
+            NumKind::Float => builder.ins().bitcast(I64, MemFlagsData::new(), rv),
+        };
+        builder.ins().return_(&[out]);
+        builder.finalize(module.target_config());
     }
 
-    // Compile each flagged `reduce` loop into a native `fn(i64,i64,i64)->i64`. We
-    // re-check eligibility defensively: if a site somehow isn't compilable, its
-    // slot stays `None` and the VM keeps running the bytecode loop for it.
-    let mut reduce_ids: Vec<Option<FuncId>> = Vec::with_capacity(reduce_loops.len());
-    {
-        let mut ctx = module.make_context();
-        let mut bctx = FunctionBuilderContext::new();
-        for (i, rl) in reduce_loops.iter().enumerate() {
-            if !reduce_bodies_eligible(rl, &int_eligible, &user_fns, &msig_table) {
-                reduce_ids.push(None);
-                continue;
-            }
-            // Both shapes take 3 params (start, end, and `init` for a scalar acc or an
-            // `acc_ptr` for a tuple acc); a scalar returns the accumulator, a tuple writes
-            // its slots back through the pointer (no return). A **scalar f64** reduce takes
-            // its `init` and returns its result as `f64` (the i64 counter is still i64).
-            let float = rl.bodies.len() == 1 && rl.float;
-            let mut sig = module.make_signature();
-            sig.call_conv = c_abi(&module);
-            sig.params.push(AbiParam::new(I64)); // start
-            sig.params.push(AbiParam::new(I64)); // end
-            sig.params.push(AbiParam::new(if float { F64 } else { I64 })); // init (f64) / acc_ptr
-            if rl.bodies.len() == 1 {
-                sig.returns.push(AbiParam::new(if float { F64 } else { I64 }));
-            }
-            let id = match module.declare_function(&format!("reduce${i}"), Linkage::Local, &sig) {
-                Ok(id) => id,
-                Err(_) => {
-                    reduce_ids.push(None);
-                    continue;
-                }
-            };
-            let mixed_tables = MixedTables { sigs: &msig_table, ids: &mixed_ids };
-            match define_reduce_loop(&mut module, &mut ctx, &mut bctx, id, rl, &fn_ids, &mixed_tables, &host) {
-                Some(()) => reduce_ids.push(Some(id)),
-                None => reduce_ids.push(None),
-            }
+    /// Compile the units of the user function `name` that are not generated yet: its `i64`
+    /// specialization, its capture-taking tail loop, its mixed readings.
+    fn function(&mut self, name: &str) -> FnUnits<'p> {
+        let mut u = FnUnits::default();
+        let Some(i) = self.funcs.iter().rposition(|f| f.name == name) else {
+            return u;
+        };
+        let name = self.funcs[i].name;
+        if let Some(&id) = self.fn_ids.get(name)
+            && (self.emitted.contains(&id) || self.body(id))
+        {
+            u.i64 = Some(id);
         }
-    }
-
-    // Compile each flagged `map`/`filter` body and fuseable pipeline into a native
-    // kernel. Same defensive re-check + per-site `None` slot as the reduce loops; kernel
-    // bodies may call the eligible functions in `fn_ids`.
-    // `map` compiles two specializations — `i64` (Int source) and `f64` (Float source);
-    // the VM picks by the array's element type at runtime. `filter`/fused stay `Int`.
-    let map_ids = define_array_kernels(
-        &mut module, map_kernels, "map", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Int,
-        None, false, false, &msig_table, &mixed_ids, &host,
-    );
-    let map_f64_ids = define_array_kernels(
-        &mut module, map_kernels, "mapf", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Float,
-        None, false, false, &msig_table, &mixed_ids, &host,
-    );
-    // The mixed `Int`-source → `Float` specialization (`range.map(j => j*0.001)`): reads
-    // `i64`, writes `f64`. `elem_kind` is ignored when mixed (the body is typed per node).
-    let map_mixed_ids = define_array_kernels(
-        &mut module, map_kernels, "mapm", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Int,
-        Some(NumKind::Float), false, false, &msig_table, &mixed_ids, &host,
-    );
-    // Its VALUE-SCALAR variant: the same stored kernels, with captures riding as f64 bits —
-    // dispatched when a runtime `Float` capture makes the Int-proven marshal decline.
-    let map_mixed_value_ids = define_array_kernels(
-        &mut module, map_kernels, "mapmv", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Int,
-        Some(NumKind::Float), true, false, &msig_table, &mixed_ids, &host,
-    );
-    // The Int-ROOTED mixed specialization: i64 in, i64 OUT, Float intermediates
-    // (`to_int(to_float(i) * 1.5)`). Same ABI as the plain i64 kernel, so it rides the same
-    // FFI wrappers, dispatch marshalling, and in-place reuse.
-    let map_mixed_int_ids = define_array_kernels(
-        &mut module, map_kernels, "mapmi", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Int,
-        Some(NumKind::Int), false, false, &msig_table, &mixed_ids, &host,
-    );
-    // Its VALUE-SCALAR variant — the last cell of the matrix: `range(…).map(floor(it / s))`
-    // with a Float `s` had no build at all (the Int-proven marshal declined the capture, and
-    // the value-scalar pass built Float roots only). Same ABI as "mapmi".
-    let map_mixed_int_value_ids = define_array_kernels(
-        &mut module, map_kernels, "mapmiv", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Int,
-        Some(NumKind::Int), true, false, &msig_table, &mixed_ids, &host,
-    );
-    // The FLOATS-source typed maps — four passes from the same stored kernels: Int-proven
-    // captures / value-scalar captures, each with a Float root (`f64` out) or an Int root
-    // (`i64` out). A body has one root, so at most one of each pair builds; the VM tries
-    // the monomorphic `f64` kernel first and these when it has none.
-    let map_fsrc_ids = define_array_kernels(
-        &mut module, map_kernels, "mapft", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Float,
-        Some(NumKind::Float), false, false, &msig_table, &mixed_ids, &host,
-    );
-    let map_fsrc_int_ids = define_array_kernels(
-        &mut module, map_kernels, "mapfti", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Float,
-        Some(NumKind::Int), false, false, &msig_table, &mixed_ids, &host,
-    );
-    let map_fsrc_value_ids = define_array_kernels(
-        &mut module, map_kernels, "mapftv", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Float,
-        Some(NumKind::Float), true, false, &msig_table, &mixed_ids, &host,
-    );
-    let map_fsrc_int_value_ids = define_array_kernels(
-        &mut module, map_kernels, "mapftiv", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Float,
-        Some(NumKind::Int), true, false, &msig_table, &mixed_ids, &host,
-    );
-    // FLOAT-PROVEN captures, the third marshal (`float_caps_map_eligible`): an Int or a Float
-    // source, a Float or an Int root, every capture a runtime Float. `range(…).map(it * s)`
-    // with a Float `s` had NO build that could enter — 1.0x against 16x for the literal.
-    let map_mixed_fc_ids = define_array_kernels(
-        &mut module, map_kernels, "mapmF", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Int,
-        Some(NumKind::Float), false, true, &msig_table, &mixed_ids, &host,
-    );
-    let map_mixed_fc_int_ids = define_array_kernels(
-        &mut module, map_kernels, "mapmFi", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Int,
-        Some(NumKind::Int), false, true, &msig_table, &mixed_ids, &host,
-    );
-    let map_fsrc_fc_ids = define_array_kernels(
-        &mut module, map_kernels, "mapftF", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Float,
-        Some(NumKind::Float), false, true, &msig_table, &mixed_ids, &host,
-    );
-    let map_fsrc_fc_int_ids = define_array_kernels(
-        &mut module, map_kernels, "mapftFi", KernelShape::Map, &fn_ids, &int_eligible, &user_fns, NumKind::Float,
-        Some(NumKind::Int), false, true, &msig_table, &mixed_ids, &host,
-    );
-    let filter_ids = define_array_kernels(
-        &mut module, filter_kernels, "filter", KernelShape::Filter, &fn_ids, &int_eligible, &user_fns, NumKind::Int,
-        None, false, false, &msig_table, &mixed_ids, &host,
-    );
-    // The f64 (`Floats`-source) filter specialization — the same dual-build pattern as
-    // "map"/"mapf", from the same stored kernels. The predicate compiles under the
-    // `F64Proof` comparison subset; a NaN meeting an ordering comparison poisons at run
-    // time (the kernel returns -1) and the dispatch falls back to the bytecode loop for
-    // the interpreter's exact error.
-    let filter_f64_ids = define_array_kernels(
-        &mut module, filter_kernels, "filterf", KernelShape::Filter, &fn_ids, &int_eligible, &user_fns, NumKind::Float,
-        None, false, false, &msig_table, &mixed_ids, &host,
-    );
-    // `any`/`all` as SEARCH kernels, from the same predicate analyses as the two filter passes
-    // (the i64 comparison subset; the F64Proof twin for a `Floats` source with the same NaN
-    // poison protocol) — lowered to "first index whose predicate equals `want`" instead of a
-    // compaction (field build, 1.46.4).
-    let search_ids = define_array_kernels(
-        &mut module, search_kernels, "search", KernelShape::Search, &fn_ids, &int_eligible, &user_fns, NumKind::Int,
-        None, false, false, &msig_table, &mixed_ids, &host,
-    );
-    let search_f64_ids = define_array_kernels(
-        &mut module, search_kernels, "searchf", KernelShape::Search, &fn_ids, &int_eligible, &user_fns, NumKind::Float,
-        None, false, false, &msig_table, &mixed_ids, &host,
-    );
-    let fused_ids = define_fused_kernels(&mut module, fused_kernels, &fn_ids, &int_eligible, &user_fns, &host, false);
-    // The Int-SOURCE twin of a scalar f64 fold: `xs.reduce(0.0, (acc, x) => acc + x)` over an
-    // `Ints` array reads i64 elements and promotes where the body does. It had no kernel at all
-    // — the f64 fold reads f64 elements, so an Int array fell through to the bytecode loop at
-    // 1.0x while every other fold fused (field build, 1.46d).
-    let fused_isrc_ids = define_fused_kernels(&mut module, fused_kernels, &fn_ids, &int_eligible, &user_fns, &host, true);
-
-    // `scan` (prefix-fold) loops — SERIAL kernels (see `define_scan_loop`). Same defensive
-    // re-check discipline as the reduce loops: re-derive the capture list from the body with
-    // the SAME collector the compiler used and require it to reproduce the stored one exactly,
-    // so codegen's `caps[i]` and the VM's push order cannot drift.
-    let mut scan_ids: Vec<Option<FuncId>> = Vec::with_capacity(scan_loops.len());
-    {
-        let mut ctx = module.make_context();
-        let mut bctx = FunctionBuilderContext::new();
-        for (i, rl) in scan_loops.iter().enumerate() {
-            let ok = rl.bodies.len() == 1
-                && !rl.float
-                && rl.index_bounds.is_empty()
-                && rl.captures.iter().all(|c| c.kind == CaptureKind::Scalar)
-                && reduce_loop_captures(&rl.bodies[0], &rl.pa, &rl.pb, &int_eligible)
-                    .is_some_and(|(caps, bnds, _)| caps == rl.captures && bnds.is_empty());
-            if !ok {
-                scan_ids.push(None);
-                continue;
-            }
-            let mut sig = module.make_signature();
-            sig.call_conv = c_abi(&module);
-            for _ in 0..5 {
-                sig.params.push(AbiParam::new(I64)); // start, end, init, dst, caps
-            }
-            let Ok(id) = module.declare_function(&format!("scan${i}"), Linkage::Local, &sig)
-            else {
-                scan_ids.push(None);
-                continue;
-            };
-            match define_scan_loop(&mut module, &mut ctx, &mut bctx, id, rl, &fn_ids) {
-                Some(()) => scan_ids.push(Some(id)),
-                None => scan_ids.push(None),
+        if let Some(caps) = self.cap_loops.get(name).cloned()
+            && let Some(id) = self.gen_cap(i, &caps)
+        {
+            u.cap = Some((id, caps));
+        }
+        for id in self.mixed_ids.get(name).cloned().unwrap_or_default() {
+            if self.emitted.contains(&id) || self.body(id) {
+                let (mask, _, ret) = &self.mixed_defs[&id];
+                u.mixed.push((id, *mask, *ret == NumKind::Float));
             }
         }
+        u
     }
 
-    if compiled.is_empty()
-        && compiled_mixed.is_empty()
-        && compiled_caps.is_empty()
-        && reduce_ids.iter().all(|r| r.is_none())
-        && map_ids.iter().all(|r| r.is_none())
-        && map_f64_ids.iter().all(|r| r.is_none())
-        && map_mixed_ids.iter().all(|r| r.is_none())
-        && map_mixed_int_ids.iter().all(|r| r.is_none())
-        && map_mixed_value_ids.iter().all(|r| r.is_none())
-        && map_mixed_int_value_ids.iter().all(|r| r.is_none())
-        && map_fsrc_ids.iter().all(|r| r.is_none())
-        && map_fsrc_int_ids.iter().all(|r| r.is_none())
-        && map_fsrc_value_ids.iter().all(|r| r.is_none())
-        && map_fsrc_int_value_ids.iter().all(|r| r.is_none())
-        && map_mixed_fc_ids.iter().all(|r| r.is_none())
-        && map_mixed_fc_int_ids.iter().all(|r| r.is_none())
-        && map_fsrc_fc_ids.iter().all(|r| r.is_none())
-        && map_fsrc_fc_int_ids.iter().all(|r| r.is_none())
-        && filter_ids.iter().all(|r| r.is_none())
-        && filter_f64_ids.iter().all(|r| r.is_none())
-        && fused_ids.iter().all(|r| r.is_none())
-        && scan_ids.iter().all(|r| r.is_none())
-    {
-        return None;
-    }
-    // Relocate, then turn the code pages from read-write to read-execute. The only way
-    // this fails is the operating system refusing that last step (a hardened-runtime macOS
-    // app without an entitlement for it, SELinux `execmem`, a Windows process that prohibits
-    // dynamic code). That is the system's decision and Helix does not work around it: no
-    // native code, the VM runs everything, and `jit-explain` says why.
-    if module.finalize_definitions().is_err() {
-        crate::jit::note_os_refused_executable_memory();
-        return None;
-    }
-
-    let mut by_name: HashMap<String, NativeFn> = HashMap::new();
-    for (name, kind, id, arity) in compiled {
-        let ptr = module.get_finalized_function(id);
-        let entry = by_name
-            .entry(name)
-            .or_insert(NativeFn { i64_ptr: None, f64_ptr: None, mixed: [None; MAX_MIXED_READINGS], arity });
-        match kind {
-            NumKind::Int => entry.i64_ptr = Some(ptr),
-            NumKind::Float => entry.f64_ptr = Some(ptr),
+    /// Compile specialization `spec` of site `i`, or `None` where it does not apply.
+    fn site(&mut self, spec: Spec, i: usize) -> Option<FuncId> {
+        let id = match spec {
+            Spec::Reduce => self.reduce_site(i),
+            Spec::Scan => self.scan_site(i),
+            Spec::Fused | Spec::FusedIsrc => self.fused_site(i, spec == Spec::FusedIsrc),
+            _ => self.array_site(spec, i),
+        };
+        // A unit that failed half-way leaves its IR behind; the next one starts clean.
+        if id.is_none() {
+            self.module.clear_context(&mut self.ctx);
         }
-    }
-    for (name, id, float_mask, ret_float, arity) in compiled_mixed {
-        let ptr = module.get_finalized_function(id);
-        let entry = by_name
-            .entry(name)
-            .or_insert(NativeFn { i64_ptr: None, f64_ptr: None, mixed: [None; MAX_MIXED_READINGS], arity });
-        // Readings arrive in table order; a slot past the last one cannot occur (see
-        // `mixed_fn_readings`, which yields at most `MAX_MIXED_READINGS`).
-        if let Some(slot) = entry.mixed.iter_mut().find(|m| m.is_none()) {
-            *slot = Some(MixedFn { ptr, float_mask, ret_float });
-        }
+        id
     }
 
-    // name -> (entry point, the globals to marshal in order, real arity)
-    let cap_fns: HashMap<String, (*const u8, Vec<String>, usize)> = compiled_caps
-        .into_iter()
-        .map(|(name, id, caps, arity)| {
-            (name, (module.get_finalized_function(id), caps, arity))
-        })
-        .collect();
-
-    let finalize = |ids: Vec<Option<FuncId>>, module: &JITModule| -> Vec<Option<*const u8>> {
-        ids.into_iter().map(|id| id.map(|id| module.get_finalized_function(id))).collect()
-    };
-    let reduce_ptrs = finalize(reduce_ids, &module);
-    let map_ptrs = finalize(map_ids, &module);
-    let map_ptrs_f64 = finalize(map_f64_ids, &module);
-    let map_ptrs_mixed = finalize(map_mixed_ids, &module);
-    let map_ptrs_mixed_int = finalize(map_mixed_int_ids, &module);
-    let map_ptrs_mixed_value = finalize(map_mixed_value_ids, &module);
-    let map_ptrs_mixed_int_value = finalize(map_mixed_int_value_ids, &module);
-    let map_ptrs_fsrc = finalize(map_fsrc_ids, &module);
-    let map_ptrs_fsrc_int = finalize(map_fsrc_int_ids, &module);
-    let map_ptrs_fsrc_value = finalize(map_fsrc_value_ids, &module);
-    let map_ptrs_fsrc_int_value = finalize(map_fsrc_int_value_ids, &module);
-    let map_ptrs_mixed_fc = finalize(map_mixed_fc_ids, &module);
-    let map_ptrs_mixed_fc_int = finalize(map_mixed_fc_int_ids, &module);
-    let map_ptrs_fsrc_fc = finalize(map_fsrc_fc_ids, &module);
-    let map_ptrs_fsrc_fc_int = finalize(map_fsrc_fc_int_ids, &module);
-    let filter_ptrs = finalize(filter_ids, &module);
-    let filter_ptrs_f64 = finalize(filter_f64_ids, &module);
-    let search_ptrs = finalize(search_ids, &module);
-    let search_ptrs_f64 = finalize(search_f64_ids, &module);
-    let fused_ptrs = finalize(fused_ids, &module);
-    let fused_ptrs_isrc = finalize(fused_isrc_ids, &module);
-    let scan_ptrs = finalize(scan_ids, &module);
-
-    Some(Jit {
-        _module: module,
-        by_name,
-        cap_fns,
-        reduce_ptrs,
-        map_ptrs,
-        map_ptrs_f64,
-        map_ptrs_mixed,
-        map_ptrs_mixed_int,
-        map_ptrs_mixed_value,
-        map_ptrs_mixed_int_value,
-        map_ptrs_fsrc,
-        map_ptrs_fsrc_int,
-        map_ptrs_fsrc_value,
-        map_ptrs_fsrc_int_value,
-        map_ptrs_mixed_fc,
-        map_ptrs_mixed_fc_int,
-        map_ptrs_fsrc_fc,
-        map_ptrs_fsrc_fc_int,
-        filter_ptrs,
-        filter_ptrs_f64,
-        search_ptrs,
-        search_ptrs_f64,
-        fused_ptrs,
-        fused_ptrs_isrc,
-        scan_ptrs,
-    })
-}
-
-/// All stages and the reduce sink of a fused pipeline must be JIT-eligible.
-fn fusion_eligible(k: &crate::bytecode::FusedKernel, fns: &impl FnNames, user_fns: &impl FnNames) -> bool {
-    use crate::bytecode::{FusionSink, FusionStage};
-    k.stages.iter().all(|s| match s {
-        FusionStage::Map { binder, body } => map_kernel_eligible(body, binder, fns),
-        // A fused pipeline has no caps slice, so a CAPTURING predicate must decline here and
-        // fall to the standalone filter kernel (which does carry captures) instead.
-        FusionStage::Filter { binder, body } => {
-            filter_kernel_eligible(body, binder, fns).is_some_and(|c| c.is_empty())
+    /// A `reduce` loop, as a native `fn(i64,i64,i64)->i64`. Eligibility is re-checked
+    /// defensively: a site that is not compilable keeps running the bytecode loop.
+    fn reduce_site(&mut self, i: usize) -> Option<FuncId> {
+        let rl = &self.sites.reduce_loops[i];
+        if !reduce_bodies_eligible(rl, &self.int_eligible, &self.user_fns, &self.msig_table) {
+            return None;
         }
-    }) && match &k.sink {
-        FusionSink::Collect | FusionSink::Count => true,
-        // A float reduce is checked against the f64 subset (using `user_fns` to exclude a
-        // user-shadowed `sqrt`/`min`, exactly like the f64 map path); the i64 path uses
-        // `bodies_eligible`. Scalar (1 body) over `{pa, pb}`; tuple (N>1) over the f64 slots
-        // `{$acc0…, pb}` (the array element `pb` is `f64`).
-        FusionSink::Reduce { pa, pb, bodies, float: true } if bodies.len() == 1 => {
-            float_reduce_body_eligible(&bodies[0], pa, pb, &HashSet::<&str>::new(), user_fns)
+        // Both shapes take 3 params (start, end, and `init` for a scalar acc or an
+        // `acc_ptr` for a tuple acc); a scalar returns the accumulator, a tuple writes
+        // its slots back through the pointer (no return). A **scalar f64** reduce takes
+        // its `init` and returns its result as `f64` (the i64 counter is still i64).
+        let float = rl.bodies.len() == 1 && rl.float;
+        let mut sig = self.module.make_signature();
+        sig.call_conv = c_abi(&self.module);
+        sig.params.push(AbiParam::new(I64)); // start
+        sig.params.push(AbiParam::new(I64)); // end
+        sig.params.push(AbiParam::new(if float { F64 } else { I64 })); // init (f64) / acc_ptr
+        if rl.bodies.len() == 1 {
+            sig.returns.push(AbiParam::new(if float { F64 } else { I64 }));
         }
-        FusionSink::Reduce { pb, bodies, float: true, .. } => {
-            let n = bodies.len();
-            (2..=MAX_ACC_SLOTS).contains(&n) && {
-                let mut binders: HashMap<&str, NumKind> = HashMap::new();
-                for &slot in ACC_IDENTS.iter().take(n) {
-                    binders.insert(slot, NumKind::Float);
-                }
-                binders.insert(pb.as_str(), NumKind::Float);
-                bodies.iter().all(|c| infer_f64_typed(c, &binders, user_fns) == Some(NumKind::Float))
-            }
-        }
-        FusionSink::Reduce { pa, pb, bodies, float: false } => bodies_eligible(pa, pb, bodies, fns),
+        let id = self.module.declare_function(&format!("reduce${i}"), Linkage::Local, &sig).ok()?;
+        let Compiler { module, ctx, bctx, fn_ids, msig_table, mixed_ids, host, .. } = self;
+        let mixed_tables = MixedTables { sigs: msig_table, ids: mixed_ids };
+        define_reduce_loop(module, ctx, bctx, id, rl, fn_ids, &mixed_tables, host)?;
+        self.commit(id).then_some(id)
     }
-}
 
-/// Declare + define every fuseable pipeline kernel (one slot each, `None` if declined).
-/// `int_src` builds the Int-SOURCE twin of each scalar f64 fold — the same `(src, len, init)
-/// -> f64` signature over i64 elements — and declines every other shape.
-#[allow(clippy::too_many_arguments)] // the kernel's parts, and one shape flag
-fn define_fused_kernels(
-    module: &mut JITModule,
-    kernels: &[crate::bytecode::FusedKernel],
-    fn_ids: &HashMap<&str, FuncId>,
-    eligible: &impl FnNames,
-    user_fns: &impl FnNames,
-    host: &HostFns,
-    int_src: bool,
-) -> Vec<Option<FuncId>> {
-    let mut ids: Vec<Option<FuncId>> = Vec::with_capacity(kernels.len());
-    let mut ctx = module.make_context();
-    let mut bctx = FunctionBuilderContext::new();
-    for (i, k) in kernels.iter().enumerate() {
-        if !fusion_eligible(k, eligible, user_fns) {
-            ids.push(None);
-            continue;
+    /// A `scan` (prefix-fold) loop — a SERIAL kernel (see `define_scan_loop`). Same defensive
+    /// re-check discipline as the reduce loops: re-derive the capture list from the body with
+    /// the SAME collector the compiler used and require it to reproduce the stored one
+    /// exactly, so codegen's `caps[i]` and the VM's push order cannot drift.
+    fn scan_site(&mut self, i: usize) -> Option<FuncId> {
+        let rl = &self.sites.scan_loops[i];
+        let ok = rl.bodies.len() == 1
+            && !rl.float
+            && rl.index_bounds.is_empty()
+            && rl.captures.iter().all(|c| c.kind == CaptureKind::Scalar)
+            && reduce_loop_captures(&rl.bodies[0], &rl.pa, &rl.pb, &self.int_eligible)
+                .is_some_and(|(caps, bnds, _)| caps == rl.captures && bnds.is_empty());
+        if !ok {
+            return None;
+        }
+        let mut sig = self.module.make_signature();
+        sig.call_conv = c_abi(&self.module);
+        for _ in 0..5 {
+            sig.params.push(AbiParam::new(I64)); // start, end, init, dst, caps
+        }
+        let id = self.module.declare_function(&format!("scan${i}"), Linkage::Local, &sig).ok()?;
+        let Compiler { module, ctx, bctx, fn_ids, .. } = self;
+        define_scan_loop(module, ctx, bctx, id, rl, fn_ids)?;
+        self.commit(id).then_some(id)
+    }
+
+    /// A fuseable pipeline. `int_src` builds the Int-SOURCE twin of a scalar f64 fold — the
+    /// same `(src, len, init) -> f64` signature over i64 elements — and declines every other
+    /// shape.
+    fn fused_site(&mut self, i: usize, int_src: bool) -> Option<FuncId> {
+        let k = &self.sites.fused_kernels[i];
+        if !fusion_eligible(k, &self.int_eligible, &self.user_fns) {
+            return None;
         }
         // A scalar **float** reduce takes its `init` as `f64` (param 2) and returns `f64`;
         // everything else is `i64`. A tuple reduce writes its slots through `acc_ptr` (no
@@ -809,17 +696,16 @@ fn define_fused_kernels(
                         let mut binders: HashMap<&str, NumKind> = HashMap::new();
                         binders.insert(pa.as_str(), NumKind::Float);
                         binders.insert(pb.as_str(), NumKind::Int);
-                        infer_f64_typed(&bodies[0], &binders, user_fns) == Some(NumKind::Float)
+                        infer_f64_typed(&bodies[0], &binders, &self.user_fns) == Some(NumKind::Float)
                     }
                     _ => false,
                 };
             if !ok {
-                ids.push(None);
-                continue;
+                return None;
             }
         }
-        let mut sig = module.make_signature();
-        sig.call_conv = c_abi(module);
+        let mut sig = self.module.make_signature();
+        sig.call_conv = c_abi(&self.module);
         sig.params.push(AbiParam::new(I64)); // src pointer / range start
         sig.params.push(AbiParam::new(I64)); // length / range end
         sig.params.push(AbiParam::new(if float_reduce { F64 } else { I64 })); // init (f64 for a float reduce)
@@ -827,66 +713,29 @@ fn define_fused_kernels(
             sig.returns.push(AbiParam::new(if float_reduce { F64 } else { I64 }));
         }
         let tag = if int_src { "fusedi" } else { "fused" };
-        let id = match module.declare_function(&format!("{tag}${i}"), Linkage::Local, &sig) {
-            Ok(id) => id,
-            Err(_) => {
-                ids.push(None);
-                continue;
-            }
-        };
-        ids.push(define_fused_kernel(module, &mut ctx, &mut bctx, id, k, fn_ids, host, int_src).map(|()| id));
+        let id = self.module.declare_function(&format!("{tag}${i}"), Linkage::Local, &sig).ok()?;
+        let Compiler { module, ctx, bctx, fn_ids, host, .. } = self;
+        define_fused_kernel(module, ctx, bctx, id, k, fn_ids, host, int_src)?;
+        self.commit(id).then_some(id)
     }
-    ids
-}
 
-/// What an array kernel does with each element.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KernelShape {
-    /// `dst[i] = body(src[i])`.
-    Map,
-    /// Compaction: keep `src[i]` where the predicate holds; returns the kept count.
-    Filter,
-    /// Search (`any`/`all`): return the first `i` whose predicate equals `want`, else `len`.
-    Search,
-}
-
-/// Declare + define a batch of `map`/`filter`/search kernels, returning one slot per kernel
-/// (`None` for any the JIT declined). `shape` selects the codegen; the two predicate shapes
-/// share the filter analyses and the `-> i64` signature (kept count, or found index).
-#[allow(clippy::too_many_arguments)]
-fn define_array_kernels(
-    module: &mut JITModule,
-    kernels: &[crate::bytecode::ArrayKernel],
-    tag: &str,
-    shape: KernelShape,
-    fn_ids: &HashMap<&str, FuncId>,
-    eligible: &impl FnNames,
-    user_fns: &impl FnNames,
-    elem_kind: NumKind,
-    mixed_root: Option<NumKind>,
-    // The VALUE-SCALAR variant of the plain mixed map ("mapmv"): captures load as `f64`
-    // bits and type `Float`, admitted by the `MixT` analysis instead of the Int-proven one.
-    value_scalars: bool,
-    // The FLOAT-PROVEN variant ("mapmF"/"mapftF" and the Int-root twins): captures load as
-    // `f64` and type `Float`, admitted by the plain typing with the captures a genuine Float
-    // (`float_caps_map_eligible`), dispatched only when every capture IS a runtime Float.
-    float_caps: bool,
-    // The mixed specializations a kernel body may CALL, and their codegen identities.
-    msigs: &MixedSigTable,
-    mixed_ids: &HashMap<&str, Vec<FuncId>>,
-    host: &HostFns,
-) -> Vec<Option<FuncId>> {
-    let mut ids: Vec<Option<FuncId>> = Vec::with_capacity(kernels.len());
-    let mut ctx = module.make_context();
-    let mut bctx = FunctionBuilderContext::new();
-    // A search is a predicate kernel: admitted by the filter analyses, and returning an i64
-    // (the found index) as the filter returns its kept count — the same 4 × i64 signature.
-    let is_filter = matches!(shape, KernelShape::Filter | KernelShape::Search);
-    for (i, k) in kernels.iter().enumerate() {
-        // Eligibility per kind: filter (Int comparison), mixed map (Int source, float body
-        // — `mixed_map_eligible`), Float map (the safe `+ - *` subset over a Floats source
-        // — `map_kernel_captures_f64`), or Int map (capture-aware, body re-checked so a
-        // captured-var body compiles).
+    /// A `map`, `filter` or search specialization of a site. Eligibility per kind: filter
+    /// (Int comparison), mixed map (Int source, float body — `mixed_map_eligible`), Float map
+    /// (the safe `+ - *` subset over a Floats source — `map_kernel_captures_f64`), or Int map
+    /// (capture-aware, body re-checked so a captured-var body compiles).
+    fn array_site(&mut self, spec: Spec, i: usize) -> Option<FuncId> {
+        let (tag, shape, elem_kind, mixed_root, value_scalars, float_caps) = array_spec(spec);
+        let k = match shape {
+            KernelShape::Map => &self.sites.map_kernels[i],
+            KernelShape::Filter => &self.sites.filter_kernels[i],
+            KernelShape::Search => &self.sites.search_kernels[i],
+        };
+        let eligible = &self.int_eligible;
+        let user_fns = &self.user_fns;
+        let msigs = &self.msig_table;
+        // A search is a predicate kernel: admitted by the filter analyses, and returning an i64
+        // (the found index) as the filter returns its kept count — the same 4 × i64 signature.
+        let is_filter = matches!(shape, KernelShape::Filter | KernelShape::Search);
         // An INDEXED body (`a[it]`) is admitted by the i64 path (caps marshaled from `Ints`
         // arrays) and by the MIXED path (caps marshaled from `Floats` arrays, F64 loads,
         // f64 result) — each specialization re-derives the capture list from the body and
@@ -905,11 +754,9 @@ fn define_array_kernels(
             // stored one, so codegen's `caps[j]` and the VM's marshal order cannot drift.
             !indexed
                 && if matches!(elem_kind, NumKind::Float) {
-                    filter_kernel_eligible_f64(&k.body, &k.binder, user_fns)
-                        .is_some_and(|c| c == k.captures)
+                    filter_kernel_eligible_f64(&k.body, &k.binder, user_fns).is_some_and(|c| c == k.captures)
                 } else {
-                    filter_kernel_eligible(&k.body, &k.binder, eligible)
-                        .is_some_and(|c| c == k.captures)
+                    filter_kernel_eligible(&k.body, &k.binder, eligible).is_some_and(|c| c == k.captures)
                 }
         } else if mixed_root.is_some() && float_caps {
             // FLOAT-PROVEN captures (`float_caps_map_eligible`), either source, either root:
@@ -917,22 +764,22 @@ fn define_array_kernels(
             // names and order (the kinds are a loading decision, as for "mapmv").
             !indexed
                 && body_raises(&k.body, user_fns, msigs) == k.raises
-                && float_caps_map_eligible(&k.body, &k.binder, elem_kind, eligible, user_fns, msigs)
-                    .is_some_and(|(c, root)| {
+                && float_caps_map_eligible(&k.body, &k.binder, elem_kind, eligible, user_fns, msigs).is_some_and(
+                    |(c, root)| {
                         Some(root) == mixed_root
                             && c.len() == k.captures.len()
                             && c.iter().zip(&k.captures).all(|(a, b)| a.name == b.name)
-                    })
+                    },
+                )
         } else if mixed_root.is_some() && matches!(elem_kind, NumKind::Float) {
             // The FLOATS-source typed map (`float_source_map_eligible`): the mixed family's
             // per-node typing with the element a Float, so `to_int(it)`, `it / 2.0`,
-            // `floor(it)` over a `Floats` array reach native code — they had NO build for
-            // that source ("compiled" in `jit-explain`, interpreted at run time; field build
-            // 1.31/1.32). Unindexed only: an element-value binder cannot discharge a gather's
-            // bounds. The root must be the one THIS pass builds (Float writes `f64`, Int
-            // writes `i64`), `raises` is re-derived, and the capture list must reproduce the
-            // stored one — by kind for the Int-proven build, by names and order for the
-            // value-scalar one (its kinds are a loading decision, as "mapmv"'s are).
+            // `floor(it)` over a `Floats` array reach native code. Unindexed only: an
+            // element-value binder cannot discharge a gather's bounds. The root must be the
+            // one THIS pass builds (Float writes `f64`, Int writes `i64`), `raises` is
+            // re-derived, and the capture list must reproduce the stored one — by kind for the
+            // Int-proven build, by names and order for the value-scalar one (its kinds are a
+            // loading decision, as "mapmv"'s are).
             !indexed
                 && body_raises(&k.body, user_fns, msigs) == k.raises
                 && if value_scalars {
@@ -969,18 +816,17 @@ fn define_array_kernels(
             // wrapper.
             body_raises(&k.body, user_fns, msigs) == k.raises
                 && if indexed {
-                // Synthetic `$aff*` naming is a deterministic function of the body (dedup
-                // by printed form), so the re-derived capture list — `$aff` slots included
-                // — must equal the stored one exactly or the build declines.
-                mixed_map_captures_indexed(&k.body, &k.binder, eligible, user_fns, msigs)
-                    .is_some_and(|(c, bnd, _)| c == k.captures && bnd == k.index_bounds)
-            } else {
-                // Same drift guard as the indexed arms: re-derive the capture list and require
-                // it to equal the stored one, so codegen's `caps[j]` and the VM's marshal order
-                // cannot disagree.
-                mixed_map_eligible(&k.body, &k.binder, eligible, user_fns, msigs)
-                    .is_some_and(|c| c == k.captures)
-            }
+                    // Synthetic `$aff*` naming is a deterministic function of the body (dedup
+                    // by printed form), so the re-derived capture list — `$aff` slots included
+                    // — must equal the stored one exactly or the build declines.
+                    mixed_map_captures_indexed(&k.body, &k.binder, eligible, user_fns, msigs)
+                        .is_some_and(|(c, bnd, _)| c == k.captures && bnd == k.index_bounds)
+                } else {
+                    // Same drift guard as the indexed arms: re-derive the capture list and
+                    // require it to equal the stored one, so codegen's `caps[j]` and the VM's
+                    // marshal order cannot disagree.
+                    mixed_map_eligible(&k.body, &k.binder, eligible, user_fns, msigs).is_some_and(|c| c == k.captures)
+                }
         } else if mixed_root == Some(NumKind::Int) {
             // The Int-ROOTED mixed map (i64 out through Float intermediates). The extra
             // `map_kernel_captures(..).is_none()` leg keeps it from double-compiling bodies
@@ -1005,18 +851,15 @@ fn define_array_kernels(
             map_kernel_captures(&k.body, &k.binder, eligible).is_some()
         };
         if !ok {
-            ids.push(None);
-            continue;
+            return None;
         }
-        let mut sig = module.make_signature();
-        sig.call_conv = c_abi(module);
+        let mut sig = self.module.make_signature();
+        sig.call_conv = c_abi(&self.module);
         for _ in 0..3 {
             sig.params.push(AbiParam::new(I64)); // src, dst, len (pointers + length: i64)
         }
         // The caps pointer is the 4th param for BOTH shapes, matching what
-        // `define_array_kernel` actually builds (filter gained captures in Stage 3q; this
-        // declaration previously omitted the param — harmless only because kernels are
-        // reached via `get_finalized_function` + transmute, never by cross-function call).
+        // `define_array_kernel` actually builds.
         sig.params.push(AbiParam::new(I64)); // caps ptr (loop-invariant captures)
         if mixed_root.is_some() && k.raises {
             sig.params.push(AbiParam::new(I64)); // poison out-cell ptr (raising rounders)
@@ -1024,20 +867,551 @@ fn define_array_kernels(
         if is_filter {
             sig.returns.push(AbiParam::new(I64)); // kept count
         }
-        let id = match module.declare_function(&format!("{tag}${i}"), Linkage::Local, &sig) {
-            Ok(id) => id,
-            Err(_) => {
-                ids.push(None);
-                continue;
-            }
-        };
-        let done = define_array_kernel(
-            module, &mut ctx, &mut bctx, id, k, shape, fn_ids, elem_kind, mixed_root,
-            value_scalars, float_caps, msigs, mixed_ids, host,
-        );
-        ids.push(done.map(|()| id));
+        let id = self.module.declare_function(&format!("{tag}${i}"), Linkage::Local, &sig).ok()?;
+        let Compiler { module, ctx, bctx, fn_ids, msig_table, mixed_ids, host, .. } = self;
+        define_array_kernel(
+            module, ctx, bctx, id, k, shape, fn_ids, elem_kind, mixed_root, value_scalars, float_caps, msig_table,
+            mixed_ids, host,
+        )?;
+        self.commit(id).then_some(id)
     }
-    ids
+
+    /// Relocate what was defined since the last finalize, and turn its pages from read-write
+    /// to read-execute. The only way this fails is the operating system refusing that last
+    /// step (a hardened-runtime macOS app without an entitlement for it, SELinux `execmem`, a
+    /// Windows process that prohibits dynamic code). That is the system's decision and Helix
+    /// does not work around it: no native code, the VM runs everything, and `jit-explain`
+    /// says why.
+    fn finalize(&mut self) -> bool {
+        if self.broken {
+            return false;
+        }
+        if !std::mem::take(&mut self.fresh) {
+            return true;
+        }
+        if self.module.finalize_definitions().is_err() {
+            crate::jit::note_os_refused_executable_memory();
+            self.broken = true;
+            return false;
+        }
+        true
+    }
+
+    /// Copy in a function the background compiler finished.
+    fn define_compiled(&mut self, f: &Compiled) -> bool {
+        let ok = self.module.define_function_bytes(f.id, f.align, &f.bytes, &f.relocs).is_ok();
+        self.fresh |= ok;
+        ok
+    }
+
+    fn ptr(&self, id: FuncId) -> *const u8 {
+        self.module.get_finalized_function(id)
+    }
+
+    /// A function's entry once its units are finalized.
+    fn native_fn(&self, u: &FnUnits, arity: usize) -> NativeFn {
+        let mut nf = NativeFn::none(arity as u32);
+        nf.i64_ptr = u.i64.map(|id| self.ptr(id));
+        // Readings arrive in table order; a slot past the last one cannot occur (see
+        // `mixed_fn_readings`, which yields at most `MAX_MIXED_READINGS`).
+        for (slot, &(id, float_mask, ret_float)) in nf.mixed.iter_mut().zip(&u.mixed) {
+            *slot = Some(MixedFn { ptr: self.ptr(id), float_mask, ret_float });
+        }
+        nf
+    }
+
+    /// Record a finalized function's entries in `tables`.
+    fn install_fn(&self, tables: &Tables, name: &str, u: &FnUnits) {
+        let Some(f) = self.funcs.iter().rev().find(|f| f.name == name) else {
+            return;
+        };
+        let arity = f.params.len();
+        let nf = self.native_fn(u, arity);
+        let mut fns = tables.fns.borrow_mut();
+        if nf.is_empty() {
+            fns.remove(name);
+        } else {
+            fns.insert(name.to_string(), nf);
+        }
+        if let Some((id, caps)) = &u.cap {
+            tables
+                .cap_fns
+                .borrow_mut()
+                .insert(name.to_string(), (self.ptr(*id), caps.iter().map(|c| c.to_string()).collect(), arity));
+        }
+    }
+}
+
+/// The top-level functions of `program`, in program order.
+fn fn_defs(program: &[Stmt]) -> Vec<FnDef<'_>> {
+    program
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::Func { name, params, body, .. } => Some(FnDef { name, params, body }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Compile every eligible numeric function — and every JIT-eligible kernel site the
+/// compiler flagged — to native code before the program runs, or `None` if nothing
+/// compiled (so the caller skips the JIT). `jit-explain` reports from this, and the tests
+/// hold the lazy JIT ([`lazy`]) to it.
+pub fn build<'p>(
+    program: &[Stmt],
+    reduce_loops: &[crate::bytecode::ReduceLoop],
+    map_kernels: &[crate::bytecode::ArrayKernel],
+    filter_kernels: &[crate::bytecode::ArrayKernel],
+    search_kernels: &[crate::bytecode::ArrayKernel],
+    fused_kernels: &[crate::bytecode::FusedKernel],
+    scan_loops: &[crate::bytecode::ReduceLoop],
+) -> Option<Jit<'p>> {
+    // The native call transmutes Cranelift output to `extern "C"`, so native code may
+    // exist only on a target where the convention we generate IS that one and the rest
+    // of what `crate::jit::target_supported` lists has been established. On every other
+    // target, decline to JIT and let the VM run everything — correct, just not native.
+    // Likewise where the machine cannot publish code, or once the operating system has
+    // refused executable memory in this process (`Backend`): it will refuse again, and
+    // compiling first would be work thrown away.
+    if crate::jit::backend() != crate::jit::Backend::Ready {
+        return None;
+    }
+    let sites = Sites { reduce_loops, map_kernels, filter_kernels, search_kernels, fused_kernels, scan_loops };
+    if !program.iter().any(|s| matches!(s, Stmt::Func { .. })) && sites.is_empty() {
+        return None;
+    }
+    let mut c = Compiler::new(program, sites)?;
+    let names: Vec<&str> = c.funcs.iter().map(|f| f.name).collect();
+    let mut units: Vec<(&str, FnUnits)> = Vec::new();
+    for name in names {
+        let u = c.function(name);
+        if u.i64.is_some() || u.cap.is_some() || !u.mixed.is_empty() {
+            units.push((name, u));
+        }
+    }
+    let ids: Vec<Vec<Option<FuncId>>> = SPECS
+        .iter()
+        .map(|&spec| (0..site_count(&sites, spec)).map(|i| c.site(spec, i)).collect())
+        .collect();
+    // An eager build that could not generate everything it declared has nothing it can
+    // finalize, as before: a failed definition declined the whole build.
+    if c.broken || (units.is_empty() && ids.iter().flatten().all(Option::is_none)) {
+        return None;
+    }
+    if !c.finalize() {
+        return None;
+    }
+    let tables = Tables::new(|s| site_count(&sites, s), Slot::Done(None));
+    for (slots, ids) in tables.slots.iter().zip(&ids) {
+        for (slot, id) in slots.iter().zip(ids) {
+            slot.set(Slot::Done(id.map(|id| c.ptr(id))));
+        }
+    }
+    for (name, u) in &units {
+        c.install_fn(&tables, name, u);
+    }
+    let Compiler { module, .. } = c;
+    Some(Jit::new(tables, sites.families(), crate::jit::HOT, crate::jit::Tuning::measured(), Engine::Eager(module)))
+}
+
+/// The number of sites a specialization has.
+fn site_count(sites: &Sites, spec: Spec) -> usize {
+    sites.family(spec.family())
+}
+
+/// What owns a program's native code.
+pub(crate) enum Engine<'p> {
+    /// Everything compiled before the program started; the module only keeps the code alive.
+    Eager(#[allow(dead_code)] JITModule),
+    /// Compiles as sites and functions get hot (ADR 0090).
+    Lazy(std::cell::RefCell<Lazy<'p>>),
+}
+
+impl<'p> Engine<'p> {
+    /// Settle specialization `spec` of site `i` if it can be: compile it, or hand it to the
+    /// background compiler. `inline` compiles it where it is even with the background
+    /// compiler, because the execution that asks is long enough to be worth the wait.
+    pub(crate) fn ask_site(&self, tables: &Tables, spec: Spec, i: usize, inline: bool) {
+        if let Engine::Lazy(l) = self {
+            l.borrow_mut().ask_site(tables, spec, i, inline);
+        }
+    }
+
+    /// Settle the function `name` if it can be; whether it is settled.
+    pub(crate) fn ask_fn(&self, tables: &Tables, name: &str) -> bool {
+        match self {
+            Engine::Lazy(l) => l.borrow_mut().ask_fn(tables, name),
+            Engine::Eager(_) => true,
+        }
+    }
+}
+
+/// A unit with the background compiler, in the order it answers.
+enum Waiting<'p> {
+    Site(Spec, usize, FuncId),
+    Fn(String, FnUnits<'p>),
+}
+
+/// The lazy JIT's state (ADR 0090): the program, the compiler once something is hot, and
+/// the compiler thread once there is a compiler.
+pub(crate) struct Lazy<'p> {
+    program: &'p [Stmt],
+    sites: Sites<'p>,
+    /// The functions with an `i64` or a mixed specialization, as the bytecode compiler
+    /// found them.
+    int_fns: &'p HashSet<String>,
+    mixed_fns: &'p MixedSigTable,
+    /// `Some` once decided: at the first compile, from `Tuning::background` or, when that
+    /// leaves it open, from whether Helix may use more than one thread.
+    background: Option<bool>,
+    compiler: Option<Compiler<'p>>,
+    /// Nothing more compiles: Cranelift could not be set up, the compiler broke, or the
+    /// operating system refused executable memory.
+    dead: bool,
+    /// The functions whose bodies call themselves: loops, hot at their first call.
+    calls_self: HashSet<&'p str>,
+    worker: Option<Worker>,
+    waiting: std::collections::VecDeque<Waiting<'p>>,
+    /// The functions asked for: false while with the background compiler, true once settled.
+    fns: HashMap<String, bool>,
+}
+
+impl<'p> Lazy<'p> {
+    /// The compiler, made on first use, with whether it compiles in the background and
+    /// whether the compiler thread is there. Cranelift's back end runs on that thread in both
+    /// modes (at the trigger, the VM waits for it), so a compile's working memory is never the
+    /// VM's: the VM's heap is as it would be without the JIT, and so is what its next large
+    /// allocation costs.
+    fn compiler(&mut self) -> Option<(&mut Compiler<'p>, bool, bool)> {
+        if self.dead {
+            return None;
+        }
+        if self.compiler.is_none() {
+            match Compiler::new(self.program, self.sites) {
+                Some(c) => {
+                    // A system that will not start a thread compiles where it is asked.
+                    self.worker = Worker::spawn(c.isa.clone());
+                    self.compiler = Some(c);
+                }
+                None => self.dead = true,
+            }
+        }
+        let c = self.compiler.as_mut()?;
+        let threaded = self.worker.is_some();
+        let background = threaded && *self.background.get_or_insert_with(|| rayon::current_num_threads() > 1);
+        Some((c, background, threaded))
+    }
+
+    /// Hand a batch to the compiler thread. A batch that cannot be handed over leaves
+    /// declared functions without a definition, so nothing compiles after it.
+    fn send(&mut self, batch: Vec<(FuncId, cranelift_codegen::ir::Function)>) -> bool {
+        let sent = self.worker.as_ref().and_then(|w| w.jobs.as_ref()).is_some_and(|j| j.send(batch).is_ok());
+        self.dead |= !sent;
+        sent
+    }
+
+    /// Install what the compiler thread has finished; with `block`, everything handed to it.
+    fn poll(&mut self, tables: &Tables, block: bool) {
+        while !self.waiting.is_empty() {
+            let Some(w) = &self.worker else { return };
+            let answer = if block {
+                w.done.recv().ok()
+            } else {
+                match w.done.try_recv() {
+                    Ok(a) => Some(a),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+                }
+            };
+            let unit = self.waiting.pop_front();
+            let Some(c) = self.compiler.as_mut() else { return };
+            let ok = match answer {
+                Some(Some(done)) => done.iter().all(|f| c.define_compiled(f)),
+                _ => false,
+            };
+            if !ok {
+                c.broken = true;
+            }
+            let ok = c.finalize();
+            self.dead |= !ok;
+            match unit {
+                Some(Waiting::Site(spec, i, id)) => {
+                    tables.slots[spec as usize][i].set(Slot::Done(ok.then(|| c.ptr(id))));
+                }
+                Some(Waiting::Fn(name, u)) => {
+                    if ok {
+                        c.install_fn(tables, &name, &u);
+                    } else {
+                        tables.fns.borrow_mut().remove(&name);
+                    }
+                    self.fns.insert(name, true);
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn ask_site(&mut self, tables: &Tables, spec: Spec, i: usize, inline: bool) {
+        let slot = &tables.slots[spec as usize][i];
+        self.poll(tables, false);
+        if slot.get() != Slot::Unasked {
+            return;
+        }
+        // One unit of a site at a time with the background compiler: the VM asks for the
+        // next specialization of its cascade only once the one it asked for has answered,
+        // so nothing compiles that the site will not use.
+        if self.waiting.iter().any(|w| matches!(w, Waiting::Site(s, j, _) if s.family() == spec.family() && *j == i)) {
+            return;
+        }
+        let Some((c, background, threaded)) = self.compiler() else {
+            slot.set(Slot::Done(None));
+            return;
+        };
+        if threaded {
+            c.deferred = Some(Vec::new());
+            let id = c.site(spec, i);
+            let batch = c.deferred.take().unwrap_or_default();
+            match id {
+                Some(id) if self.send(batch) => {
+                    self.waiting.push_back(Waiting::Site(spec, i, id));
+                    slot.set(Slot::Pending);
+                    if !background || inline {
+                        self.poll(tables, true);
+                    }
+                }
+                _ => slot.set(Slot::Done(None)),
+            }
+        } else {
+            let id = c.site(spec, i);
+            let ok = c.finalize();
+            self.dead |= !ok;
+            slot.set(Slot::Done(id.filter(|_| ok).map(|id| c.ptr(id))));
+        }
+    }
+
+    /// Whether `name` can compile to anything, before setting up the compiler for it: it
+    /// has an `i64` or a mixed specialization, or it is a loop that reads globals.
+    fn may_compile(&self, name: &str, calls_self: bool) -> bool {
+        if self.int_fns.contains(name) || self.mixed_fns.contains_key(name) {
+            return true;
+        }
+        if !calls_self {
+            return false;
+        }
+        let funcs = fn_defs(self.program);
+        let eligible: HashSet<&str> = self.int_fns.iter().map(String::as_str).collect();
+        funcs.iter().rev().find(|f| f.name == name).is_some_and(|f| {
+            crate::jit::analysis::tail_loop_capture(f, &funcs, &eligible, NumKind::Int, None).is_some()
+        })
+    }
+
+    fn ask_fn(&mut self, tables: &Tables, name: &str) -> bool {
+        self.poll(tables, false);
+        if let Some(&settled) = self.fns.get(name) {
+            return settled;
+        }
+        let calls_self = self.calls_self.contains(name);
+        let could = self.compiler.is_some() || self.may_compile(name, calls_self);
+        let Some((c, background, threaded)) = (if could { self.compiler() } else { None }) else {
+            tables.fns.borrow_mut().remove(name);
+            self.fns.insert(name.to_string(), true);
+            return true;
+        };
+        if threaded {
+            c.deferred = Some(Vec::new());
+            let u = c.function(name);
+            let batch = c.deferred.take().unwrap_or_default();
+            if batch.is_empty() {
+                // Nothing new to compile: what it has is finalized already (a kernel called it).
+                let ok = c.finalize();
+                if ok {
+                    c.install_fn(tables, name, &u);
+                } else {
+                    tables.fns.borrow_mut().remove(name);
+                }
+                self.dead |= !ok;
+                self.fns.insert(name.to_string(), true);
+                return true;
+            }
+            if !self.send(batch) {
+                tables.fns.borrow_mut().remove(name);
+                self.fns.insert(name.to_string(), true);
+                return true;
+            }
+            self.waiting.push_back(Waiting::Fn(name.to_string(), u));
+            self.fns.insert(name.to_string(), false);
+            if background {
+                return false;
+            }
+            self.poll(tables, true);
+            return true;
+        }
+        let u = c.function(name);
+        let ok = c.finalize();
+        self.dead |= !ok;
+        if ok {
+            c.install_fn(tables, name, &u);
+        } else {
+            tables.fns.borrow_mut().remove(name);
+        }
+        self.fns.insert(name.to_string(), true);
+        true
+    }
+}
+
+/// The compiler thread: Cranelift's back end, from IR to machine code and relocations, for
+/// the batches the VM's thread hands it. The VM's thread keeps the module, copies the code
+/// in and finalizes it, so only it ever writes or publishes executable memory.
+struct Worker {
+    jobs: Option<std::sync::mpsc::Sender<Vec<(FuncId, cranelift_codegen::ir::Function)>>>,
+    done: std::sync::mpsc::Receiver<Option<Vec<Compiled>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    fn spawn(isa: cranelift_codegen::isa::OwnedTargetIsa) -> Option<Worker> {
+        let (jobs, todo) = std::sync::mpsc::channel::<Vec<(FuncId, cranelift_codegen::ir::Function)>>();
+        let (answer, done) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("helix-jit".into())
+            .spawn(move || {
+                for job in todo {
+                    let out: Option<Vec<Compiled>> =
+                        job.into_iter().map(|(id, func)| compile_function(&*isa, id, func)).collect();
+                    if answer.send(out).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Worker { jobs: Some(jobs), done, thread: Some(thread) })
+    }
+}
+
+impl Drop for Worker {
+    /// Let the thread finish what it was handed and stop, so a run's work is the same
+    /// whatever the thread had got to.
+    fn drop(&mut self) {
+        drop(self.jobs.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// What `JITModule::define_function` does before it copies code into the module: compile,
+/// and read off the alignment, the bytes and the relocations.
+fn compile_function(
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+    id: FuncId,
+    func: cranelift_codegen::ir::Function,
+) -> Option<Compiled> {
+    let mut ctx = cranelift_codegen::Context::for_function(func);
+    let align = ctx.compile(isa, &mut cranelift_codegen::control::ControlPlane::default()).ok()?.buffer.alignment;
+    let code = ctx.compiled_code()?;
+    let relocs = code
+        .buffer
+        .relocs()
+        .iter()
+        .map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, id))
+        .collect();
+    Some(Compiled { id, align: u64::from(align), bytes: code.code_buffer().to_vec(), relocs })
+}
+
+/// The lazy JIT for a compiled program (ADR 0090): nothing compiles until a site or a
+/// function is hot. `None` where native code cannot be built here, or the program has
+/// nothing that could compile.
+pub fn lazy<'p>(program: &'p [Stmt], prog: &'p crate::bytecode::Program, tuning: Tuning) -> Option<Jit<'p>> {
+    if crate::jit::backend() != crate::jit::Backend::Ready {
+        return None;
+    }
+    let sites = Sites::of(prog);
+    // A function that calls itself is a loop: every call of it is many. What the bytecode
+    // compiler made of it says so without another pass over the source.
+    let mut calls_self: HashSet<&'p str> = HashSet::new();
+    for (i, chunk) in prog.funcs.iter().enumerate().skip(1) {
+        let own = |idx: &u32| *idx as usize == i;
+        if chunk.code.iter().any(|op| matches!(op, Op::CallFn { idx, .. } | Op::TailCallFn { idx, .. } if own(idx))) {
+            calls_self.insert(prog.func_names[i].as_str());
+        }
+    }
+    let int_fns: &HashSet<String> = &prog.jit_fns;
+    let mixed_fns: &MixedSigTable = &prog.mixed_sigs;
+    // A COLD entry for every function that may compile: the VM counts its calls in it.
+    let tables = Tables::new(|s| site_count(&sites, s), Slot::Unasked);
+    {
+        let mut fns = tables.fns.borrow_mut();
+        for (i, name) in prog.func_names.iter().enumerate().skip(1) {
+            let is_loop = calls_self.contains(name.as_str());
+            if int_fns.contains(name) || mixed_fns.contains_key(name) || is_loop {
+                let mut nf = NativeFn::none(prog.funcs[i].n_params);
+                nf.heat = if is_loop { 1 } else { tuning.fn_calls.max(1) };
+                fns.insert(name.clone(), nf);
+            }
+        }
+        if fns.is_empty() && sites.is_empty() {
+            return None;
+        }
+    }
+    let state = Lazy {
+        program,
+        sites,
+        int_fns,
+        mixed_fns,
+        background: tuning.background,
+        compiler: None,
+        dead: false,
+        calls_self,
+        worker: None,
+        waiting: Default::default(),
+        fns: HashMap::new(),
+    };
+    Some(Jit::new(tables, sites.families(), 0, tuning, Engine::Lazy(std::cell::RefCell::new(state))))
+}
+
+/// All stages and the reduce sink of a fused pipeline must be JIT-eligible.
+fn fusion_eligible(k: &crate::bytecode::FusedKernel, fns: &impl FnNames, user_fns: &impl FnNames) -> bool {
+    use crate::bytecode::{FusionSink, FusionStage};
+    k.stages.iter().all(|s| match s {
+        FusionStage::Map { binder, body } => map_kernel_eligible(body, binder, fns),
+        // A fused pipeline has no caps slice, so a CAPTURING predicate must decline here and
+        // fall to the standalone filter kernel (which does carry captures) instead.
+        FusionStage::Filter { binder, body } => {
+            filter_kernel_eligible(body, binder, fns).is_some_and(|c| c.is_empty())
+        }
+    }) && match &k.sink {
+        FusionSink::Collect | FusionSink::Count => true,
+        // A float reduce is checked against the f64 subset (using `user_fns` to exclude a
+        // user-shadowed `sqrt`/`min`, exactly like the f64 map path); the i64 path uses
+        // `bodies_eligible`. Scalar (1 body) over `{pa, pb}`; tuple (N>1) over the f64 slots
+        // `{$acc0…, pb}` (the array element `pb` is `f64`).
+        FusionSink::Reduce { pa, pb, bodies, float: true } if bodies.len() == 1 => {
+            float_reduce_body_eligible(&bodies[0], pa, pb, &HashSet::<&str>::new(), user_fns)
+        }
+        FusionSink::Reduce { pb, bodies, float: true, .. } => {
+            let n = bodies.len();
+            (2..=MAX_ACC_SLOTS).contains(&n) && {
+                let mut binders: HashMap<&str, NumKind> = HashMap::new();
+                for &slot in ACC_IDENTS.iter().take(n) {
+                    binders.insert(slot, NumKind::Float);
+                }
+                binders.insert(pb.as_str(), NumKind::Float);
+                bodies.iter().all(|c| infer_f64_typed(c, &binders, user_fns) == Some(NumKind::Float))
+            }
+        }
+        FusionSink::Reduce { pa, pb, bodies, float: false } => bodies_eligible(pa, pb, bodies, fns),
+    }
+}
+
+/// What an array kernel does with each element.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KernelShape {
+    /// `dst[i] = body(src[i])`.
+    Map,
+    /// Compaction: keep `src[i]` where the predicate holds; returns the kept count.
+    Filter,
+    /// Search (`any`/`all`): return the first `i` whose predicate equals `want`, else `len`.
+    Search,
 }
 
 /// Build the JIT module, or `None` on any setup failure (so the caller falls
@@ -1154,7 +1528,7 @@ thread_local! {
     pub(crate) static TEST_NO_SSE41: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn make_module() -> Option<JITModule> {
+fn make_module() -> Option<(JITModule, cranelift_codegen::isa::OwnedTargetIsa)> {
     let mut flag_builder = settings::builder();
     flag_builder.set("use_colocated_libcalls", "false").ok()?;
     flag_builder.set("is_pic", "false").ok()?;
@@ -1187,7 +1561,7 @@ fn make_module() -> Option<JITModule> {
     if Some(isa.default_call_conv()) != extern_c_call_conv() {
         return None;
     }
-    let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    let mut builder = JITBuilder::with_isa(isa.clone(), cranelift_module::default_libcall_names());
     // The host functions kernels call by name (`HostFns`): the transcendentals and `**`.
     for (name, f) in crate::jit::JIT_HOST_UNARY {
         builder.symbol(format!("jit_host_{name}"), *f as usize as *const u8);
@@ -1198,7 +1572,7 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("ceil", jit_libcall_ceil as *const () as *const u8);
     builder.symbol("floor", jit_libcall_floor as *const () as *const u8);
     builder.symbol("trunc", jit_libcall_trunc as *const () as *const u8);
-    Some(JITModule::new(builder))
+    Some((JITModule::new(builder), isa))
 }
 
 
@@ -1294,8 +1668,6 @@ fn define_scan_loop<'a>(
     b.ins().return_(&[]);
 
     b.finalize(module.target_config());
-    module.define_function(fid, ctx).ok()?;
-    module.clear_context(ctx);
     Some(())
 }
 
@@ -1533,8 +1905,6 @@ fn define_reduce_loop(
         b.ins().return_(&[total]);
 
         b.finalize(module.target_config());
-        module.define_function(fid, ctx).ok()?;
-        module.clear_context(ctx);
         return Some(());
     }
 
@@ -1669,8 +2039,6 @@ fn define_reduce_loop(
     }
 
     b.finalize(module.target_config());
-    module.define_function(fid, ctx).ok()?;
-    module.clear_context(ctx);
     Some(())
 }
 
@@ -1980,8 +2348,6 @@ fn define_array_kernel<'a>(
     }
 
     b.finalize(module.target_config());
-    module.define_function(fid, ctx).ok()?;
-    module.clear_context(ctx);
     Some(())
 }
 
@@ -2261,8 +2627,6 @@ fn define_fused_kernel<'a>(
     }
 
     b.finalize(module.target_config());
-    module.define_function(fid, ctx).ok()?;
-    module.clear_context(ctx);
     Some(())
 }
 
@@ -4064,7 +4428,7 @@ mod tests {
             assert!(build(&[], &[], &[], &[], &[], &[], &[]).is_none());
             return;
         }
-        let module = make_module().expect("the JIT module builds on a supported target");
+        let (module, _) = make_module().expect("the JIT module builds on a supported target");
         assert_eq!(Some(c_abi(&module)), extern_c_call_conv());
         assert_eq!(module.make_signature().call_conv, c_abi(&module));
         // Nothing may bring System V back on a target where it is not the C convention.

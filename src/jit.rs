@@ -41,8 +41,6 @@ use std::collections::HashMap;
 
 use crate::ast::Expr;
 use crate::ast::TypeAnn;
-#[cfg(feature = "jit")]
-use cranelift_jit::JITModule;
 
 // The JIT's only `unsafe`: the FFI trampolines that call finalized native code. Kept in
 // their own file so that boundary is a single auditable unit; re-exported so callers
@@ -276,10 +274,25 @@ pub struct NativeFn {
     /// The mixed-parameter specializations that compiled, one per READING (parameter-kind
     /// pattern), in table order. [`NativeFn::mixed_for`] picks the one a call can take.
     pub mixed: [Option<MixedFn>; MAX_MIXED_READINGS],
-    pub arity: usize,
+    /// A `u32` (the JIT compiles up to six parameters), so `heat` fits where a `usize` arity
+    /// was and the VM's table of entries keeps its size.
+    pub arity: u32,
+    /// 0 once the function's entry points are settled. A COLD entry of the lazy JIT (ADR
+    /// 0090) has none yet, and counts the calls left before it compiles (see [`Jit::warm`]).
+    pub heat: u32,
 }
 
 impl NativeFn {
+    /// An entry with no entry points.
+    pub fn none(arity: u32) -> NativeFn {
+        NativeFn { i64_ptr: None, f64_ptr: None, mixed: [None; MAX_MIXED_READINGS], arity, heat: 0 }
+    }
+
+    /// Whether this entry has no entry point at all.
+    pub fn is_empty(&self) -> bool {
+        self.i64_ptr.is_none() && self.f64_ptr.is_none() && self.mixed.iter().all(Option::is_none)
+    }
+
     /// The mixed specialization compiled for exactly these arguments' RUNTIME types — every
     /// `Float` argument where its mask bit is set and an `Int` everywhere else — or `None`, in
     /// which case the caller runs the bytecode. Never a promotion: an `Int` argument does not
@@ -299,185 +312,395 @@ impl NativeFn {
     }
 }
 
-/// Owns the JIT module (and thus the executable code) plus the name → entry-point
-/// table. Must outlive every native call.
-pub struct Jit {
-    #[cfg(feature = "jit")]
-    _module: JITModule,
-    by_name: HashMap<String, NativeFn>,
-    /// Tail loops compiled with the globals they read appended as trailing `i64`
-    /// parameters: name -> (entry point, those globals in parameter order, real arity).
-    /// Dispatched only from the VM's `CallFn`, which resolves the names to global slots
-    /// once and declines if any of them is not an `Int` at call time.
-    cap_fns: HashMap<String, (*const u8, Vec<String>, usize)>,
-    /// Native `extern "C" fn(i64,i64,i64)->i64` reduce loops, indexed by the
-    /// `loop_idx` of [`crate::bytecode::Op::TryJitReduce`]. `None` for a site that
-    /// the JIT declined (kept as a slot so indices stay aligned with the compiler).
-    reduce_ptrs: Vec<Option<*const u8>>,
-    /// Native `extern "C" fn(*const i64 src, *mut i64 dst, i64 len, *const i64 caps)` map
-    /// kernels (Int source), indexed by [`crate::bytecode::Op::TryJitMap`]'s `kernel_idx`.
-    map_ptrs: Vec<Option<*const u8>>,
-    /// The `f64` specialization of each map kernel (Float source): `extern "C"
-    /// fn(*const f64, *mut f64, i64, *const f64)`. Same index as `map_ptrs`; the VM picks
-    /// by the receiver array's element type.
-    map_ptrs_f64: Vec<Option<*const u8>>,
-    /// The **mixed** specialization (Int source, float body): `extern "C"
-    /// fn(*const i64, *mut f64, i64, *const i64)` — reads `i64`, writes `f64`, captures as i64.
-    /// Same index as `map_ptrs`; taken for an `Int` array when no plain `i64` kernel exists.
-    map_ptrs_mixed: Vec<Option<*const u8>>,
-    /// The Int-ROOTED mixed specialization (i64 source, i64 result, Float intermediates).
-    /// Same ABI as `map_ptrs` — `fn(*const i64, *mut i64, i64, *const i64)` — so it shares
-    /// the i64 kernel's runners and in-place reuse. Same index as `map_ptrs`.
-    map_ptrs_mixed_int: Vec<Option<*const u8>>,
-    /// The VALUE-SCALAR variant of the plain mixed kernel: captures ride as `f64` BITS
-    /// (an `Int` promoted at marshal, a `Float` passed through), dispatched when a runtime
-    /// `Float` capture makes the Int-proven marshal decline. Same ABI as `map_ptrs_mixed`.
-    map_ptrs_mixed_value: Vec<Option<*const u8>>,
-    /// The Int-ROOTED value-scalar mixed specialization ("mapmiv"): i64 in, i64 out, captures
-    /// as f64 bits. Same ABI as `map_ptrs_mixed_int`; dispatched when a runtime `Float`
-    /// capture makes the Int-proven marshal decline. Same index as `map_ptrs`.
-    map_ptrs_mixed_int_value: Vec<Option<*const u8>>,
-    /// The FLOATS-source typed map specializations (`float_source_map_eligible`): `f64` in,
-    /// `f64` out (`fsrc`) or `i64` out (`fsrc_int`), captures Int-proven — and the
-    /// value-scalar twins (`_value`), captures as f64 bits. Same index as `map_ptrs`; a body
-    /// has one root, so at most one of each pair holds code. Tried by a `Floats` receiver
-    /// when the monomorphic `f64` kernel declined the body.
-    map_ptrs_fsrc: Vec<Option<*const u8>>,
-    map_ptrs_fsrc_int: Vec<Option<*const u8>>,
-    map_ptrs_fsrc_value: Vec<Option<*const u8>>,
-    map_ptrs_fsrc_int_value: Vec<Option<*const u8>>,
-    /// FLOAT-PROVEN captures (`float_caps_map_eligible`), the third marshal: every capture a
-    /// runtime `Value::Float`, loaded `f64` and typed a genuine Float. An Int source with a
-    /// Float root (`mixed_fc`, the "mapm" ABI) or an Int root (`mixed_fc_int`, the i64 ABI);
-    /// a Floats source with either root (`fsrc_fc*`, the "mapft" ABIs). Same index as
-    /// `map_ptrs`; dispatched when the Int-proven and value-scalar marshals both declined.
-    map_ptrs_mixed_fc: Vec<Option<*const u8>>,
-    map_ptrs_mixed_fc_int: Vec<Option<*const u8>>,
-    map_ptrs_fsrc_fc: Vec<Option<*const u8>>,
-    map_ptrs_fsrc_fc_int: Vec<Option<*const u8>>,
-    /// Native `extern "C" fn(*const i64 src, *mut i64 dst, i64 len, *const i64 caps) -> i64`
-    /// (kept count) filter kernels, indexed by [`crate::bytecode::Op::TryJitFilter`]'s `kernel_idx`.
-    filter_ptrs: Vec<Option<*const u8>>,
-    /// The f64 (`Floats`-source) filter kernels — same index as `filter_ptrs`. The
-    /// predicate POISONS (returns -1) when an ordering comparison meets a NaN, because
-    /// the interpreter raises there; the dispatch then falls back to the bytecode loop.
-    filter_ptrs_f64: Vec<Option<*const u8>>,
-    /// Native `extern "C" fn(*const i64 src, i64 len, *const i64 caps, i64 want) -> i64`
-    /// SEARCH kernels (`any`/`all`), indexed by [`crate::bytecode::Op::TryJitSearch`]'s
-    /// `kernel_idx`: the first index whose predicate equals `want`, else `len`.
-    search_ptrs: Vec<Option<*const u8>>,
-    /// The f64 (`Floats`-source) search kernels — same index; -1 reports a NaN poison.
-    search_ptrs_f64: Vec<Option<*const u8>>,
-    /// Native fused-pipeline kernels (one of three signatures by shape — see
-    /// [`define_fused_kernel`]), indexed by [`crate::bytecode::Op::TryJitFused`]'s
-    /// `kernel_idx`.
-    fused_ptrs: Vec<Option<*const u8>>,
-    /// The Int-SOURCE twin of a scalar f64 fold (`fn(*const i64 src, i64 len, f64 init) ->
-    /// f64`), same index as `fused_ptrs`; `None` for every other shape.
-    fused_ptrs_isrc: Vec<Option<*const u8>>,
-    /// Native `extern "C" fn(start, end, init, *mut i64 dst, *const i64 caps)` scan
-    /// (prefix-fold) kernels, indexed by [`crate::bytecode::Op::TryJitScan`]'s `loop_idx`.
-    scan_ptrs: Vec<Option<*const u8>>,
+/// One specialization of one kind of kernel site: what the VM asks the JIT for at a
+/// `TryJit*` op, and what the JIT compiles (ADR 0090). The order is the order the eager
+/// [`build`] compiles them in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Spec {
+    /// `range(a, b).reduce(init, body)`: `fn(start, end, init) -> acc` (see `define_reduce_loop`).
+    Reduce,
+    /// The `i64` map over an `Int` source: `fn(*const i64, *mut i64, len, *const i64 caps)`.
+    Map,
+    /// The `f64` map over a `Float` source: `fn(*const f64, *mut f64, len, *const f64 caps)`.
+    MapF64,
+    /// The mixed map (Int source, float body, `f64` result): `fn(*const i64, *mut f64, len,
+    /// *const i64)`; taken for an `Int` array when no plain `i64` kernel exists.
+    MapMixed,
+    /// The value-scalar variant of the mixed map: captures ride as `f64` BITS, for when a
+    /// runtime `Float` capture makes the Int-proven marshal decline. The `MapMixed` ABI.
+    MapMixedValue,
+    /// The Int-ROOTED mixed map (i64 source, i64 result, Float intermediates); the `Map` ABI.
+    MapMixedInt,
+    /// The Int-rooted value-scalar mixed map ("mapmiv"); the `Map` ABI.
+    MapMixedIntValue,
+    /// The FLOATS-source typed maps (`float_source_map_eligible`): `f64` in, `f64` out
+    /// (`MapFsrc`) or `i64` out (`MapFsrcInt`), captures Int-proven, and their value-scalar
+    /// twins (captures as `f64` bits). A body has one root, so at most one of each pair builds.
+    MapFsrc,
+    MapFsrcInt,
+    MapFsrcValue,
+    MapFsrcIntValue,
+    /// FLOAT-PROVEN captures (`float_caps_map_eligible`): every capture a runtime `Float`. An
+    /// Int source with a Float root (the `MapMixed` ABI) or an Int root (the `Map` ABI), and a
+    /// Floats source with either root (the `MapFsrc` ABIs).
+    MapMixedFc,
+    MapMixedFcInt,
+    MapFsrcFc,
+    MapFsrcFcInt,
+    /// `fn(*const i64 src, *mut i64 dst, len, *const i64 caps) -> kept`.
+    Filter,
+    /// The `Floats`-source filter: the predicate POISONS (returns -1) when an ordering
+    /// comparison meets a NaN, because the interpreter raises there.
+    FilterF64,
+    /// `any`/`all`: `fn(*const i64 src, len, *const i64 caps, want) -> first index`.
+    Search,
+    /// The `Floats`-source search; -1 reports a NaN poison.
+    SearchF64,
+    /// A fused pipeline (one of three signatures by shape; see `define_fused_kernel`).
+    Fused,
+    /// The Int-SOURCE twin of a scalar f64 fold: `fn(*const i64, len, f64 init) -> f64`.
+    FusedIsrc,
+    /// A prefix fold: `fn(start, end, init, *mut i64 dst, *const i64 caps)`.
+    Scan,
 }
 
-impl Jit {
-    pub fn lookup(&self, name: &str) -> Option<NativeFn> {
-        self.by_name.get(name).copied()
+/// Every [`Spec`], in order.
+pub const SPECS: [Spec; 22] = [
+    Spec::Reduce,
+    Spec::Map,
+    Spec::MapF64,
+    Spec::MapMixed,
+    Spec::MapMixedValue,
+    Spec::MapMixedInt,
+    Spec::MapMixedIntValue,
+    Spec::MapFsrc,
+    Spec::MapFsrcInt,
+    Spec::MapFsrcValue,
+    Spec::MapFsrcIntValue,
+    Spec::MapMixedFc,
+    Spec::MapMixedFcInt,
+    Spec::MapFsrcFc,
+    Spec::MapFsrcFcInt,
+    Spec::Filter,
+    Spec::FilterF64,
+    Spec::Search,
+    Spec::SearchF64,
+    Spec::Fused,
+    Spec::FusedIsrc,
+    Spec::Scan,
+];
+
+/// The kinds of kernel site, each indexed by its own table in [`crate::bytecode::Program`].
+/// A site becomes hot as a whole; its specializations then compile as the VM asks for them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Family {
+    /// `reduce_loops`: `TryJitReduce`, and `TryJitNestedReduce`'s inner loop.
+    Reduce,
+    /// `map_kernels`.
+    Map,
+    /// `filter_kernels`.
+    Filter,
+    /// `search_kernels`.
+    Search,
+    /// `fused_kernels`.
+    Fused,
+    /// `scan_loops`.
+    Scan,
+}
+
+const FAMILIES: usize = 6;
+
+impl Spec {
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn family(self) -> Family {
+        match self {
+            Spec::Reduce => Family::Reduce,
+            Spec::Filter | Spec::FilterF64 => Family::Filter,
+            Spec::Search | Spec::SearchF64 => Family::Search,
+            Spec::Fused | Spec::FusedIsrc => Family::Fused,
+            Spec::Scan => Family::Scan,
+            _ => Family::Map,
+        }
     }
+}
+
+/// Where one specialization of one site stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) enum Slot {
+    /// Not asked for yet (the lazy JIT only).
+    Unasked,
+    /// With the background compiler (the lazy JIT only); the VM runs the site meanwhile.
+    Pending,
+    /// Settled: the entry point, or `None` where the specialization does not apply.
+    Done(Option<*const u8>),
+}
+
+/// A site's heat once it is hot: from then on [`Jit::hot`] is one load and one compare.
+const HOT: u32 = u32::MAX;
+
+/// When the lazy JIT compiles (ADR 0090). The numbers are measured; see the ADR.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub struct Tuning {
+    /// A site is hot at its first execution over at least this many elements.
+    pub site_n: usize,
+    /// ... or once the elements it has run over, plus [`Tuning::site_call`] per execution,
+    /// reach this many.
+    pub site_work: u32,
+    /// What one execution of a site costs beyond its elements, in elements.
+    pub site_call: u32,
+    /// A function is hot at its K-th call. A function that calls itself is a loop, and is
+    /// hot at its first.
+    pub fn_calls: u32,
+    /// Compile on a background thread, and run the VM until the code is ready; or compile at
+    /// the trigger, where the code is needed. `None` decides at the first compile: in the
+    /// background when Helix may use more than one thread, and at the trigger when it has one
+    /// (`HELIX_THREADS=1`, which ADR 0079's gate runs with), so such a run is deterministic.
+    pub background: Option<bool>,
+    /// With `background`, an execution over at least this many elements compiles where it
+    /// is: running it on the VM would cost more than the compile.
+    pub inline_n: usize,
+}
+
+impl Tuning {
+    /// The measured defaults (ADR 0090).
+    pub fn measured() -> Tuning {
+        Tuning { site_n: 16, site_work: 1024, site_call: 16, fn_calls: 1024, background: None, inline_n: 4096 }
+    }
+}
+
+/// A capture-taking tail loop: its entry point, the globals it takes after its parameters (in
+/// that order), and its real arity.
+pub type CapLoop = (*const u8, Vec<String>, usize);
+
+/// The native code for one program: the entry points of whatever has compiled, by site and
+/// specialization and by function name. The eager JIT ([`build`]) compiles everything before
+/// the program starts; the lazy one ([`lazy`]) compiles a site or a function when it is hot
+/// and owns what it needs to do that. Must outlive every native call.
+pub struct Jit<'p> {
+    tables: Tables,
+    /// Per [`Family`], per site: the work seen so far, or [`HOT`].
+    heat: [Box<[std::cell::Cell<u32>]>; FAMILIES],
+    /// The elements of the execution [`Jit::hot`] last saw, which decides whether a compile
+    /// it triggers runs where it is (`Tuning::inline_n`).
+    last_n: std::cell::Cell<usize>,
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    tuning: Tuning,
+    #[cfg(feature = "jit")]
+    engine: codegen::Engine<'p>,
+    #[cfg(not(feature = "jit"))]
+    _program: std::marker::PhantomData<&'p ()>,
+}
+
+/// What the VM reads: entry points by site and by function.
+pub(crate) struct Tables {
+    /// Per [`Spec`], per site.
+    pub(crate) slots: Vec<Box<[std::cell::Cell<Slot>]>>,
+    /// The native entry points of each user function. The lazy JIT starts with a COLD entry
+    /// (no entry point, `heat` > 0) for every function it could compile.
+    pub(crate) fns: std::cell::RefCell<HashMap<String, NativeFn>>,
+    /// Tail loops compiled with the globals they read appended as trailing `i64`
+    /// parameters, by name. Dispatched only from the VM's `CallFn`, which resolves the names
+    /// to global slots and declines if any of them is not an `Int` at call time.
+    pub(crate) cap_fns: std::cell::RefCell<HashMap<String, CapLoop>>,
+}
+
+impl Tables {
+    /// Tables of `site_counts(spec)` slots each, all in state `slot`.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn new(site_counts: impl Fn(Spec) -> usize, slot: Slot) -> Tables {
+        Tables {
+            slots: SPECS
+                .iter()
+                .map(|&s| (0..site_counts(s)).map(|_| std::cell::Cell::new(slot)).collect())
+                .collect(),
+            fns: Default::default(),
+            cap_fns: Default::default(),
+        }
+    }
+}
+
+impl<'p> Jit<'p> {
+    #[cfg(feature = "jit")]
+    pub(crate) fn new(
+        tables: Tables,
+        family_counts: [usize; FAMILIES],
+        heat: u32,
+        tuning: Tuning,
+        engine: codegen::Engine<'p>,
+    ) -> Jit<'p> {
+        Jit {
+            tables,
+            heat: family_counts.map(|n| (0..n).map(|_| std::cell::Cell::new(heat)).collect()),
+            last_n: std::cell::Cell::new(0),
+            tuning,
+            engine,
+        }
+    }
+
+    /// Whether site `i` of `family` runs native code for an execution over `n` elements. The
+    /// eager JIT's sites are always hot; the lazy JIT's become hot at their first execution
+    /// over `Tuning::site_n` elements, or once their work adds up to `Tuning::site_work`,
+    /// and stay hot. Asked once per execution, before any entry point: a site switches
+    /// engine only between executions, never inside one.
+    #[inline(never)]
+    pub fn hot(&self, family: Family, i: usize, n: usize) -> bool {
+        self.last_n.set(n);
+        match self.heat[family as usize].get(i) {
+            Some(h) if h.get() == HOT => true,
+            Some(h) => self.heat_up(h, n),
+            None => false,
+        }
+    }
+
+    #[cold]
+    fn heat_up(&self, h: &std::cell::Cell<u32>, n: usize) -> bool {
+        let t = &self.tuning;
+        let work = h.get().saturating_add(u32::try_from(n).unwrap_or(u32::MAX)).saturating_add(t.site_call);
+        if n >= t.site_n || work >= t.site_work {
+            h.set(HOT);
+            true
+        } else {
+            h.set(work);
+            false
+        }
+    }
+
+    /// Specialization `spec` of site `i`: its entry point once it has compiled. The lazy JIT
+    /// compiles it here the first time it is asked for (or hands it to the background
+    /// compiler and answers `None` until it is ready).
+    #[inline]
+    fn spec(&self, spec: Spec, i: usize) -> Option<*const u8> {
+        match self.tables.slots[spec as usize].get(i)?.get() {
+            Slot::Done(p) => p,
+            _ => self.spec_slow(spec, i),
+        }
+    }
+
+    #[cold]
+    fn spec_slow(&self, spec: Spec, i: usize) -> Option<*const u8> {
+        #[cfg(feature = "jit")]
+        self.engine.ask_site(&self.tables, spec, i, self.last_n.get() >= self.tuning.inline_n);
+        match self.tables.slots[spec as usize][i].get() {
+            Slot::Done(p) => p,
+            _ => None,
+        }
+    }
+
+    /// The entry points of the user function `name`. The lazy JIT answers a COLD entry for a
+    /// function it could compile (`heat` > 0, no entry point), which the VM warms with
+    /// [`Jit::warm`].
+    pub fn lookup(&self, name: &str) -> Option<NativeFn> {
+        self.tables.fns.borrow().get(name).copied()
+    }
+
+    /// One call of the cold function `name`, whose entry the VM holds as `nf`: counts it, and
+    /// at the K-th call compiles the function (or hands it to the background compiler). Once
+    /// it has compiled, `nf` becomes its entry (`heat` 0) and the answer is its
+    /// capture-taking tail loop, if it has one.
+    #[cfg_attr(not(feature = "jit"), allow(unused_variables))]
+    pub fn warm(&self, name: &str, nf: &mut NativeFn) -> Option<CapLoop> {
+        if nf.heat > 1 {
+            nf.heat -= 1;
+            return None;
+        }
+        #[cfg(feature = "jit")]
+        if self.engine.ask_fn(&self.tables, name) {
+            *nf = self.lookup(name).unwrap_or(NativeFn::none(nf.arity));
+            return self.capture_loop(name);
+        }
+        nf.heat = 1;
+        None
+    }
+
     /// The capture-taking tail-loop entry point for `name`, with the globals it expects
     /// appended after its real parameters.
-    pub fn capture_loop(&self, name: &str) -> Option<(*const u8, &[String], usize)> {
-        self.cap_fns.get(name).map(|(p, c, a)| (*p, c.as_slice(), *a))
+    pub fn capture_loop(&self, name: &str) -> Option<CapLoop> {
+        self.tables.cap_fns.borrow().get(name).cloned()
     }
     /// The native reduce loop for site `idx`, if one compiled.
     pub fn reduce_loop(&self, idx: usize) -> Option<*const u8> {
-        self.reduce_ptrs.get(idx).copied().flatten()
+        self.spec(Spec::Reduce, idx)
     }
     /// The native `i64` map kernel for site `idx`, if one compiled.
     pub fn map_kernel(&self, idx: usize) -> Option<*const u8> {
-        self.map_ptrs.get(idx).copied().flatten()
+        self.spec(Spec::Map, idx)
     }
     /// The native `f64` map kernel for site `idx`, if one compiled.
     pub fn map_kernel_f64(&self, idx: usize) -> Option<*const u8> {
-        self.map_ptrs_f64.get(idx).copied().flatten()
+        self.spec(Spec::MapF64, idx)
     }
     /// The native **mixed** map kernel (Int source → Float result) for site `idx`.
     pub fn map_kernel_mixed(&self, idx: usize) -> Option<*const u8> {
-        self.map_ptrs_mixed.get(idx).copied().flatten()
+        self.spec(Spec::MapMixed, idx)
     }
     /// The native Int-ROOTED mixed map kernel (Int source → Int result through Float
     /// intermediates) for site `idx`.
     pub fn map_kernel_mixed_int(&self, idx: usize) -> Option<*const u8> {
-        self.map_ptrs_mixed_int.get(idx).copied().flatten()
+        self.spec(Spec::MapMixedInt, idx)
     }
     /// The value-scalar variant of the mixed map kernel for site `idx`.
     pub fn map_kernel_mixed_value(&self, idx: usize) -> Option<*const u8> {
-        self.map_ptrs_mixed_value.get(idx).copied().flatten()
+        self.spec(Spec::MapMixedValue, idx)
     }
     /// The Int-rooted value-scalar mixed map kernel for site `idx`.
     pub fn map_kernel_mixed_int_value(&self, idx: usize) -> Option<*const u8> {
-        self.map_ptrs_mixed_int_value.get(idx).copied().flatten()
+        self.spec(Spec::MapMixedIntValue, idx)
+    }
+    /// The first of a Float-root / Int-root pair of specializations that has code, and the
+    /// kind of what it writes (`Float`: an `f64` buffer; `Int`: an `i64` one).
+    fn rooted(&self, float: Spec, int: Spec, idx: usize) -> Option<(*const u8, NumKind)> {
+        if let Some(p) = self.spec(float, idx) {
+            Some((p, NumKind::Float))
+        } else {
+            self.spec(int, idx).map(|p| (p, NumKind::Int))
+        }
     }
     /// The Floats-source typed map kernel for site `idx` with Int-proven captures, and the
     /// kind of what it writes (`Float`: an `f64` buffer; `Int`: an `i64` one).
     pub fn map_kernel_fsrc(&self, idx: usize) -> Option<(*const u8, NumKind)> {
-        if let Some(p) = self.map_ptrs_fsrc.get(idx).copied().flatten() {
-            Some((p, NumKind::Float))
-        } else {
-            self.map_ptrs_fsrc_int.get(idx).copied().flatten().map(|p| (p, NumKind::Int))
-        }
+        self.rooted(Spec::MapFsrc, Spec::MapFsrcInt, idx)
     }
     /// Its value-scalar twin (captures as f64 bits).
     pub fn map_kernel_fsrc_value(&self, idx: usize) -> Option<(*const u8, NumKind)> {
-        if let Some(p) = self.map_ptrs_fsrc_value.get(idx).copied().flatten() {
-            Some((p, NumKind::Float))
-        } else {
-            self.map_ptrs_fsrc_int_value.get(idx).copied().flatten().map(|p| (p, NumKind::Int))
-        }
+        self.rooted(Spec::MapFsrcValue, Spec::MapFsrcIntValue, idx)
     }
     /// The Int-source FLOAT-PROVEN-captures kernel for site `idx`, and what it writes.
     pub fn map_kernel_mixed_fcaps(&self, idx: usize) -> Option<(*const u8, NumKind)> {
-        if let Some(p) = self.map_ptrs_mixed_fc.get(idx).copied().flatten() {
-            Some((p, NumKind::Float))
-        } else {
-            self.map_ptrs_mixed_fc_int.get(idx).copied().flatten().map(|p| (p, NumKind::Int))
-        }
+        self.rooted(Spec::MapMixedFc, Spec::MapMixedFcInt, idx)
     }
     /// The Floats-source FLOAT-PROVEN-captures kernel for site `idx`, and what it writes.
     pub fn map_kernel_fsrc_fcaps(&self, idx: usize) -> Option<(*const u8, NumKind)> {
-        if let Some(p) = self.map_ptrs_fsrc_fc.get(idx).copied().flatten() {
-            Some((p, NumKind::Float))
-        } else {
-            self.map_ptrs_fsrc_fc_int.get(idx).copied().flatten().map(|p| (p, NumKind::Int))
-        }
+        self.rooted(Spec::MapFsrcFc, Spec::MapFsrcFcInt, idx)
     }
     /// The native filter kernel for site `idx`, if one compiled.
     pub fn filter_kernel(&self, idx: usize) -> Option<*const u8> {
-        self.filter_ptrs.get(idx).copied().flatten()
+        self.spec(Spec::Filter, idx)
     }
     /// The native f64 (`Floats`-source) filter kernel for site `idx`, if one compiled.
     pub fn filter_kernel_f64(&self, idx: usize) -> Option<*const u8> {
-        self.filter_ptrs_f64.get(idx).copied().flatten()
+        self.spec(Spec::FilterF64, idx)
     }
     /// The native search kernel (`any`/`all`) for site `idx`, if one compiled.
     pub fn search_kernel(&self, idx: usize) -> Option<*const u8> {
-        self.search_ptrs.get(idx).copied().flatten()
+        self.spec(Spec::Search, idx)
     }
     /// The native f64 (`Floats`-source) search kernel for site `idx`, if one compiled.
     pub fn search_kernel_f64(&self, idx: usize) -> Option<*const u8> {
-        self.search_ptrs_f64.get(idx).copied().flatten()
+        self.spec(Spec::SearchF64, idx)
     }
     /// The native fused-pipeline kernel for site `idx`, if one compiled.
     pub fn fused_kernel(&self, idx: usize) -> Option<*const u8> {
-        self.fused_ptrs.get(idx).copied().flatten()
+        self.spec(Spec::Fused, idx)
     }
     /// The Int-source twin of site `idx`'s scalar f64 fold, if one compiled.
     pub fn fused_kernel_int_src(&self, idx: usize) -> Option<*const u8> {
-        self.fused_ptrs_isrc.get(idx).copied().flatten()
+        self.spec(Spec::FusedIsrc, idx)
     }
     /// The native scan (prefix-fold) kernel for site `idx`, if one compiled.
     pub fn scan_loop(&self, idx: usize) -> Option<*const u8> {
-        self.scan_ptrs.get(idx).copied().flatten()
+        self.spec(Spec::Scan, idx)
     }
 }
 
@@ -500,7 +723,7 @@ pub use analysis::*;
 #[cfg(feature = "jit")]
 mod codegen;
 #[cfg(feature = "jit")]
-pub use codegen::build;
+pub use codegen::{build, lazy};
 #[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
 pub(crate) use codegen::TEST_NO_SSE41;
 
@@ -508,7 +731,7 @@ pub(crate) use codegen::TEST_NO_SSE41;
 /// already does on every target outside [`target_supported`], so the VM's `jit = None`
 /// path is proven by the whole existing suite.
 #[cfg(not(feature = "jit"))]
-pub fn build(
+pub fn build<'p>(
     program: &[crate::ast::Stmt],
     reduce_loops: &[crate::bytecode::ReduceLoop],
     map_kernels: &[crate::bytecode::ArrayKernel],
@@ -516,7 +739,18 @@ pub fn build(
     search_kernels: &[crate::bytecode::ArrayKernel],
     fused_kernels: &[crate::bytecode::FusedKernel],
     scan_loops: &[crate::bytecode::ReduceLoop],
-) -> Option<Jit> {
+) -> Option<Jit<'p>> {
     let _ = (program, reduce_loops, map_kernels, filter_kernels, search_kernels, fused_kernels, scan_loops);
+    None
+}
+
+/// The engine-less twin of the lazy JIT: always declines.
+#[cfg(not(feature = "jit"))]
+pub fn lazy<'p>(
+    program: &'p [crate::ast::Stmt],
+    prog: &'p crate::bytecode::Program,
+    tuning: Tuning,
+) -> Option<Jit<'p>> {
+    let _ = (program, prog, tuning);
     None
 }

@@ -645,6 +645,8 @@ pub fn compile_with_types(program: &[Stmt], types: Option<crate::types::TypeMap>
         fused_kernels: c.fused_kernels,
         scan_loops: c.scan_loops,
         global_names: std::rc::Rc::new(c.globals),
+        jit_fns: c.jit_fns,
+        mixed_sigs: c.mixed_sigs,
     })
 }
 

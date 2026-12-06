@@ -880,4 +880,9 @@ pub struct Program {
     /// name to a global's runtime value inside a DataFrame predicate
     /// (`df.where(age > threshold)`) — the column-verb `resolve_var`.
     pub global_names: std::rc::Rc<Vec<String>>,
+    /// The functions with an `i64` JIT specialization (`jit::int_eligible_fns`) and the mixed
+    /// readings (`jit::mixed_fn_sigs`), as the compiler worked them out: the lazy JIT (ADR
+    /// 0090) knows from these which functions may compile without analysing anything again.
+    pub jit_fns: std::rc::Rc<std::collections::HashSet<String>>,
+    pub mixed_sigs: crate::jit::MixedSigTable,
 }

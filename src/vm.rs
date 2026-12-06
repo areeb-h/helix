@@ -461,6 +461,83 @@ fn float_scalar_caps(cap_vals: &[Value]) -> Option<Vec<i64>> {
         .collect()
 }
 
+/// A capture-taking tail loop's entry for the VM: its entry point, the global slots of the
+/// globals it takes after its parameters, and its real arity.
+type CapEntry = (*const u8, Vec<usize>, usize);
+
+/// A capture-taking tail loop's VM entry, with its capture names resolved to global slots
+/// — or `None` when a name is not a global, which disables the specialization rather than
+/// guessing at it.
+fn cap_entry(program: &Program, (ptr, caps, arity): crate::jit::CapLoop) -> Option<CapEntry> {
+    let slots: Option<Vec<usize>> =
+        caps.iter().map(|c| program.global_names.iter().position(|g| g == c)).collect();
+    Some((ptr, slots?, arity))
+}
+
+/// Run a capture-taking tail loop on `args`, if it can take them. Every argument must be
+/// `Int` (same rule as the i64 path) AND every captured global must be `Int` right now — a
+/// global that is missing, a Float, or not yet initialized declines to the VM, which handles
+/// it correctly as always. Reading the globals HERE is what makes this sound: nothing else
+/// runs during the native call, so a capture is loop-invariant for the whole loop. Out of
+/// line: it runs once per loop.
+#[inline(never)]
+fn cap_call((ptr, slots, arity): &CapEntry, args: &[Value], globals: &[Value]) -> Option<i64> {
+    if args.len() != *arity {
+        return None;
+    }
+    let mut iargs: Vec<i64> = Vec::with_capacity(args.len() + slots.len());
+    for v in args.iter().chain(slots.iter().map(|s| globals.get(*s).unwrap_or(&Value::Unit))) {
+        let Value::Int(n) = v else { return None };
+        iargs.push(*n);
+    }
+    // SAFETY: `ptr` is the capture-taking tail loop for this function, compiled with its
+    // `arity` params followed by one `i64` per captured global in `capture_loop`'s order;
+    // `iargs` holds the `args.len() == arity` Int arguments then one Int per slot in that same
+    // order (anything not an Int returned above).
+    Some(unsafe { crate::jit::call_i64(*ptr, &iargs) })
+}
+
+/// One call of a function the lazy JIT has not settled (ADR 0090): [`crate::jit::Jit::warm`]
+/// counts it in the function's cold entry in `fns`, and compiles at the K-th call. Once the
+/// function is settled, its entries replace the cold one, and a capture-taking tail loop
+/// goes into `caps`. The answer is the entry this call takes: a cold one has no entry
+/// point, and the call runs on the VM. Out of line, so the VM's call path holds one test and
+/// one call for it.
+#[cold]
+#[inline(never)]
+fn warm_fn(
+    jit: Option<&crate::jit::Jit>,
+    program: &Program,
+    idx: usize,
+    fns: &mut [Option<crate::jit::NativeFn>],
+    caps: &mut [Option<CapEntry>],
+) -> crate::jit::NativeFn {
+    let Some(mut nf) = fns[idx] else { return crate::jit::NativeFn::none(0) };
+    let Some(j) = jit else { return nf };
+    if let Some(cap) = j.warm(&program.func_names[idx], &mut nf) {
+        caps[idx] = cap_entry(program, cap);
+    }
+    fns[idx] = if nf.heat == 0 && nf.is_empty() { None } else { Some(nf) };
+    nf
+}
+
+/// The elements an array or range on the stack holds: the work a kernel site's execution
+/// is measured by (ADR 0090).
+fn array_len(v: Option<&Value>) -> usize {
+    match v {
+        Some(Value::Array(a)) => a.len(),
+        _ => 0,
+    }
+}
+
+/// The span of a `[start, end)` pair of `Int`s, 0 for anything else.
+fn span(start: &Value, end: &Value) -> usize {
+    match (start, end) {
+        (Value::Int(s), Value::Int(e)) => usize::try_from((*e as i128 - *s as i128).max(0)).unwrap_or(usize::MAX),
+        _ => 0,
+    }
+}
+
 /// The lazy-range `map` fast path: run the kernel over counter values GENERATED per chunk instead
 /// of over a materialized buffer. `None` means no specialization matched, and the caller falls
 /// back to the ordinary route (which materializes, exactly as before).
@@ -816,27 +893,14 @@ pub fn run(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<(), Helix
 fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, HelixError> {
     // Resolve each user function index to its native entry points once (if
     // JIT'd), so the hot `CallFn` path is a single array lookup.
-    let jit_for_idx: Vec<Option<crate::jit::NativeFn>> = program
-        .func_names
-        .iter()
-        .map(|n| jit.and_then(|j| j.lookup(n)))
-        .collect();
+    // The lazy JIT (ADR 0090) settles a function while the program runs: a cold entry warms.
+    let mut jit_for_idx: Vec<Option<crate::jit::NativeFn>> =
+        program.func_names.iter().map(|n| jit.and_then(|j| j.lookup(n))).collect();
     // Tail loops compiled with the globals they read as trailing parameters. The capture
     // NAMES are resolved to global slots once, here, so the hot path is an index — and a
     // name that is not a global disables the specialization rather than guessing at it.
-    let cap_for_idx: Vec<Option<(*const u8, Vec<usize>, usize)>> = program
-        .func_names
-        .iter()
-        .map(|n| {
-            let j = jit?;
-            let (ptr, caps, arity) = j.capture_loop(n)?;
-            let slots: Option<Vec<usize>> = caps
-                .iter()
-                .map(|c| program.global_names.iter().position(|g| g == c))
-                .collect();
-            Some((ptr, slots?, arity))
-        })
-        .collect();
+    let mut cap_for_idx: Vec<Option<CapEntry>> =
+        program.func_names.iter().map(|n| jit.and_then(|j| cap_entry(program, j.capture_loop(n)?))).collect();
     // A throwaway interpreter purely as the host for builtin dispatch (`print`,
     // math fns, `read_csv`, …) — builtins are pure functions of their args.
     let mut host = Interp::new();
@@ -977,9 +1041,12 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 // result). Otherwise all-numeric + an f64 version → native f64
                 // (Float result; the float-only or mixed/float case). All of the
                 // function's internal recursion then stays native.
-                if let Some(nf) = jit_for_idx[idx]
-                    && nargs == nf.arity
+                if let Some(mut nf) = jit_for_idx[idx]
+                    && nargs == nf.arity as usize
                 {
+                    if nf.heat != 0 {
+                        nf = warm_fn(jit, program, idx, &mut jit_for_idx, &mut cap_for_idx);
+                    }
                     let tail = &stack[start..];
                     // The f64 specialization always returns Float, so it is only
                     // valid when EVERY argument is Float (then every op, and
@@ -1061,37 +1128,12 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 // handles it correctly as always. Reading the globals HERE is what makes
                 // this sound: nothing else runs during the native call, so a capture is
                 // loop-invariant for the whole loop.
-                if let Some((ptr, slots, arity)) = &cap_for_idx[idx]
-                    && nargs == *arity
+                if let Some(cap) = &cap_for_idx[idx]
+                    && let Some(r) = cap_call(cap, &stack[start..], &globals)
                 {
-                    let tail = &stack[start..];
-                    if tail.iter().all(|v| matches!(v, Value::Int(_))) {
-                        let mut iargs: Vec<i64> = Vec::with_capacity(nargs + slots.len());
-                        for v in tail {
-                            if let Value::Int(n) = v {
-                                iargs.push(*n);
-                            }
-                        }
-                        let all_int_caps = slots.iter().all(|s| {
-                            if let Some(Value::Int(n)) = globals.get(*s) {
-                                iargs.push(*n);
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                        if all_int_caps {
-                            stack.truncate(start);
-                            // SAFETY: `ptr` is the capture-taking tail loop for this function,
-                            // compiled with its `arity` params followed by one `i64` per captured
-                            // global in `capture_loop`'s order; `iargs` holds the `nargs == arity`
-                            // Int arguments then one Int per slot in that same order (any non-Int
-                            // global set `all_int_caps` false and skipped the call).
-                            let r = unsafe { crate::jit::call_i64(*ptr, &iargs) };
-                            stack.push(Value::Int(r));
-                            continue 'ops;
-                        }
-                    }
+                    stack.truncate(start);
+                    stack.push(Value::Int(r));
+                    continue 'ops;
                 }
                 let callee = &program.funcs[idx];
                 if frames.len() > VM_MAX_DEPTH {
@@ -1542,9 +1584,12 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 // always leaves the caller frame.) Like the frame-reuse path below, the
                 // dead frame's `memo_key` obligation is dropped — memoization is a
                 // pure-function cache, unobservable in values.
-                if let Some(nf) = jit_for_idx[idx]
-                    && nargs == nf.arity
+                if let Some(mut nf) = jit_for_idx[idx]
+                    && nargs == nf.arity as usize
                 {
+                    if nf.heat != 0 {
+                        nf = warm_fn(jit, program, idx, &mut jit_for_idx, &mut cap_for_idx);
+                    }
                     let start = stack.len() - nargs;
                     let tail = &stack[start..];
                     let all_int = tail.iter().all(|v| matches!(v, Value::Int(_)));
@@ -2240,7 +2285,8 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 let slot = base + *acc_slot as usize;
                 let bounds = match (jit, &stack[len - 2], &stack[len - 1]) {
                     (Some(j), Value::Int(s), Value::Int(e))
-                        if ((*e as i128) - (*s as i128)) <= 100_000_000 =>
+                        if ((*e as i128) - (*s as i128)) <= 100_000_000
+                            && j.hot(crate::jit::Family::Reduce, *loop_idx as usize, span(&stack[len - 2], &stack[len - 1])) =>
                     {
                         j.reduce_loop(*loop_idx as usize).map(|ptr| (ptr, *s, *e))
                     }
@@ -2549,6 +2595,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 let n_caps = program.map_kernels[kidx].captures.len();
                 let split = stack.len() - n_caps;
                 let cap_vals = stack.split_off(split);
+                let jit = jit.filter(|j| j.hot(crate::jit::Family::Map, kidx, array_len(stack.last())));
                 // Read the receiver's range shape BEFORE materializing it. An indexed body's
                 // `Counter` bound is discharged by the range's endpoints, and densifying erases
                 // exactly that: afterwards a range is indistinguishable from any other `Ints`
@@ -2946,6 +2993,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 let n_caps = program.search_kernels[skidx].captures.len();
                 let split = stack.len() - n_caps;
                 let cap_vals = stack.split_off(split);
+                let jit = jit.filter(|j| j.hot(crate::jit::Family::Search, skidx, array_len(stack.last())));
                 let icaps = int_scalar_caps(&cap_vals);
                 // `Some(Some(hit))`: the kernel answered; `Some(None)`: it poisoned; `None`:
                 // nothing native for this receiver.
@@ -3009,6 +3057,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 let n_fcaps = program.filter_kernels[fkidx].captures.len();
                 let fsplit = stack.len() - n_fcaps;
                 let fcap_vals = stack.split_off(fsplit);
+                let jit = jit.filter(|j| j.hot(crate::jit::Family::Filter, fkidx, array_len(stack.last())));
                 let fcaps = int_scalar_caps(&fcap_vals);
                 let filt_range: Option<(i64, i64, usize)> = match stack.last() {
                     Some(Value::Array(a)) => match &**a {
@@ -3118,6 +3167,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 let init_v = stack.pop().unwrap();
                 let end_v = stack.pop().unwrap();
                 let start_v = stack.pop().unwrap();
+                let jit = jit.filter(|j| j.hot(crate::jit::Family::Scan, *loop_idx as usize, span(&start_v, &end_v)));
                 let native: Option<Vec<i64>> = (|| {
                     let ptr = jit?.scan_loop(*loop_idx as usize)?;
                     let (Value::Int(s), Value::Int(e), Value::Int(init)) =
@@ -3150,6 +3200,14 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 let kern = &program.fused_kernels[*kernel_idx as usize];
                 let n = kern.n_operands();
                 let len = stack.len();
+                let jit = jit.filter(|j| {
+                    let work = if kern.source_is_range && n >= 2 {
+                        span(&stack[len - n], &stack[len - n + 1])
+                    } else {
+                        array_len(stack.get(len - n))
+                    };
+                    j.hot(crate::jit::Family::Fused, *kernel_idx as usize, work)
+                });
                 // Read a tuple-accumulator init (`want` `Int` slots) into a buffer.
                 let result: Option<Value> = jit
                     .and_then(|j| j.fused_kernel(*kernel_idx as usize))
@@ -3328,6 +3386,14 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                     && n_scalar + n_arrays == inner.captures.len()
                     && scalar_pos.is_some();
                 let len = stack.len();
+                let jit = jit.filter(|j| {
+                    len >= 5
+                        && j.hot(
+                            crate::jit::Family::Reduce,
+                            *inner_loop_idx as usize,
+                            span(&stack[len - 5], &stack[len - 4]).saturating_mul(span(&stack[len - 3], &stack[len - 2])),
+                        )
+                });
                 let result: Option<Value> = if ok_shape && len >= 5 + n_arrays {
                     jit.and_then(|j| j.reduce_loop(*inner_loop_idx as usize)).and_then(|ptr| {
                         let ops = &stack[len - 5..];

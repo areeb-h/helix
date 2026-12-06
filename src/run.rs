@@ -271,19 +271,12 @@ pub(crate) fn run_program_then(
     // tree-walker path. The VM recurses on the heap, so it runs on the main thread.
     match bytecode::compile_with_types(program, Some(types)) {
         Ok(prog) => {
-            // `HELIX_NOJIT=1` disables native compilation (keeps the VM) for A/B.
+            // `HELIX_NOJIT=1` disables native compilation (keeps the VM) for A/B. The JIT is
+            // lazy (ADR 0090): it compiles a site or a function once it is hot.
             let jit = if crate::launch::var_os("HELIX_NOJIT").is_some() {
                 None
             } else {
-                jit::build(
-                    program,
-                    &prog.reduce_loops,
-                    &prog.map_kernels,
-                    &prog.filter_kernels,
-                    &prog.search_kernels,
-                    &prog.fused_kernels,
-                    &prog.scan_loops,
-                )
+                jit::lazy(program, &prog, jit::Tuning::measured())
             };
             ready();
             vm::run(&prog, jit.as_ref()).map_err(|e| render_err(e, spans, multi))?
