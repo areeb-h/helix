@@ -722,6 +722,7 @@ fn diff_node(old: &Node, new: &Node, path: &mut Vec<usize>, ops: &mut Vec<Value>
 }
 
 /// Two elements of the same tag and key: their attributes, then their children.
+#[inline(always)]
 fn diff_el(
     aa: &[(String, String)],
     ab: &[(String, String)],
