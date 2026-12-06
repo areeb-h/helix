@@ -56,11 +56,20 @@ fn pairs(v: &Value) -> Option<Vec<(String, Value)>> {
     }
 }
 
+/// Whether a field's name is `name`. Most fields a scan passes are not it, and most of those
+/// differ from it in length or in the first byte: both are compared here, in place, so only a
+/// field that may be the one goes on to compare its text (a call to `memcmp`, whose cost moves
+/// with where the two texts happen to lie in memory).
+#[inline(always)]
+fn is_name(k: &str, name: &str) -> bool {
+    k.len() == name.len() && k.as_bytes().first() == name.as_bytes().first() && k == name
+}
+
 /// One field of a record or dict — the hot path of reading a node. A record is scanned in
 /// place with no allocation; the clone is a reference-count bump.
 fn get(v: &Value, name: &str) -> Option<Value> {
     let found = match v {
-        Value::Record(r) => r.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v.clone()),
+        Value::Record(r) => r.iter().find(|(k, _)| is_name(k.as_str(), name)).map(|(_, v)| v.clone()),
         Value::Dict(d) => d.map().get(&crate::value::DictKey::Str(Rc::new(name.to_string()))).cloned(),
         _ => None,
     };
@@ -91,7 +100,7 @@ impl<'a> Props<'a> {
         match self {
             Props::Record(fields) => fields
                 .iter()
-                .find(|(k, _)| *k == name)
+                .find(|(k, _)| is_name(k, name))
                 .map(|(_, v)| (*v).clone())
                 .filter(|v| !matches!(v, Value::Missing)),
             Props::Other(v) => get(v, name),
