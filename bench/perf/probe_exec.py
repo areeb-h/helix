@@ -102,14 +102,13 @@ if os.environ.get("PROBE_SYMS") and kernel == "k1_dot":
             r = subprocess.run(["addr2line", "-f", "-i", "-C", "-a", "-e", exe], input="\n".join(f"{a:#x}" for a in addrs) + "\n",
                                capture_output=True, text=True).stdout
             static, cost = collections.Counter(), collections.Counter()
-            cur = None
+            cur, k = None, 0
             for line in r.splitlines():
-                if line.startswith("0x"):
-                    cur = int(line, 16)
-                    seen = set()
-                elif not line.startswith(("/", "?", "<")) and ":" in line or line.endswith(")") or "::" in line:
-                    if ":" in line and line.split(":")[-1].strip().isdigit() and "/" in line:
-                        continue
+                if line.startswith("0x") and k % 2 == 0:
+                    cur, k, seen = int(line, 16), 0, set()
+                    continue
+                k += 1
+                if k % 2 == 1:  # a function's name; the next line is its file and line
                     name = re.sub(r"::h[0-9a-f]{16}$", "", line)[:160]
                     if name not in seen:
                         seen.add(name)
