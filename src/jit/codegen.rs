@@ -1066,7 +1066,8 @@ pub(crate) struct Lazy<'p> {
     /// `Some` once decided: at the first compile, from `Tuning::background` or, when that
     /// leaves it open, from whether Helix may use more than one thread.
     background: Option<bool>,
-    compiler: Option<Compiler<'p>>,
+    /// Boxed: made only once something compiles, and the size of a program's JIT until then.
+    compiler: Option<Box<Compiler<'p>>>,
     /// Nothing more compiles: Cranelift could not be set up, the compiler broke, or the
     /// operating system refused executable memory.
     dead: bool,
@@ -1093,12 +1094,12 @@ impl<'p> Lazy<'p> {
                 Some(c) => {
                     // A system that will not start a thread compiles where it is asked.
                     self.worker = Worker::spawn(c.isa.clone());
-                    self.compiler = Some(c);
+                    self.compiler = Some(Box::new(c));
                 }
                 None => self.dead = true,
             }
         }
-        let c = self.compiler.as_mut()?;
+        let c = self.compiler.as_deref_mut()?;
         let threaded = self.worker.is_some();
         let background = threaded && *self.background.get_or_insert_with(may_use_threads);
         Some((c, background, threaded))
