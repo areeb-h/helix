@@ -476,12 +476,12 @@
         })
     }
 
-    /// Runs `run` on every way a program meets the JIT (ADR 0090) and checks they agree:
-    /// built before the program starts; built lazily, compiling each site and function the
-    /// first time it runs; lazily part-way through, so a site runs on the VM a few times and
-    /// a function's first calls run on the VM before the same call runs natively; and lazily
-    /// on the background thread, where the VM runs on until the code is ready. Returns the
-    /// eager answer, which the test then checks.
+    /// Runs `run` on the JIT built before the program starts and on one of the ways the lazy JIT
+    /// (ADR 0090) meets it, in turn, and checks they agree: compiling each site and function the
+    /// first time it runs; part-way through, so a site runs on the VM a few times and a
+    /// function's first calls run on the VM before the same call runs natively; and on the
+    /// background thread, where the VM runs on until the code is ready. Returns the eager
+    /// answer, which the test then checks.
     fn on_every_jit<R: std::fmt::Debug>(
         ast: &[crate::ast::Stmt],
         prog: &bytecode::Program,
@@ -501,7 +501,16 @@
         let at_first = crate::jit::Tuning { site_n: 0, site_work: 0, site_call: 0, fn_calls: 1, background: Some(false), inline_n: usize::MAX };
         let part_way = crate::jit::Tuning { site_n: usize::MAX, site_work: 40, site_call: 8, fn_calls: 3, ..at_first };
         let background = crate::jit::Tuning { background: Some(true), ..at_first };
-        for tuning in [at_first, part_way, background] {
+        // One lazy JIT per run, in turn: Cranelift keeps a module's code mapped for the life of
+        // the process (freeing it is `unsafe`), and three more modules per run take the test
+        // process past the kernel's limit on mappings. Every test that runs a program three or
+        // more times meets all three.
+        thread_local! {
+            static TURN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        let turn = TURN.with(|t| t.replace(t.get() + 1));
+        let tuning = [at_first, part_way, background][turn % 3];
+        {
             let lazy = crate::jit::lazy(ast, prog, tuning);
             // Compared as printed: a `Value` has no `==` of its own, and what is printed is the answer.
             assert_eq!(
