@@ -103,7 +103,9 @@ if os.environ.get("PROBE_SYMS") and kernel == "k1_dot":
                                capture_output=True, text=True).stdout
             static, cost = collections.Counter(), collections.Counter()
             cur, k = None, 0
+            chain = {}
             for line in r.splitlines():
+                chain.setdefault(cur, []).append(line)
                 if line.startswith("0x") and k % 2 == 0:
                     cur, k, seen = int(line, 16), 0, set()
                     continue
@@ -117,3 +119,13 @@ if os.environ.get("PROBE_SYMS") and kernel == "k1_dot":
             print(f"INL addresses {len(addrs)}")
             for name, n in sorted(static.items()):
                 print(f"INL {n:>6} {cost[name]:>11} {name}")
+            # Where in the loop's own source each allocator call site sits: the outermost frame's
+            # place, for every instruction whose inline chain reaches the allocator.
+            sites = collections.Counter()
+            for a, lines in chain.items():
+                if a is None or len(lines) < 2:
+                    continue
+                if any(re.search(r"__rust_(alloc|realloc|alloc_zeroed|dealloc)$|^mi_", l) for l in lines[0::2]):
+                    sites[lines[-1].split(" (")[0].replace("/home/runner/work/helix/helix/", "")] += 1
+            for place, n in sorted(sites.items()):
+                print(f"ALLOCSITE {n:>4} {place}")
