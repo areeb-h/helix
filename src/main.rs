@@ -28,7 +28,7 @@ use std::process::ExitCode;
 use helix::cli::{
     Process, check_engine_selection, cli_describe, cli_doc, cli_jit_explain, cli_search, cli_test,
     enter, install_authority_from_env, repl, run_add, run_build, run_built_program, run_check,
-    run_effects, run_emit_hbc, run_emit_rust, run_eval, run_file_with_args, run_fmt, run_new,
+    run_effects, run_emit_hbc, run_emit_rust, run_eval, run_file_with_args, run_fmt, run_lsp, run_new,
     run_on_big_stack, run_python_cli, run_replay, run_sync, run_verify, run_watch,
 };
 
@@ -336,6 +336,8 @@ fn run() -> ExitCode {
         Some("jit-explain") => cli_jit_explain(&args),
         // `helix search <term>` — find a capability by what it does.
         Some("search") => cli_search(&args),
+        // `helix lsp` — the language server, over stdin and stdout (ADR 0078).
+        Some("lsp") => run_lsp(std::io::stdin(), std::io::stdout()),
         // Shorthand: `helix script.helix [args…]` runs a file directly, arguments and all.
         Some(path) => run_file_with_args(path, &args[2..]),
     }
@@ -367,6 +369,7 @@ fn print_help() {
          helix search <term>      find a capability by what it does (names, docs, notes)\n    \
          helix describe [what]    the API as JSON — a name, a Type, or everything\n    \
          helix jit-explain <s>    which numeric kernels the JIT compiled, and where\n    \
+         helix lsp                the language server, for an editor (LSP over stdio)\n    \
          helix version            show the version\n    \
          helix help               show this help\n\n\
          The default `helix` is a self-contained binary. A build with the `python`\n\
