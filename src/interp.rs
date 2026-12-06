@@ -56,10 +56,10 @@ pub struct Interp {
     /// VM's local→upvalue→`LoadGlobal`. (A single flat map here used to give
     /// callees DYNAMIC scoping: a callee reading a global saw the caller's
     /// shadowing `let`/param — a verified walker/VM divergence.)
-    env: FxHashMap<String, Binding>,
+    env: crate::namemap::NameMap<Binding>,
     /// Top-level bindings (globals + the seeded constants), resolved live —
     /// never captured, never hidden by the call-boundary swap.
-    globals: FxHashMap<String, Binding>,
+    globals: crate::namemap::NameMap<Binding>,
     /// Names declared by a top-level `fn` whose binding is the function itself
     /// (not the `mut`-collision case, where the mutable global keeps ownership).
     /// Reassigning or `mut`-re-declaring one is an error on BOTH engines: the
@@ -304,7 +304,7 @@ pub fn seeded_names() -> impl Iterator<Item = &'static str> {
 
 impl Interp {
     pub fn new() -> Self {
-        let mut globals = FxHashMap::default();
+        let mut globals = crate::namemap::NameMap::default();
         // The math constants are predefined immutable bindings — from the one list
         // (`SEEDED_CONSTANTS`), so this cannot drift from the compiler's or the
         // checker's idea of what exists. `nan` joined them in v0.6.0: a doctrine
@@ -327,7 +327,7 @@ impl Interp {
             },
         );
         Interp {
-            env: FxHashMap::default(),
+            env: crate::namemap::NameMap::default(),
             globals,
             fn_decls: std::collections::HashSet::new(),
             hoisted: std::collections::HashSet::new(),
