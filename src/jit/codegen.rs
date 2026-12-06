@@ -4210,8 +4210,11 @@ fn gen_cond<'a>(
             b.ins().brif(more, body, &[], done, &[]);
             b.switch_to_block(body);
             b.seal_block(body);
-            let (params, pred) = crate::interp::comprehension_params(&args[0]);
-            let d = params[0].as_str();
+            // The binder, borrowed from the tree as `vars` needs (`comprehension_params` copies).
+            let (d, pred): (&'a str, &'a Expr) = match &args[0] {
+                Expr::Lambda { params, body, .. } => (params[0].as_str(), &**body),
+                other => ("it", other),
+            };
             let shadowed = vars.insert(d, i);
             let p = gen_cond(b, pred, vars, fn_ids, module, kind, poison);
             match shadowed {

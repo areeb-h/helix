@@ -3153,7 +3153,7 @@ fn value_eligible_cap_lb(
                     return false;
                 }
                 locals2.insert(n.as_str());
-                lb2.retain(|(m, _)| m != n);
+                lb2.retain(|(m, _)| *m != n.as_str());
             }
             value_eligible_cap_lb(body, eligible, &locals2, caps, &lb2)
         }
@@ -3217,7 +3217,7 @@ fn cond_eligible_cap_lb(
         }
         // `and`/`or` in condition position (see `cond_eligible`); recurse through the
         // capture-collecting twin so captured names inside the operands are still found.
-        Expr::Binary { op: BinOp::And | BinOp::Or, left, right, .. } => {
+        Expr::Binary { op: BinOp::Or, left, right, .. } => {
             cond_eligible_cap_lb(left, eligible, locals, caps, lb, loops)
                 && cond_eligible_cap_lb(right, eligible, locals, caps, lb, loops)
         }
