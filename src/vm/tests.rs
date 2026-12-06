@@ -853,6 +853,66 @@
     /// executed by both engines on the same bits. Every shape agrees; a NaN result is a value in
     /// both (no raise, no poison); `Int ** Int` declines (its kind is the run time's); and the
     /// kernels engage — a map over both sources, a reduce, a Float function compiled whole.
+    /// `hypot`, `log(x, base)` and `clamp` compile (they were cliffs: a body with one ran on
+    /// the VM), agree with the walker bit for bit, and engage. `hypot` and `log` are host calls
+    /// to the walker's own functions on two promoted arguments; `clamp` returns one of its
+    /// arguments, keeps its kind, and poisons where the walker raises (`lo > hi`), so the
+    /// bytecode loop raises the walker's error at the walker's element.
+    #[test]
+    fn hypot_two_argument_log_and_clamp_in_kernels_agree_and_engage() {
+        let pre = "xs = [0.5, 1.5, 2.25, 0.1, 0.9]\ns = 0.5\nn = 3\n";
+        for body in [
+            "hypot(it, 3.0)", "hypot(it, s)", "hypot(it, n)", "log(it, 2.0)", "log(it, s)", "log(10.0, it)",
+            "log(it, n)", "clamp(it, 0.2, 1.0)", "clamp(it, s, 2.0)", "clamp(it * 2.0, 0.0, s + 1.0)",
+            "hypot(log(it, 3.0), clamp(it, 0.0, 1.0))",
+        ] {
+            let src = format!("{pre}xs.map({body})");
+            let tw = run_tw(&src);
+            assert!(tw.is_ok(), "`{body}`: {tw:?}");
+            assert_eq!(tw, run_vm(&src), "tw vs vm: {body}");
+            assert_eq!(tw, run_vm_jit(&src), "tw vs jit: {body}");
+            crate::jit::reset_native_call_count();
+            assert_eq!(run_vm_jit(&format!("{src}.count()")).unwrap(), "5", "{body}");
+            assert!(crate::jit::native_call_count() > 0, "`{body}` over a Floats source did not engage");
+        }
+        // An Int source; `clamp` over Ints stays an Int (compared as floats, as the walker does,
+        // which past 2^53 is not the Int order).
+        for body in [
+            "hypot(it, 4)", "log(to_float(it) + 1.0, 2.0)", "log(it + 1, 3)", "clamp(it, 2, 4)",
+            "clamp(to_float(it), 0.0, 5.0)", "clamp(it * 1000000000000000000, 9007199254740993, 9007199254740995)",
+        ] {
+            let src = format!("range(0, 6).map({body})");
+            let tw = run_tw(&src);
+            assert!(tw.is_ok(), "`{body}`: {tw:?}");
+            assert_eq!(tw, run_vm(&src), "tw vs vm: {body}");
+            assert_eq!(tw, run_vm_jit(&src), "tw vs jit: {body}");
+            crate::jit::reset_native_call_count();
+            assert_eq!(run_vm_jit(&format!("{src}.count()")).unwrap(), "6", "{body}");
+            assert!(crate::jit::native_call_count() > 0, "`{body}` over a range did not engage");
+        }
+        // The edges: empty, NaN, infinities, overflow, `lo > hi` part-way (the walker's error at
+        // its element), kinds that differ (declines; the engines still agree).
+        for src in [
+            "[].map(hypot(it, 1.0))",
+            "range(0, 0).map(clamp(it, 1, 2))",
+            "[0.0 / 0.0, 1.0].map(clamp(it, 0.0, 0.5))",
+            "[0.0 / 0.0, 1.0].map(hypot(it, 1.0e308))",
+            "[1.0e308, -1.0e308].map(hypot(it, it))",
+            "[0.0, -1.0, 1.0].map(log(it, 2.0))",
+            "[2.0, 8.0].map(log(it, 1.0))",
+            "[2.0, 8.0].map(log(it, 0.0 / 0.0))",
+            "[0.5, 1.5].map(clamp(it, 1.0, 0.0))",
+            "range(0, 4).map(clamp(it, 3 - it, 2))",
+            "range(0, 4).map(clamp(to_float(it), 0.0 / 0.0, 2.0))",
+            "range(0, 4).map(clamp(it, 0.5, 2))",
+            "[1.5, 2.5].map(clamp(it, 1, 2))",
+        ] {
+            assert_eq!(run_tw(src), run_vm(src), "tw vs vm: {src}");
+            assert_eq!(run_tw(src), run_vm_jit(src), "tw vs jit: {src}");
+            assert_eq!(vm_jit_err_msg(src), tw_err_msg(src), "error: {src}");
+        }
+    }
+
     #[test]
     fn transcendentals_and_pow_in_kernels_agree_and_engage() {
         let pre = "xs = [0.5, 1.5, 2.25, 0.1, 0.9]\ns = 0.5\nn = 3\n";

@@ -520,6 +520,12 @@ fn infer_reduce_f64_kind<'e>(
                     infer_reduce_f64_kind(&args[0], pa, pb, locals, fns, user_fns, msigs)?;
                     Some(NumKind::Float)
                 }
+                // `hypot` and `log(x, base)`: host calls as above, on two promoted arguments.
+                (n, 2) if crate::jit::jit_host_binary(n).is_some() => {
+                    infer_reduce_f64_kind(&args[0], pa, pb, locals, fns, user_fns, msigs)?;
+                    infer_reduce_f64_kind(&args[1], pa, pb, locals, fns, user_fns, msigs)?;
+                    Some(NumKind::Float)
+                }
                 // `to_float` is the explicit Int->Float conversion. Like `sqrt` it always yields a
                 // float, and the typed codegen emits exactly the `fcvt_from_sint` promotion it
                 // already emits for `sqrt`'s argument -- so this is `sqrt` with nothing applied after.
@@ -782,6 +788,12 @@ fn infer_f64_indexed<'e>(
                 // The transcendentals — host calls, promoting their argument as `sqrt` does.
                 (n, 1) if crate::jit::jit_host_unary(n).is_some() => {
                     infer_f64_indexed(&args[0], pa, pb, locals, out, fns, user_fns)?;
+                    Some(MixT::GFloat)
+                }
+                // `hypot` and `log(x, base)`: host calls as above, on two promoted arguments.
+                (n, 2) if crate::jit::jit_host_binary(n).is_some() => {
+                    infer_f64_indexed(&args[0], pa, pb, locals, out, fns, user_fns)?;
+                    infer_f64_indexed(&args[1], pa, pb, locals, out, fns, user_fns)?;
                     Some(MixT::GFloat)
                 }
                 // `to_float` is the explicit Int->Float conversion. Like `sqrt` it always yields a
@@ -1057,6 +1069,12 @@ pub(crate) fn infer_f64_typed(e: &Expr, binders: &HashMap<&str, NumKind>, user_f
                 // The transcendentals — host calls (see `jit_host_unary`).
                 (n, 1) if crate::jit::jit_host_unary(n).is_some() => {
                     infer_f64_typed(&args[0], binders, user_fns)?;
+                    Some(NumKind::Float)
+                }
+                // `hypot` and `log(x, base)`: host calls as above, on two promoted arguments.
+                (n, 2) if crate::jit::jit_host_binary(n).is_some() => {
+                    infer_f64_typed(&args[0], binders, user_fns)?;
+                    infer_f64_typed(&args[1], binders, user_fns)?;
                     Some(NumKind::Float)
                 }
                 // `to_float` is the explicit Int->Float conversion. Like `sqrt` it always yields a
@@ -1824,6 +1842,8 @@ pub fn body_raises(e: &Expr, user_fns: &impl FnNames, msigs: &MixedSigTable) -> 
                 || (RAISING_ROUNDERS.contains(&name.as_str())
                     && args.len() == 1
                     && !user_fns.contains(name.as_str()))
+                // `clamp` raises when `lo > hi`.
+                || (name == "clamp" && args.len() == 3 && !user_fns.contains(name.as_str()))
                 || args.iter().any(|a| body_raises(a, user_fns, msigs))
         }
         // `/` does not raise: a zero divisor is inf/NaN on every engine (ADR 0048), exactly
@@ -2070,6 +2090,12 @@ fn infer_mixed_kind(
                     infer_mixed_kind(&args[0], binder, bk, ck, uses_binder, caps, fns, user_fns, msigs)?;
                     Some(NumKind::Float)
                 }
+                // `hypot` and `log(x, base)`: host calls as above, on two promoted arguments.
+                (n, 2) if crate::jit::jit_host_binary(n).is_some() => {
+                    infer_mixed_kind(&args[0], binder, bk, ck, uses_binder, caps, fns, user_fns, msigs)?;
+                    infer_mixed_kind(&args[1], binder, bk, ck, uses_binder, caps, fns, user_fns, msigs)?;
+                    Some(NumKind::Float)
+                }
                 // `to_float` is the explicit Int->Float conversion: always Float, and the typed
                 // codegen emits the same `fcvt_from_sint` promotion it already emits for `sqrt`.
                 ("to_float", 1) => {
@@ -2106,6 +2132,15 @@ fn infer_mixed_kind(
                     let ka = infer_mixed_kind(&args[0], binder, bk, ck, uses_binder, caps, fns, user_fns, msigs)?;
                     let kb = infer_mixed_kind(&args[1], binder, bk, ck, uses_binder, caps, fns, user_fns, msigs)?;
                     if ka == kb { Some(ka) } else { None }
+                }
+                // `clamp(x, lo, hi)`: one of its three arguments, so all three of one kind (with
+                // two kinds the answer's kind would depend on the element). It RAISES when
+                // `lo > hi`, so `body_raises` counts it and the kernel carries the poison cell.
+                ("clamp", 3) => {
+                    let kx = infer_mixed_kind(&args[0], binder, bk, ck, uses_binder, caps, fns, user_fns, msigs)?;
+                    let klo = infer_mixed_kind(&args[1], binder, bk, ck, uses_binder, caps, fns, user_fns, msigs)?;
+                    let khi = infer_mixed_kind(&args[2], binder, bk, ck, uses_binder, caps, fns, user_fns, msigs)?;
+                    (kx == klo && kx == khi).then_some(kx)
                 }
                 _ => None,
             }
@@ -2452,6 +2487,12 @@ fn infer_mixed_kind_indexed(
                     infer_mixed_kind_indexed(&args[0], binder, bk, out, fns, user_fns, msigs)?;
                     Some(MixT::GFloat)
                 }
+                // `hypot` and `log(x, base)`: host calls as above, on two promoted arguments.
+                (n, 2) if crate::jit::jit_host_binary(n).is_some() => {
+                    infer_mixed_kind_indexed(&args[0], binder, bk, out, fns, user_fns, msigs)?;
+                    infer_mixed_kind_indexed(&args[1], binder, bk, out, fns, user_fns, msigs)?;
+                    Some(MixT::GFloat)
+                }
                 // `to_float` is the explicit Int->Float conversion. Like `sqrt` it always yields a
                 // float, and the typed codegen emits exactly the `fcvt_from_sint` promotion it
                 // already emits for `sqrt`'s argument -- so this is `sqrt` with nothing applied after.
@@ -2493,6 +2534,13 @@ fn infer_mixed_kind_indexed(
                     let ka = infer_mixed_kind_indexed(&args[0], binder, bk, out, fns, user_fns, msigs)?;
                     let kb = infer_mixed_kind_indexed(&args[1], binder, bk, out, fns, user_fns, msigs)?;
                     if ka == kb && ka != MixT::SFloat { Some(ka) } else { None }
+                }
+                // `clamp`: as in `infer_mixed_kind`, three arguments of one kind.
+                ("clamp", 3) => {
+                    let kx = infer_mixed_kind_indexed(&args[0], binder, bk, out, fns, user_fns, msigs)?;
+                    let klo = infer_mixed_kind_indexed(&args[1], binder, bk, out, fns, user_fns, msigs)?;
+                    let khi = infer_mixed_kind_indexed(&args[2], binder, bk, out, fns, user_fns, msigs)?;
+                    (kx == klo && kx == khi && kx != MixT::SFloat).then_some(kx)
                 }
                 _ => None,
             }
@@ -3490,6 +3538,12 @@ fn infer_typed_env(
                 // The transcendentals — host calls (see `jit_host_unary`).
                 (n, 1) if crate::jit::jit_host_unary(n).is_some() => {
                     infer_typed_env(&args[0], env, sigs, user_fns)?;
+                    Some(NumKind::Float)
+                }
+                // `hypot` and `log(x, base)`: host calls as above, on two promoted arguments.
+                (n, 2) if crate::jit::jit_host_binary(n).is_some() => {
+                    infer_typed_env(&args[0], env, sigs, user_fns)?;
+                    infer_typed_env(&args[1], env, sigs, user_fns)?;
                     Some(NumKind::Float)
                 }
                 // `to_float` is the explicit Int->Float conversion. Like `sqrt` it always yields a
