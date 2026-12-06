@@ -99,7 +99,7 @@ pub fn inlinable_fn(program: &[Stmt], name: &str) -> Option<Inlinable> {
     }
     let names: Vec<String> = params.iter().map(|(p, _)| p.clone()).collect();
     let mut bound: Vec<&str> = names.iter().map(String::as_str).collect();
-    if !reads_only(body, &mut bound) || reaches(program, body, name, &mut vec![name]) {
+    if !reads_only(body, &mut bound) || reaches(program, body, &mut vec![name]) {
         return None;
     }
     Some(std::rc::Rc::new((names, body.clone())))
@@ -146,7 +146,7 @@ fn reads_only<'e>(e: &'e Expr, bound: &mut Vec<&'e str>) -> bool {
 
 /// Whether `e` calls, directly or through the user functions it calls, one of `path`
 /// (`path[0]` is the function asked about).
-fn reaches<'p>(program: &'p [Stmt], e: &Expr, name: &str, path: &mut Vec<&'p str>) -> bool {
+fn reaches<'p>(program: &'p [Stmt], e: &Expr, path: &mut Vec<&'p str>) -> bool {
     let mut called: Vec<String> = Vec::new();
     crate::visit::walk_expr(e, &mut |x| match x {
         Expr::Call { name, .. } | Expr::Method { name, .. } => called.push(name.clone()),
@@ -161,7 +161,7 @@ fn reaches<'p>(program: &'p [Stmt], e: &Expr, name: &str, path: &mut Vec<&'p str
         for s in bodies {
             if let Stmt::Func { name: n, body, .. } = s {
                 path.push(n.as_str());
-                let r = reaches(program, body, name, path);
+                let r = reaches(program, body, path);
                 path.pop();
                 if r {
                     return true;
