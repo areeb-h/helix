@@ -2,20 +2,20 @@
 # metric, value, noise (run-to-run spread, %), fail (%: 3x the group's noise, at least 0.05),
 # check (hash of the frames or the output), why. A number may go up only with a `why` of kind
 # `fix:` (a correctness or security fix); down with `faster:`; a new one is `new:`.
-aarch64/events/gallery/tab:about	29754800	0.0002	0.050	28329af5e4156b81	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/events/gallery/tab:account	29691801	0.0004	0.050	28329af5e4156b81	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/events/gallery/tab:preferences	29841279	0.0000	0.050	28329af5e4156b81	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/events/stopwatch/lap	428560	0.0000	0.050	c987ad9a8cc4515b	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/events/stopwatch/reset	372388	0.0000	0.050	c987ad9a8cc4515b	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/events/stopwatch/start	398545	0.0000	0.050	c987ad9a8cc4515b	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/events/stopwatch/stop	435693	0.0104	0.050	c987ad9a8cc4515b	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/idle/clock/round	305327	0.0029	0.050	rounds:ok	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
+aarch64/events/gallery/tab:about	29623188	0.0002	0.050	28329af5e4156b81	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), with clippy's slice parameters; measured by perf.yml on 21199a9
+aarch64/events/gallery/tab:account	29560132	0.0004	0.050	28329af5e4156b81	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), with clippy's slice parameters; measured by perf.yml on 21199a9
+aarch64/events/gallery/tab:preferences	29709667	0.0000	0.050	28329af5e4156b81	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), with clippy's slice parameters; measured by perf.yml on 21199a9
+aarch64/events/stopwatch/lap	427446	0.0000	0.050	c987ad9a8cc4515b	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), with clippy's slice parameters; measured by perf.yml on 21199a9
+aarch64/events/stopwatch/reset	371437	0.0000	0.050	c987ad9a8cc4515b	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), with clippy's slice parameters; measured by perf.yml on 21199a9
+aarch64/events/stopwatch/start	397593	0.0000	0.050	c987ad9a8cc4515b	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), with clippy's slice parameters; measured by perf.yml on 21199a9
+aarch64/events/stopwatch/stop	434640	0.0104	0.050	c987ad9a8cc4515b	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), with clippy's slice parameters; measured by perf.yml on 21199a9
+aarch64/idle/clock/round	304203	0.0029	0.050	rounds:ok	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), with clippy's slice parameters; measured by perf.yml on 21199a9
 aarch64/idle/stopwatch/wakeups	0	0.0000	0.000	exact	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 aarch64/startup/clock	125900843	0.0163	0.050	4b2ca6d001d9aa61	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/startup/gallery	394215154	0.0095	0.050	c017b5d5bc7ca6e6	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
+aarch64/startup/gallery	393210439	0.0095	0.050	c017b5d5bc7ca6e6	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), with clippy's slice parameters; measured by perf.yml on 21199a9
 aarch64/startup/stopwatch	130814589	0.0109	0.050	bf126aa8f0a71e54	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-aarch64/stop/gallery	8800102.5	0.0014	0.067	exit:stopped	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/stop/stopwatch	2877132	0.0223	0.067	exit:stopped	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+aarch64/stop/gallery	8798546	0.0014	0.067	exit:stopped	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), with clippy's slice parameters; measured by perf.yml on 21199a9
+aarch64/stop/stopwatch	2875601	0.0223	0.067	exit:stopped	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), with clippy's slice parameters; measured by perf.yml on 21199a9
 events/gallery/tab:about	30414728	0.0198	0.059	f038532e67273f22	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 events/gallery/tab:account	30353370	0.0086	0.059	f038532e67273f22	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 events/gallery/tab:preferences	30505359	0.0056	0.059	f038532e67273f22	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
@@ -66,14 +66,14 @@ memory/stopwatch/start-bytes	35914107	0.0003	0.094	78b35df188222cc6	new: the gat
 memory/stopwatch/start-peak	7695546	0.0000	0.094	78b35df188222cc6	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 parallel/k1_dot/jit	125000621.5	0.1159	0.348	5e68719e70a0f994	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 parallel/k4_allpairs/jit	46380038.5	0.0733	0.348	4f2e585f5acc0eea	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-startup/clock	136946705.5	0.0129	0.050	4b2ca6d001d9aa61	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+startup/clock	136892315	0.0129	0.050	4b2ca6d001d9aa61	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline); every one of 5 same-machine rounds against main lower; measured by perf.yml on 21199a9
 startup/gallery	409536027	0.0066	0.050	c017b5d5bc7ca6e6	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-startup/stopwatch	141931675	0.0088	0.050	bf126aa8f0a71e54	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-stop/gallery	7810309	0.0074	0.050	exit:stopped	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-stop/stopwatch	2636952.5	0.0069	0.050	exit:stopped	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+startup/stopwatch	141886048	0.0088	0.050	bf126aa8f0a71e54	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline); every one of 5 same-machine rounds against main lower; measured by perf.yml on 21199a9
+stop/gallery	7808539	0.0074	0.050	exit:stopped	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline); every one of 5 same-machine rounds against main lower; measured by perf.yml on 21199a9
+stop/stopwatch	2635754	0.0069	0.050	exit:stopped	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline); every one of 5 same-machine rounds against main lower; measured by perf.yml on 21199a9
 vm/app/jit	343596447	0.0046	0.173	56c1c1443a258eae	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 vm/app/vm	327695132	0.0090	0.136	56c1c1443a258eae	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
-vm/app/walker	358387891	0.0042	0.620	56c1c1443a258eae	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+vm/app/walker	358143782	0.0042	0.620	56c1c1443a258eae	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline); every one of 5 same-machine rounds against main lower; measured by perf.yml on 21199a9
 vm/calls/jit	615976460	0.0005	0.173	06b946fd44cc97b2	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 vm/calls/vm	615691834	0.0004	0.136	06b946fd44cc97b2	faster: ADR 0091's dispatch loop (ip in a register, positions read lazily, Bool tests decided inline), measured by perf.yml on 6e54f2d
 vm/calls/walker	1695812166	0.0274	0.620	06b946fd44cc97b2	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
