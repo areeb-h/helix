@@ -107,6 +107,12 @@ pub fn native_call_count() -> u64 {
 pub fn reset_native_call_count() {
     NATIVE_CALLS.with(|c| c.set(0));
 }
+/// Put the engagement counter back where it was (test-only): a test's counts are the eager
+/// JIT's, whatever else ran the same program beside it.
+#[cfg(test)]
+pub fn set_native_call_count(n: u64) {
+    NATIVE_CALLS.with(|c| c.set(n));
+}
 
 /// Call an `i64`-specialized JIT function. SAFETY: see module docs; the VM
 /// guarantees `ptr` is a finalized `extern "C" fn(i64×n)->i64` and `args.len()==n`.

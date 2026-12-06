@@ -510,6 +510,8 @@
         }
         let turn = TURN.with(|t| t.replace(t.get() + 1));
         let tuning = [at_first, part_way, background][turn % 3];
+        // Engagement counts are the eager JIT's: which lazy JIT runs beside it is a turn.
+        let calls = crate::jit::native_call_count();
         {
             let lazy = crate::jit::lazy(ast, prog, tuning);
             // Compared as printed: a `Value` has no `==` of its own, and what is printed is the answer.
@@ -519,6 +521,7 @@
                 "the lazy JIT ({tuning:?}) disagrees with the eager one"
             );
         }
+        crate::jit::set_native_call_count(calls);
         answer
     }
 
