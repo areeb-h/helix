@@ -716,36 +716,30 @@ fn diff_node(old: &Node, new: &Node, path: &mut Vec<usize>, ops: &mut Vec<Value>
         (
             Node::El { tag: ta, key: ka, attrs: aa, kids: ca },
             Node::El { tag: tb, key: kb, attrs: ab, kids: cb },
-        ) if ta == tb && ka == kb => diff_el(old, new, path, ops),
+        ) if ta == tb && ka == kb => {
+            // Most elements keep every attribute as it was: the same pairs in the same order (a
+            // name is never there twice, `unique`), which is no change, found in one pass.
+            if aa != ab {
+                let set: Vec<Value> = ab
+                    .iter()
+                    .filter(|(k, v)| aa.iter().find(|(ok, _)| ok == k).map(|(_, ov)| ov) != Some(v))
+                    .map(|(k, v)| Value::array(vec![s(k), s(v)]))
+                    .collect();
+                let remove: Vec<Value> =
+                    aa.iter().filter(|(k, _)| !ab.iter().any(|(nk, _)| nk == k)).map(|(k, _)| s(k)).collect();
+                if !set.is_empty() || !remove.is_empty() {
+                    ops.push(op(vec![
+                        ("op", s("attrs")),
+                        ("path", path_value(path)),
+                        ("set", Value::array(set)),
+                        ("remove", Value::array(remove)),
+                    ]));
+                }
+            }
+            diff_kids(ca, cb, path, ops);
+        }
         _ => ops.push(op(vec![("op", s("replace")), ("path", path_value(path)), ("node", wire(new))])),
     }
-}
-
-/// Two elements of the same tag and key: their attributes, then their children. It takes the two
-/// nodes rather than their four fields: on arm64 ten arguments did not fit in the registers, and
-/// the call cost more than the code it moved out of `diff_node` (ADR 0077 D5.1).
-fn diff_el(old: &Node, new: &Node, path: &mut Vec<usize>, ops: &mut Vec<Value>) {
-    let (Node::El { attrs: aa, kids: ca, .. }, Node::El { attrs: ab, kids: cb, .. }) = (old, new) else { return };
-    // Most elements keep every attribute as it was: the same pairs in the same order (a name is
-    // never there twice, `unique`), which is no change, found in one pass.
-    if aa != ab {
-        let set: Vec<Value> = ab
-            .iter()
-            .filter(|(k, v)| aa.iter().find(|(ok, _)| ok == k).map(|(_, ov)| ov) != Some(v))
-            .map(|(k, v)| Value::array(vec![s(k), s(v)]))
-            .collect();
-        let remove: Vec<Value> =
-            aa.iter().filter(|(k, _)| !ab.iter().any(|(nk, _)| nk == k)).map(|(k, _)| s(k)).collect();
-        if !set.is_empty() || !remove.is_empty() {
-            ops.push(op(vec![
-                ("op", s("attrs")),
-                ("path", path_value(path)),
-                ("set", Value::array(set)),
-                ("remove", Value::array(remove)),
-            ]));
-        }
-    }
-    diff_kids(ca, cb, path, ops);
 }
 
 fn key_of(n: &Node) -> Option<&str> {
@@ -818,26 +812,13 @@ fn diff_kids(old: &[Node], new: &[Node], path: &mut Vec<usize>, ops: &mut Vec<Va
     let short = old.len().min(new.len());
     let mut i = 0;
     if old.len() != new.len() {
-        // What `diff_node` would do to a pair that is the same thing, done here, so the tags
-        // and keys are compared once.
-        while i < short {
+        // The front run: each pair that is the same thing is diffed as `diff_node` diffs it. Its
+        // tag and key are compared again there, which costs less than a function of its own for
+        // the element's half of `diff_node` (on arm64 that call did not fit its arguments in the
+        // registers).
+        while i < short && same(&old[i], &new[i]) {
             path.push(i);
-            match (&old[i], &new[i]) {
-                (Node::Text(a), Node::Text(b)) => {
-                    if a != b {
-                        ops.push(op(vec![("op", s("text")), ("path", path_value(path)), ("text", s(b))]));
-                    }
-                }
-                (Node::El { tag: ta, key: ka, attrs: aa, .. }, Node::El { tag: tb, key: kb, attrs: ab, .. })
-                    if ta == tb && ka == kb && (!field(ta) || same_field(aa, ab)) =>
-                {
-                    diff_el(&old[i], &new[i], path, ops)
-                }
-                _ => {
-                    path.pop();
-                    break;
-                }
-            }
+            diff_node(&old[i], &new[i], path, ops);
             path.pop();
             i += 1;
         }
