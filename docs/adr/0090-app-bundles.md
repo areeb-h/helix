@@ -1,7 +1,8 @@
 # ADR 0090 — App bundles: a built app starts from its compiled program
 
-- **Status:** Proposed. Milestone 5's "verified compiled-bytecode bundles"
-  ([road to 1.0](../road-to-1.0.md)), pulled forward as the rest of step P.
+- **Status:** Accepted (design; built after step P lands, in §7's order). Milestone 5's
+  "verified compiled-bytecode bundles" ([road to 1.0](../road-to-1.0.md)), pulled forward as the
+  rest of step P. §8–§11 were added at review.
 - **Date:** 2026-12-06
 - **Deciders:** Areeb + Claude
 - **Related:**
@@ -189,8 +190,9 @@ is recorded in `docs/binary-size.md` and fits the 12.7 MB budget (11.86 MB today
 
 ### 7. Order, each step through the gate
 
-1. The codec, the verifier, `helix bundle`, the oracle (§2) and the fuzz test (§3). Nothing
-   consumes bundles yet. The decoder's cost is measured here.
+1. The codec, the verifier, `helix bundle`, the oracle (§2), the fuzz test (§3, §11), the
+   float rule and its pinned bits (§8), the environment test (§9) and the target list (§10).
+   Nothing consumes bundles yet. The decoder's cost is measured here.
 2. `embed::Program::Bundle` and the `startup/<app>/bundle` perf lines.
 3. rust-mobile: `build-bundler.sh`, `package-shell.sh` and the native shell's choice of
    `Program::Bundle`, with the package test.
@@ -199,6 +201,145 @@ is recorded in `docs/binary-size.md` and fits the 12.7 MB budget (11.86 MB today
 A later option, not decided here: once every phone app starts from a bundle, the phone build
 could leave out the lexer, parser, checker, fold and compiler (several MB). That needs `helix
 replay` and error rendering to work without them, and a decision of its own.
+
+### 8. Floats: the host computes the bits the phone would
+
+Today the fold runs on the device, so a folded `sin(0.5)` uses the device's libm. With a bundle
+it runs on the packaging host. glibc on x86-64, glibc on arm64 and Android's bionic may differ
+in the last bit of `sin`, `exp`, `pow` or `log`. Such a bundle would not be the program the
+source gives on the phone, and §2's oracle, which runs both on one machine, could not see it.
+So a bundle's fold evaluates a float operation only when its result is the same on every
+target.
+
+**What the fold, the checker and the compiler can evaluate.** The checker evaluates nothing.
+The compiler evaluates nothing: its constants are the literals the parser read. The fold runs
+the walker over pure builtins, methods and operators, so it reaches the following:
+
+- **The same bits everywhere, so folded.**
+  - IEEE 754's correctly rounded operations: `+`, `-`, `*`, `/` and `sqrt`.
+  - Exact operations: `%` (fmod), `abs`, `floor`, `ceil`, `trunc`, `round`, `min`, `max`,
+    `clamp`, comparisons and `is_nan` and its kin.
+  - Conversions between `Int` and `Float`, both correctly rounded.
+  - `degrees` and `radians`: one multiplication by a constant the Rust compiler computes.
+  - Decimal parsing and formatting, which are `core`'s correctly rounded routines written in
+    Rust, the same on every target.
+- **Computed by the platform's libm, so not folded in a bundle.** `exp`, `ln`, `log10`, `log2`,
+  `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `cbrt`, `hypot`,
+  `**` on floats (`powf`, and `powi`, whose evaluation order LLVM chooses per target), `mul_add`,
+  and everything built on them: `erf`, `normal_cdf`, `normal_pdf`, `sigmoid`, `randn` (whose
+  Box–Muller transform uses `ln` and `cos`), the `stats` functions that use `ln`, `exp` or
+  `powi`, and autodiff's elementary functions.
+- **The `g` format.** `strfmt` finds the exponent with `log10().floor()`, which is libm and can
+  be one off next to a power of ten. It will take the exponent from `core`'s exact `{:e}`
+  rendering instead, which corrects it on every target as well.
+
+**How "not folded" is made complete.** Every libm call in the code the fold can reach goes
+through one module, `src/fmath.rs`. In the fold's portable mode it abandons the attempt, the way
+an impure builtin does today. Outside the fold it calls the same `f64` method, so run time is
+unchanged. A source test, like ADR 0069's process-state test, refuses a direct `.sin(`, `.exp(`,
+`.powf(` and so on anywhere in `src/` outside `fmath.rs`, `src/jit/` and tests. A new builtin
+therefore cannot reach libm unnoticed.
+
+Whether the portable mode is the only fold, or a bundle-only mode, is decided by measurement in
+step 1:
+
+- If no start-up or event line rises with it everywhere, there is one fold.
+- Otherwise source mode keeps today's fold, and the oracle compares a bundle's bytecode with
+  source folded the portable way. Behaviour is compared with source as run today; it is the same
+  either way, because the device then computes the call with its own libm, as source mode's fold
+  did.
+
+**Test.** A table of each folded operation's result bits for fixed inputs, including halfway
+cases, subnormals, `-0.0` and NaN payloads, is pinned in the repository. It is checked on the
+x86-64 and arm64 CI runners. A second table asserts that each libm-class call is still a call
+after a portable fold.
+
+### 9. The fold reads nothing outside the program
+
+Whatever the fold can see would be baked in at package time. It must see none of: the clock,
+environment variables, the locale, files, the network, processes, a random seed it did not get
+from the program, the host's word size or OS, or the program's own path.
+
+**Where this holds today, and what step 1 adds:**
+
+- **Builtins.** The sandbox abandons on every builtin the registry marks impure, which covers
+  time, sleep, readers, writers, the network, processes and output. It also abandons on
+  `source_path`, a frame, and anything over its fuel.
+- **Methods.** Methods have no sandbox check of their own today: only `gate_method`, which is
+  off outside an embedded run. Step 1 adds one, keyed by `method_effect_of` and by a new list of
+  methods that read the outside, checked complete by a test over every method table.
+- **`has_feature`.** It reads the build's features, so it is context, not a value, and the
+  sandbox refuses it as it refuses `source_path`.
+- **Randomness.** `random`, `random_int` and the rest are pure functions of an explicit seed
+  (`src/rng.rs`), so folding them is exact. `randn` is libm-class (§8).
+- **The interner.** `Symbol` numbers depend on first-seen order, which is the program's, not the
+  host's, and never reach output.
+- **Hash tables.** Anything the fold or the compiler iterates to emit code uses `FxHash` or an
+  ordered map, never `std`'s per-process random `SipHash` keys. §2.3's determinism test catches
+  a violation.
+
+**Test.** The same app is bundled under a different `TZ`, `LANG`/`LC_ALL`, `HOME`, working
+directory, environment, and a clock set years apart (with `faketime`, or a test-only clock
+override in the fold). The bundles must be byte-identical. Each refused builtin and method also
+has a fold test that shows the call survives the fold.
+
+### 10. No target-dependent code in the front end
+
+A host bundle must be exactly what the device would have compiled. A search of the lexer, the
+parser, the checker (`src/types*`), the fold, `ufcs`, the compiler (`src/bytecode*`), the module
+loader and the std images for `cfg(target_*)`, `cfg(feature)`, `cfg!` and pointer-size
+dependence finds:
+
+- **None in the front end proper.** The one `usize::BITS` use is in the image decoder's LEB128
+  overflow check (`src/stdimage/front.rs`), which refuses rather than computes.
+- **Several in builtins the fold can run.** `has_feature`'s answers come from features, and
+  `jit::target_supported` depends on the target; the sandbox will refuse it (§9). The `http`
+  builtins are `cfg(feature = "http")`, but they are impure and refused.
+- **The interpreter's stack constants** (`STACK_RED_ZONE`, `STACK_SEGMENT`) depend on
+  `debug_assertions`. They change where the walker grows its stack, not any value.
+- **Word size and byte order** are implicit everywhere `usize` meets an `Int`, and in `FxHash`,
+  whose output differs on 32-bit targets. Both are in §4's key: `target_pointer_width` and
+  `target_endian`. Bundles are made for the 64-bit little-endian ABIs `mobile package` builds,
+  `arm64-v8a` and `x86_64`. A 32-bit ABI would need its own bundler build.
+
+So §4's key includes the feature list, `target_pointer_width` and `target_endian`, and nothing
+else is target-dependent. A test checks this list the way §4's test checks the features. It
+fails when a `cfg(target_*)`, `cfg(feature)` or `cfg!` appears in a front-end file, or in a
+builtin the fold can reach, that the list does not name. So a new dependence must be added to
+the key or refused in the fold.
+
+### 11. Resource bounds a crafted bundle cannot escape
+
+"The worst is a panic" in §3 is not the whole story. Some failures end the process outright,
+where nothing can catch them: a native stack overflow, or an allocation the system refuses. Each
+bound below applies to a bundle exactly as to source, at the place named:
+
+- **Calls.** The VM keeps its frames on the heap. Every call path checks `frames.len()` against
+  `VM_MAX_DEPTH` (= `interp::MAX_CALL_DEPTH`, 20,000) and raises an error: `CallFn`, the call of
+  a value, the memoized path and the closure path in `src/vm.rs`.
+  - A builtin that calls back into the program (`map`, `filter`, `reduce` with a closure) is
+    nested VM execution on the native stack. Step 1 finds every such re-entry and makes it count
+    against the same depth. This is a defect in source mode too, if one exists, and is fixed in
+    source mode as well.
+  - The walker, which never runs a bundle, keeps its `stacker` guard.
+- **Fuel.** The VM has no fuel today. ADR 0074's budgets add it, at no cost when off. Until
+  then, a bundle can run forever only as its source could (a tail-recursive function is a loop),
+  and a host stops it the same way.
+  - The verifier also refuses any backward jump the compiler does not emit, so a bundle has no
+    loop that its source could not have.
+  - When fuel lands, it is charged in the VM's dispatch, the same for both.
+- **The decoder** is iterative over flat tables. Its only nesting is literal parameter defaults,
+  bounded at 64 levels. Every length is checked against the bytes left before anything is
+  allocated.
+- **The verifier** is iterative: a worklist over each chunk's control-flow graph, with no
+  recursion. It bounds `n_locals`, the stack depth it computes, constants, functions and
+  defaults by limits recorded in the format, so loading a bundle cannot allocate more than its
+  size implies times a fixed factor.
+- **The fuzz test** (§3) runs every mutant in a child process:
+  - an abort, a signal or a stack overflow is a failure;
+  - a mutant that has not ended by its time limit is recorded, and is allowed only while the VM
+    has no fuel and only for a mutant whose source form could also loop (after ADR 0074, a
+    timeout is a failure).
 
 ## Rejected
 
