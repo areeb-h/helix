@@ -711,7 +711,7 @@ def main():
     ap.add_argument("--bin-dir", default=os.path.join(ROOT, "target", "perfgate", "perfgate"))
     ap.add_argument("--out", default="perf.json")
     ap.add_argument("--group", default="startup,events,idle,memory,vm,kernels")
-    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--arch", default=platform.machine())
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--results")
