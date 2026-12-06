@@ -730,20 +730,24 @@ fn diff_el(
     path: &mut Vec<usize>,
     ops: &mut Vec<Value>,
 ) {
-    let set: Vec<Value> = ab
-        .iter()
-        .filter(|(k, v)| aa.iter().find(|(ok, _)| ok == k).map(|(_, ov)| ov) != Some(v))
-        .map(|(k, v)| Value::array(vec![s(k), s(v)]))
-        .collect();
-    let remove: Vec<Value> =
-        aa.iter().filter(|(k, _)| !ab.iter().any(|(nk, _)| nk == k)).map(|(k, _)| s(k)).collect();
-    if !set.is_empty() || !remove.is_empty() {
-        ops.push(op(vec![
-            ("op", s("attrs")),
-            ("path", path_value(path)),
-            ("set", Value::array(set)),
-            ("remove", Value::array(remove)),
-        ]));
+    // Most elements keep every attribute as it was: the same pairs in the same order (a name is
+    // never there twice, `unique`), which is no change, found in one pass.
+    if aa != ab {
+        let set: Vec<Value> = ab
+            .iter()
+            .filter(|(k, v)| aa.iter().find(|(ok, _)| ok == k).map(|(_, ov)| ov) != Some(v))
+            .map(|(k, v)| Value::array(vec![s(k), s(v)]))
+            .collect();
+        let remove: Vec<Value> =
+            aa.iter().filter(|(k, _)| !ab.iter().any(|(nk, _)| nk == k)).map(|(k, _)| s(k)).collect();
+        if !set.is_empty() || !remove.is_empty() {
+            ops.push(op(vec![
+                ("op", s("attrs")),
+                ("path", path_value(path)),
+                ("set", Value::array(set)),
+                ("remove", Value::array(remove)),
+            ]));
+        }
     }
     diff_kids(ca, cb, path, ops);
 }
