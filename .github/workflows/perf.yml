@@ -112,7 +112,7 @@ jobs:
           fi
       - name: Noise (every number, several runs)
         if: env.MODE == 'noise'
-        run: python3 bench/perf/run.py noise --bin-dir target/perfgate/perfgate --group ${{ github.event.inputs.groups || matrix.groups }} --runs $RUNS --out perf.json
+        run: for k in 'k1_dot 200000' 'k9_matmul_naive 24'; do python3 bench/perf/probe_exec.py target/perfgate/perfgate/helix $k; done
       - name: Keep the numbers
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
