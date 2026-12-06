@@ -6,7 +6,7 @@ function whose name matches PATTERN, and prints its hottest instructions with th
 disassembly, and how many executed instructions touch the stack (spills and reloads)."""
 import os, re, subprocess, sys, collections
 
-exe = sys.argv[1]
+exe = os.path.abspath(sys.argv[1])
 kernel, n = sys.argv[2], sys.argv[3]
 pattern = sys.argv[4] if len(sys.argv) > 4 else r"vm::exec::\{closure#2\}$"
 root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
