@@ -4444,4 +4444,87 @@ mod tests {
         assert_eq!(flags.probestack_strategy(), settings::ProbestackStrategy::Inline);
         assert!(flags.enable_verifier(), "the Cranelift verifier is off");
     }
+
+    /// The lazy JIT (ADR 0090) compiles exactly what the eager one does, once asked: every
+    /// site's specializations, every function's entry points and capture-taking loops. The
+    /// VM tests run programs both ways; this checks the shapes on the benchmarks and apps,
+    /// where most of what compiles is.
+    #[test]
+    fn the_lazy_jit_compiles_what_the_eager_one_does() {
+        if crate::jit::backend() != crate::jit::Backend::Ready {
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut paths = Vec::new();
+        for dir in ["bench/kernels", "bench/general", "examples/apps"] {
+            for entry in std::fs::read_dir(root.join(dir)).expect(dir) {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "helix") {
+                    paths.push(path);
+                } else if path.join("app.helix").exists() {
+                    paths.push(path.join("app.helix"));
+                }
+            }
+        }
+        paths.sort();
+        let (mut checked, mut fns, mut sites) = (0, 0, 0);
+        for path in &paths {
+            let Ok(mut loaded) = crate::module::load(path) else { continue };
+            let Ok(mut types) = crate::types::check(&loaded.stmts) else { continue };
+            if crate::fold::fold_program(&mut loaded.stmts, &mut types).is_err() {
+                continue;
+            }
+            crate::ufcs::resolve_by_type(&mut loaded.stmts, &types);
+            let Ok(prog) = crate::bytecode::compile_with_types(&loaded.stmts, Some(types)) else { continue };
+            let eager = build(
+                &loaded.stmts,
+                &prog.reduce_loops,
+                &prog.map_kernels,
+                &prog.filter_kernels,
+                &prog.search_kernels,
+                &prog.fused_kernels,
+                &prog.scan_loops,
+            );
+            let tuning = Tuning { background: Some(false), ..Tuning::measured() };
+            let lazy = lazy(&loaded.stmts, &prog, tuning);
+            let (Some(eager), Some(lazy)) = (eager, lazy) else {
+                panic!("{}: one JIT declined", path.display());
+            };
+            checked += 1;
+            let shape = |nf: &NativeFn| {
+                (nf.i64_ptr.is_some(), nf.f64_ptr.is_some(), nf.mixed.map(|m| m.map(|m| m.float_mask)), nf.arity)
+            };
+            let eager_fns = eager.tables.fns.borrow().clone();
+            let cold: Vec<(String, NativeFn)> =
+                lazy.tables.fns.borrow().iter().map(|(n, nf)| (n.clone(), *nf)).collect();
+            for (name, mut nf) in cold {
+                assert!(nf.heat > 0, "{}: `{name}` starts settled", path.display());
+                let mut cap = None;
+                while nf.heat != 0 {
+                    cap = lazy.warm(&name, &mut nf);
+                }
+                let want = eager_fns.get(&name).copied().unwrap_or(NativeFn::none(nf.arity));
+                assert_eq!(shape(&nf), shape(&want), "{}: `{name}`", path.display());
+                let want_cap = eager.capture_loop(&name).map(|(_, g, a)| (g, a));
+                assert_eq!(cap.map(|(_, g, a)| (g, a)), want_cap, "{}: `{name}`'s loop", path.display());
+                fns += usize::from(!want.is_empty());
+            }
+            for (name, nf) in &eager_fns {
+                assert!(
+                    nf.is_empty() || lazy.lookup(name).is_some_and(|l| !l.is_empty()),
+                    "{}: `{name}` has no cold entry",
+                    path.display()
+                );
+            }
+            for spec in SPECS {
+                for i in 0..eager.tables.slots[spec as usize].len() {
+                    let want = eager.spec(spec, i);
+                    assert_eq!(lazy.spec(spec, i).is_some(), want.is_some(), "{}: {spec:?} site {i}", path.display());
+                    sites += usize::from(want.is_some());
+                }
+            }
+        }
+        assert!(checked >= 20, "only {checked} programs checked");
+        assert!(fns >= 10 && sites >= 10, "only {fns} functions and {sites} sites compiled");
+    }
 }

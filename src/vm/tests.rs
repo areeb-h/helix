@@ -470,8 +470,25 @@
             prog.funcs[0].code.pop();
             prog.funcs[0].pos.pop();
         }
-        let jit = crate::jit::build(
-            &ast,
+        on_every_jit(&ast, &prog, |jit| match exec(&prog, jit) {
+            Ok(mut s) => Ok(format!("{}", s.pop().unwrap_or(Value::Unit))),
+            Err(e) => Err(e.message),
+        })
+    }
+
+    /// Runs `run` on every way a program meets the JIT (ADR 0090) and checks they agree:
+    /// built before the program starts; built lazily, compiling each site and function the
+    /// first time it runs; lazily part-way through, so a site runs on the VM a few times and
+    /// a function's first calls run on the VM before the same call runs natively; and lazily
+    /// on the background thread, where the VM runs on until the code is ready. Returns the
+    /// eager answer, which the test then checks.
+    fn on_every_jit<R: PartialEq + std::fmt::Debug>(
+        ast: &[crate::ast::Stmt],
+        prog: &bytecode::Program,
+        run: impl Fn(Option<&crate::jit::Jit>) -> R,
+    ) -> R {
+        let eager = crate::jit::build(
+            ast,
             &prog.reduce_loops,
             &prog.map_kernels,
             &prog.filter_kernels,
@@ -479,10 +496,16 @@
             &prog.fused_kernels,
             &prog.scan_loops,
         );
-        match exec(&prog, jit.as_ref()) {
-            Ok(mut s) => Ok(format!("{}", s.pop().unwrap_or(Value::Unit))),
-            Err(e) => Err(e.message),
+        let answer = run(eager.as_ref());
+        drop(eager);
+        let at_first = crate::jit::Tuning { site_n: 0, site_work: 0, site_call: 0, fn_calls: 1, background: Some(false), inline_n: usize::MAX };
+        let part_way = crate::jit::Tuning { site_n: usize::MAX, site_work: 40, site_call: 8, fn_calls: 3, ..at_first };
+        let background = crate::jit::Tuning { background: Some(true), ..at_first };
+        for tuning in [at_first, part_way, background] {
+            let lazy = crate::jit::lazy(ast, prog, tuning);
+            assert_eq!(run(lazy.as_ref()), answer, "the lazy JIT ({tuning:?}) disagrees with the eager one");
         }
+        answer
     }
 
     fn run_tw(src: &str) -> Result<String, String> {
@@ -3238,19 +3261,10 @@
             prog.funcs[0].code.pop();
             prog.funcs[0].pos.pop();
         }
-        let jit = crate::jit::build(
-            &ast,
-            &prog.reduce_loops,
-            &prog.map_kernels,
-            &prog.filter_kernels,
-            &prog.search_kernels,
-            &prog.fused_kernels,
-            &prog.scan_loops,
-        );
-        match exec(&prog, jit.as_ref()) {
+        on_every_jit(&ast, &prog, |jit| match exec(&prog, jit) {
             Ok(_) => None,
             Err(e) => Some(e.message),
-        }
+        })
     }
 
     /// Run `src` on the tree-walker, returning the first error *message* (companion to
@@ -4806,16 +4820,7 @@
             prog.funcs[0].code.pop();
             prog.funcs[0].pos.pop();
         }
-        let jit = crate::jit::build(
-            &ast,
-            &prog.reduce_loops,
-            &prog.map_kernels,
-            &prog.filter_kernels,
-            &prog.search_kernels,
-            &prog.fused_kernels,
-            &prog.scan_loops,
-        );
-        exec(&prog, jit.as_ref()).unwrap().pop().unwrap_or(Value::Unit)
+        on_every_jit(&ast, &prog, |jit| exec(&prog, jit).unwrap().pop().unwrap_or(Value::Unit))
     }
 
     #[test]
@@ -8582,23 +8587,11 @@ fn dd(i: Int, d: Int, acc: Float) = if i >= 1 then acc else dd(i + 1, d, acc + t
             prog.funcs[0].code.pop();
             prog.funcs[0].pos.pop();
         }
-        let jit = if with_jit {
-            crate::jit::build(
-                &ast,
-                &prog.reduce_loops,
-                &prog.map_kernels,
-                &prog.filter_kernels,
-                &prog.search_kernels,
-                &prog.fused_kernels,
-                &prog.scan_loops,
-            )
-        } else {
-            None
-        };
-        match exec(&prog, jit.as_ref()) {
+        let run = |jit: Option<&crate::jit::Jit>| match exec(&prog, jit) {
             Ok(mut s) => Ok(format!("{}", s.pop().unwrap_or(Value::Unit))),
             Err(e) => Err(e.message),
-        }
+        };
+        if with_jit { on_every_jit(&ast, &prog, run) } else { run(None) }
     }
 
     /// Every runner in `jit/ffi.rs` carries real arguments to real generated code ON THIS

@@ -243,7 +243,7 @@ pub fn functions(prog: &Program, jit: Option<&Jit>) -> Vec<CompiledFn> {
             let captures = j.capture_loop(n).is_some();
             let nf = j.lookup(n);
             let readings = nf
-                .map(|nf| nf.mixed.iter().flatten().map(|m| reading_text(m, nf.arity)).collect())
+                .map(|nf| nf.mixed.iter().flatten().map(|m| reading_text(m, nf.arity as usize)).collect())
                 .unwrap_or_default();
             (nf.is_some() || captures)
                 .then(|| CompiledFn { name: crate::run::strip_mangling(n), captures, readings })
