@@ -128,6 +128,8 @@ def env_with(extra=None):
     env["MIMALLOC_PURGE_DELAY"] = "-1"
     for k in ["HELIX_NOJIT", "HELIX_NOVM", "HELIX_CAP", "HELIX_RECORD", "HELIX_REPLAY"]:
         env.pop(k, None)
+    if os.environ.get("PERF_PRELOAD"):
+        env["LD_PRELOAD"] = os.environ["PERF_PRELOAD"]
     env.update(extra or {})
     return env
 
@@ -217,7 +219,7 @@ TIME_APPS = {"stopwatch", "clock"}
 
 def m_startup(c, app):
     work = os.path.join(c.out, f"startup-{app}")
-    exe = c.bin("embed-bench")
+    exe = c.bin(os.environ.get("PERF_EMBED", "embed-bench"))
     dumps, _ = callgrind([exe, E.APPS[app], "--exit-at-first-frame"], START_POINTS, work, "s")
     ir = start_total(dumps)
     # The first frame, from a run outside valgrind (an exit at the first frame writes none).
@@ -234,7 +236,7 @@ def m_startup(c, app):
 def m_events(c, app):
     work = os.path.join(c.out, f"events-{app}")
     os.makedirs(work, exist_ok=True)
-    exe = c.bin("embed-bench")
+    exe = c.bin(os.environ.get("PERF_EMBED", "embed-bench"))
     evs = E.events_of(app)
     msgs = [json.loads(e)["msg"] + ("" if json.loads(e).get("value") in (None, "") else ":" + str(json.loads(e)["value"])) for e in evs]
     f = os.path.join(work, "frames.jsonl")
@@ -271,7 +273,7 @@ def m_idle(c, app):
     """An idle app's wake-ups, counted by the kernel (the runtime thread's context switches over
     8 s, outside valgrind), and what a timer's round costs (callgrind, frame to frame). The
     stopwatch has no timer while stopped and must not wake; the clock wakes once a second."""
-    exe = c.bin("embed-bench")
+    exe = c.bin(os.environ.get("PERF_EMBED", "embed-bench"))
     out = subprocess.run([exe, E.APPS[app], "--idle", "8"], capture_output=True, text=True, env=env_with(), check=True).stdout
     idle = next(json.loads(l) for l in out.splitlines() if '"kind":"idle"' in l)
     wakes = sum(t["voluntary"] + t["involuntary"] for t in idle["threads"] if t["name"] == "helix-app")

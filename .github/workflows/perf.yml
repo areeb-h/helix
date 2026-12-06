@@ -112,7 +112,19 @@ jobs:
           fi
       - name: Noise (every number, several runs)
         if: env.MODE == 'noise'
-        run: python3 bench/perf/run.py noise --bin-dir target/perfgate/perfgate --group ${{ github.event.inputs.groups || matrix.groups }} --runs $RUNS --out perf.json
+        run: |
+          G="${{ github.event.inputs.groups || matrix.groups }}"
+          sudo apt-get install -y libclang-rt-18-dev >/dev/null 2>&1 || true
+          SCUDO=$(find /usr/lib/llvm-* -name 'libclang_rt.scudo_standalone-*.so' 2>/dev/null | grep -v i386 | head -1)
+          echo "ALLOC scudo library: $SCUDO"
+          echo "ALLOC pass mimalloc"
+          python3 bench/perf/run.py noise --bin-dir target/perfgate/perfgate --group "$G" --runs $RUNS --out perf-mi.json
+          echo "ALLOC pass glibc"
+          PERF_EMBED=embed-bench-sysalloc python3 bench/perf/run.py noise --bin-dir target/perfgate/perfgate --group "$G" --runs $RUNS --out perf-glibc.json
+          if [ -n "$SCUDO" ]; then
+            echo "ALLOC pass scudo"
+            PERF_EMBED=embed-bench-sysalloc PERF_PRELOAD="$SCUDO" python3 bench/perf/run.py noise --bin-dir target/perfgate/perfgate --group "$G" --runs $RUNS --out perf-scudo.json
+          fi
       - name: Keep the numbers
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
