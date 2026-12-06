@@ -164,7 +164,11 @@ impl super::Compiler<'_> {
                 // ...and its Floats-source twin, for a body whose kinds agree only with every
                 // capture a Float: `clamp(it, s, 2.0)` (all three of one kind) with `s` a Float.
                 .or_else(|| {
-                    crate::jit::float_caps_map_eligible(body, &params[0], crate::jit::NumKind::Float, &fns, &user_fns, &self.mixed_sigs)
+                    self.jit_may_run
+                        .then(|| {
+                            crate::jit::float_caps_map_eligible(body, &params[0], crate::jit::NumKind::Float, &fns, &user_fns, &self.mixed_sigs)
+                        })
+                        .flatten()
                         .map(|(c, _)| (c, Vec::new(), Vec::new()))
                 })
         } else {
@@ -192,7 +196,7 @@ impl super::Compiler<'_> {
             Some(c) => (body, Some(c)),
             None => {
                 inlined = match params.len() {
-                    1 => crate::jit::inline_calls(body, &[params[0].as_str()], &|n| self.inlinable(n)),
+                    1 => self.inline_calls(body, &params[0]),
                     _ => None,
                 };
                 match inlined.as_ref().and_then(|ib| analyse(ib).map(|c| (ib, c))) {
@@ -410,7 +414,7 @@ impl super::Compiler<'_> {
             match analyse(body) {
                 Some(c) => (body, Some(c)),
                 None => {
-                    inlined = crate::jit::inline_calls(body, &[params[0].as_str()], &|n| self.inlinable(n));
+                    inlined = self.inline_calls(body, &params[0]);
                     match inlined.as_ref().and_then(|ib| analyse(ib).map(|c| (ib, c))) {
                         Some((ib, c)) => (ib, Some(c)),
                         None => (body, None),
@@ -1658,7 +1662,7 @@ impl super::Compiler<'_> {
         let body = if ok(body) {
             body.clone()
         } else {
-            crate::jit::inline_calls(body, &[binder.as_str()], &|n| self.inlinable(n)).filter(|ib| ok(ib))?
+            self.inline_calls(body, &binder).filter(|ib| ok(ib))?
         };
         if name == "map" {
             Some(FusionStage::Map { binder, body })

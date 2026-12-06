@@ -394,6 +394,10 @@ pub struct Compiler<'p> {
     /// The user functions a kernel body may have its calls to inlined (`jit::inline_calls`),
     /// asked by name, once, when a body as written does not compile.
     inline_fns: std::cell::RefCell<std::collections::HashMap<String, Option<crate::jit::Inlinable>>>,
+    /// Whether a JIT may run what this compiles. The analyses added for ADR 0088's cliffs
+    /// (inlining calls, a `Float` capture's map) are the JIT's alone, so a build without it,
+    /// or a run with `HELIX_NOJIT`, does not pay for them.
+    jit_may_run: bool,
     /// Inferred receiver types from the type checker (see [`crate::types::TypeMap`]),
     /// used to route receiver-polymorphic methods. `None` when compiling without a
     /// prior type-check (tests/fuzzers) — then such methods fall back as before.
@@ -551,6 +555,7 @@ pub fn compile_with_types(program: &[Stmt], types: Option<crate::types::TypeMap>
         user_fns: std::rc::Rc::new(std::iter::once("<main>".to_string()).collect()),
         mixed_sigs: crate::jit::mixed_fn_sigs(program),
         inline_fns: Default::default(),
+        jit_may_run: cfg!(feature = "jit") && crate::launch::var_os("HELIX_NOJIT").is_none(),
         types,
         take_heads: Vec::new(),
     };
@@ -740,9 +745,18 @@ fn tco_peephole(code: &mut [Op]) {
 }
 
 impl Compiler<'_> {
+    /// `body` with its calls inlined where that may let a kernel compile it
+    /// (`jit::inline_calls`), or `None`.
+    pub(crate) fn inline_calls(&self, body: &Expr, binder: &str) -> Option<Expr> {
+        if !self.jit_may_run {
+            return None;
+        }
+        crate::jit::inline_calls(body, &[binder], &|n| self.inlinable(n))
+    }
+
     /// Whether a kernel body may have its calls to `name` inlined, and its parameters and
     /// body if so (`jit::inlinable_fn`), asked once per name.
-    pub(crate) fn inlinable(&self, name: &str) -> Option<crate::jit::Inlinable> {
+    fn inlinable(&self, name: &str) -> Option<crate::jit::Inlinable> {
         if !self.user_fns.contains(name) {
             return None;
         }
