@@ -238,11 +238,11 @@ rayon = "1"
 # the performance config (no `secure` hardening); the crate is `GlobalAlloc`-only and
 # never interposes libc malloc, so it is safe alongside the embedded-CPython `python`
 # feature. Disable with `--no-default-features` for allocator debugging.
-mimalloc = { version = "0.1", default-features = false, optional = true }
-# The raw mimalloc bindings — used only to set `purge_delay = 0` at startup (the
-# `mimalloc` crate doesn't expose that option). Same crate `mimalloc` already pulls,
-# so no extra version in the tree; v3 is the default build (do NOT enable its `v2`
-# feature, which would shift the option enum).
+# mimalloc's bindings: the global allocator `helix::Allocator` (src/alloc.rs), which calls
+# them as std's `System` calls malloc rather than as the `mimalloc` crate does (every
+# allocation through `mi_malloc_aligned`), and the options set at startup (`purge_delay`).
+# v3 is the default build (do NOT enable its `v2` feature, which would shift the option enum
+# and the size bins src/alloc.rs relies on).
 libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"], optional = true }
 # Unix signal handling — reset SIGPIPE to its default so `helix … | head` terminates
 # cleanly instead of panicking on a broken stdout pipe (usage is `#[cfg(unix)]`).
@@ -280,7 +280,7 @@ rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 # `--no-default-features` for a network-free / system-allocator binary.
 default = ["http", "mimalloc", "native-df", "bio", "jit", "regex"]
 # Swap in the mimalloc global allocator (a pure runtime win; see src/main.rs).
-mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
+mimalloc = ["dep:libmimalloc-sys"]
 # `http_get` — fetch data over HTTP(S) from a Helix program.
 http = ["dep:ureq"]
 # The polars DataFrame engine behind the ADR 0012 seam — since ADR 0033 Stage 4 the ORACLE,

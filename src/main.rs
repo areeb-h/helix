@@ -18,10 +18,12 @@
 // (ADR 0009 §8, ADR 0016). It is `GlobalAlloc`-only — it does NOT interpose libc
 // `malloc` or CPython's allocators, so it composes safely with the embedded-CPython
 // `python` feature. Gated on the default-on `mimalloc` feature so an allocator-
-// debugging build (`--no-default-features`) falls back to the system allocator.
+// debugging build (`--no-default-features`) falls back to the system allocator. It is the
+// library's `helix::Allocator`, so a host that embeds Helix can install the same one, and it
+// calls mimalloc as std's `System` calls malloc (src/alloc.rs says why).
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: helix::Allocator = helix::Allocator;
 
 use std::process::ExitCode;
 

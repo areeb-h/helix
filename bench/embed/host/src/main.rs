@@ -6,7 +6,7 @@
 
 #[cfg(feature = "host-mimalloc")]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: helix::Allocator = helix::Allocator;
 
 #[path = "bench.rs"]
 mod bench;
