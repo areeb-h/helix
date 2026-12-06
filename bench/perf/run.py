@@ -192,7 +192,7 @@ def callgrind(cmd, points, workdir, label, env=None, cwd=None, stdin=None):
     """Like bench/embed's run_callgrind, with an environment, a directory and stdin."""
     os.makedirs(workdir, exist_ok=True)
     base = os.path.join(workdir, f"cg.{label}")
-    vg = ["valgrind", "--tool=callgrind", f"--callgrind-out-file={base}", "--compress-strings=no"]
+    vg = ["setarch", os.uname().machine, "-R", "valgrind", "--tool=callgrind", f"--callgrind-out-file={base}", "--compress-strings=no"]
     vg += [f"--dump-{k}={fn}" for k, fn in points]
     p = subprocess.run(vg + cmd, capture_output=True, env=env or env_with(), cwd=cwd, input=stdin)
     if p.returncode != 0:
