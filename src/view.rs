@@ -716,20 +716,14 @@ fn diff_node(old: &Node, new: &Node, path: &mut Vec<usize>, ops: &mut Vec<Value>
         (
             Node::El { tag: ta, key: ka, attrs: aa, kids: ca },
             Node::El { tag: tb, key: kb, attrs: ab, kids: cb },
-        ) if ta == tb && ka == kb => diff_el(aa, ab, ca, cb, path, ops),
+        ) if ta == tb && ka == kb => diff_el(old, new, path, ops),
         _ => ops.push(op(vec![("op", s("replace")), ("path", path_value(path)), ("node", wire(new))])),
     }
 }
 
 /// Two elements of the same tag and key: their attributes, then their children.
-fn diff_el(
-    aa: &[(String, String)],
-    ab: &[(String, String)],
-    ca: &[Node],
-    cb: &[Node],
-    path: &mut Vec<usize>,
-    ops: &mut Vec<Value>,
-) {
+fn diff_el(old: &Node, new: &Node, path: &mut Vec<usize>, ops: &mut Vec<Value>) {
+    let (Node::El { attrs: aa, kids: ca, .. }, Node::El { attrs: ab, kids: cb, .. }) = (old, new) else { return };
     // Most elements keep every attribute as it was: the same pairs in the same order (a name is
     // never there twice, `unique`), which is no change, found in one pass.
     if aa != ab {
@@ -832,10 +826,10 @@ fn diff_kids(old: &[Node], new: &[Node], path: &mut Vec<usize>, ops: &mut Vec<Va
                         ops.push(op(vec![("op", s("text")), ("path", path_value(path)), ("text", s(b))]));
                     }
                 }
-                (Node::El { tag: ta, key: ka, attrs: aa, kids: ca }, Node::El { tag: tb, key: kb, attrs: ab, kids: cb })
+                (Node::El { tag: ta, key: ka, attrs: aa, .. }, Node::El { tag: tb, key: kb, attrs: ab, .. })
                     if ta == tb && ka == kb && (!field(ta) || same_field(aa, ab)) =>
                 {
-                    diff_el(aa, ab, ca, cb, path, ops)
+                    diff_el(&old[i], &new[i], path, ops)
                 }
                 _ => {
                     path.pop();
