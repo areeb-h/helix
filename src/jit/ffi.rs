@@ -1184,8 +1184,7 @@ pub const JIT_HOST_UNARY: &[(&str, extern "C" fn(f64) -> f64)] = &[
     ("ln", jit_host_ln),
     // `log(x)` is Helix's natural log (`a_log`, one argument — the same `f64::ln`); it was
     // simply absent here while `ln`/`log10`/`log2` were present (field build, 1.46d). The
-    // two-argument `log(x, base)` stays interpreted: the analysis admits one-argument host
-    // calls only.
+    // two-argument `log(x, base)` is in `JIT_HOST_BINARY`.
     ("log", jit_host_ln),
     ("log10", jit_host_log10),
     ("log2", jit_host_log2),
@@ -1206,6 +1205,28 @@ pub const JIT_HOST_UNARY: &[(&str, extern "C" fn(f64) -> f64)] = &[
     ("relu", jit_host_relu),
     ("sigmoid", jit_host_sigmoid),
 ];
+
+/// `hypot(a, b)`: the walker's `f64::hypot` (`a_hypot`), on the two arguments it promotes.
+pub extern "C" fn jit_host_hypot(a: f64, b: f64) -> f64 {
+    a.hypot(b)
+}
+
+/// `log(x, base)`: the walker's `f64::log` (`a_log`'s two-argument arm).
+pub extern "C" fn jit_host_log_base(x: f64, base: f64) -> f64 {
+    x.log(base)
+}
+
+/// The two-argument host functions by the Helix name a body calls. Each promotes both
+/// arguments to `Float` (the walker's `two_nums`), answers a `Float` and never raises, so the
+/// analyses admit them where they admit the unary ones; `HostFns` declares exactly these and
+/// `make_module` registers exactly these symbols.
+pub const JIT_HOST_BINARY: &[(&str, extern "C" fn(f64, f64) -> f64)] =
+    &[("hypot", jit_host_hypot), ("log", jit_host_log_base)];
+
+/// The host function for a Helix two-argument name, if a kernel may call it.
+pub fn jit_host_binary(name: &str) -> Option<extern "C" fn(f64, f64) -> f64> {
+    JIT_HOST_BINARY.iter().find(|(n, _)| *n == name).map(|(_, f)| *f)
+}
 
 /// The host function for a Helix unary name, if a kernel may call it.
 pub fn jit_host_unary(name: &str) -> Option<extern "C" fn(f64) -> f64> {

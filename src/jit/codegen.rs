@@ -1423,6 +1423,7 @@ enum KernelShape {
 /// interpreter's answer bit for bit. Threaded to every typed lowering through its context.
 struct HostFns {
     unary: HashMap<&'static str, FuncId>,
+    binary: HashMap<&'static str, FuncId>,
     pow: FuncId,
 }
 
@@ -1443,7 +1444,12 @@ impl HostFns {
         sig2.params.push(AbiParam::new(F64));
         sig2.returns.push(AbiParam::new(F64));
         let pow = module.declare_function("jit_host_pow", Linkage::Import, &sig2).ok()?;
-        Some(HostFns { unary, pow })
+        let mut binary: HashMap<&'static str, FuncId> = HashMap::new();
+        for (name, _) in crate::jit::JIT_HOST_BINARY {
+            let id = module.declare_function(&format!("jit_host2_{name}"), Linkage::Import, &sig2).ok()?;
+            binary.insert(name, id);
+        }
+        Some(HostFns { unary, binary, pow })
     }
 
     /// Call the unary host function for `name` on an `f64`. The analyses admit only names
@@ -1460,6 +1466,16 @@ impl HostFns {
         };
         let fref = module.declare_func_in_func(fid, b.func);
         let call = b.ins().call(fref, &[x]);
+        b.inst_results(call)[0]
+    }
+
+    /// Call the two-argument host function for `name` (`JIT_HOST_BINARY`) on two `f64`s.
+    fn call_binary(&self, module: &mut JITModule, b: &mut FunctionBuilder, name: &str, x: ClValue, y: ClValue) -> ClValue {
+        let Some(&fid) = self.binary.get(name) else {
+            unreachable!("a host builtin the analyses did not admit reached codegen")
+        };
+        let fref = module.declare_func_in_func(fid, b.func);
+        let call = b.ins().call(fref, &[x, y]);
         b.inst_results(call)[0]
     }
 
@@ -1567,6 +1583,9 @@ fn make_module() -> Option<(JITModule, cranelift_codegen::isa::OwnedTargetIsa)> 
         builder.symbol(format!("jit_host_{name}"), *f as usize as *const u8);
     }
     builder.symbol("jit_host_pow", crate::jit::jit_host_pow as *const () as *const u8);
+    for (name, f) in crate::jit::JIT_HOST_BINARY {
+        builder.symbol(format!("jit_host2_{name}"), *f as usize as *const u8);
+    }
     // The libcalls a rounder can become (see `jit_libcall_floor`), under the names
     // `default_libcall_names` gives them.
     builder.symbol("ceil", jit_libcall_ceil as *const () as *const u8);
@@ -2902,6 +2921,16 @@ fn gen_value_env<'a>(
                         if ak == NumKind::Int { b.ins().fcvt_from_sint(F64, av) } else { av };
                     (b.ins().sqrt(af), NumKind::Float)
                 }
+                // `hypot` and `log(x, base)`: a host call on two promoted arguments.
+                n if args.len() == 2 && crate::jit::jit_host_binary(n).is_some() => {
+                    let (av, ak) = gen_value_env(b, &args[0], vars, env, module, tl);
+                    let af =
+                        if ak == NumKind::Int { b.ins().fcvt_from_sint(F64, av) } else { av };
+                    let (bv, bk) = gen_value_env(b, &args[1], vars, env, module, tl);
+                    let bf =
+                        if bk == NumKind::Int { b.ins().fcvt_from_sint(F64, bv) } else { bv };
+                    (tl.host.call_binary(module, b, n, af, bf), NumKind::Float)
+                }
                 // The transcendentals: a host call to the walker's own function.
                 n if crate::jit::jit_host_unary(n).is_some() => {
                     let (av, ak) = gen_value_env(b, &args[0], vars, env, module, tl);
@@ -3716,6 +3745,15 @@ fn gen_value_typed<'a>(
                 let af = if ak == NumKind::Int { b.ins().fcvt_from_sint(F64, av) } else { av };
                 (b.ins().sqrt(af), NumKind::Float)
             }
+            // `hypot` and `log(x, base)`: a host call on two promoted arguments.
+            n if args.len() == 2 && crate::jit::jit_host_binary(n).is_some() => {
+                let (av, ak) = gen_value_typed(b, &args[0], cx);
+                let af = if ak == NumKind::Int { b.ins().fcvt_from_sint(F64, av) } else { av };
+                let (bv, bk) = gen_value_typed(b, &args[1], cx);
+                let bf = if bk == NumKind::Int { b.ins().fcvt_from_sint(F64, bv) } else { bv };
+                let host = cx.host;
+                (host.call_binary(cx.module, b, n, af, bf), NumKind::Float)
+            }
             // The transcendentals: a host call to the walker's own function (`HostFns`).
             n if crate::jit::jit_host_unary(n).is_some() => {
                 let (av, ak) = gen_value_typed(b, &args[0], cx);
@@ -3825,6 +3863,33 @@ fn gen_value_typed<'a>(
                 };
                 let lo = b.ins().select(lt, neg, zero);
                 (b.ins().select(gt, one, lo), NumKind::Int)
+            }
+            // `clamp(x, lo, hi)`, the walker's `a_clamp`: the three compared as `f64` (an `Int`
+            // through `fcvt_from_sint`, as `as_f64` does), `lo > hi` poisons (the walker raises
+            // there, and the bytecode loop re-runs to raise it), then `lo` where `x < lo`, `hi`
+            // where `x > hi`, else `x` — the original value, so an `Int` stays an `Int`. Both
+            // comparisons are false for a NaN, which is `x` itself, as in the walker.
+            "clamp" => {
+                let (xv, xk) = gen_value_typed(b, &args[0], cx);
+                let (lov, _) = gen_value_typed(b, &args[1], cx);
+                let (hiv, _) = gen_value_typed(b, &args[2], cx);
+                let (xf, lof, hif) = match xk {
+                    NumKind::Int => (
+                        b.ins().fcvt_from_sint(F64, xv),
+                        b.ins().fcvt_from_sint(F64, lov),
+                        b.ins().fcvt_from_sint(F64, hiv),
+                    ),
+                    NumKind::Float => (xv, lov, hiv),
+                };
+                let bad_i8 = b.ins().fcmp(FloatCC::GreaterThan, lof, hif);
+                let bad = b.ins().uextend(I64, bad_i8);
+                let pv = b.use_var(cx.poison);
+                let npv = b.ins().bor(pv, bad);
+                b.def_var(cx.poison, npv);
+                let below = b.ins().fcmp(FloatCC::LessThan, xf, lof);
+                let above = b.ins().fcmp(FloatCC::GreaterThan, xf, hif);
+                let upper = b.ins().select(above, hiv, xv);
+                (b.ins().select(below, lov, upper), xk)
             }
             "min" | "max" => {
                 let (av, ak) = gen_value_typed(b, &args[0], cx);
@@ -4234,6 +4299,15 @@ fn gen_f64_typed<'a>(
                 let (av, ak) = gen_f64_typed(b, &args[0], cx);
                 let af = if ak == NumKind::Int { b.ins().fcvt_from_sint(F64, av) } else { av };
                 (b.ins().sqrt(af), NumKind::Float)
+            }
+            // `hypot` and `log(x, base)`: a host call on two promoted arguments.
+            n if args.len() == 2 && crate::jit::jit_host_binary(n).is_some() => {
+                let (av, ak) = gen_f64_typed(b, &args[0], cx);
+                let af = if ak == NumKind::Int { b.ins().fcvt_from_sint(F64, av) } else { av };
+                let (bv, bk) = gen_f64_typed(b, &args[1], cx);
+                let bf = if bk == NumKind::Int { b.ins().fcvt_from_sint(F64, bv) } else { bv };
+                let host = cx.host;
+                (host.call_binary(cx.module, b, n, af, bf), NumKind::Float)
             }
             // The transcendentals: a host call to the walker's own function (`HostFns`).
             n if crate::jit::jit_host_unary(n).is_some() => {
