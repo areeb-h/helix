@@ -123,6 +123,7 @@ if os.environ.get("PROBE_SYMS") and kernel == "k1_dot":
             # place, for every instruction whose inline chain reaches the allocator.
             sites = collections.Counter()
             for a, lines in chain.items():
+                lines = [l for l in lines if not l.startswith("0x")]
                 if a is None or len(lines) < 2:
                     continue
                 if any(re.search(r"__rust_(alloc|realloc|alloc_zeroed|dealloc)$|^mi_", l) for l in lines[0::2]):
