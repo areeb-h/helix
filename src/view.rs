@@ -717,6 +717,7 @@ fn diff_node(old: &Node, new: &Node, path: &mut Vec<usize>, ops: &mut Vec<Value>
             Node::El { tag: ta, key: ka, attrs: aa, kids: ca },
             Node::El { tag: tb, key: kb, attrs: ab, kids: cb },
         ) if ta == tb && ka == kb => {
+            if aa != ab {
             let set: Vec<Value> = ab
                 .iter()
                 .filter(|(k, v)| aa.iter().find(|(ok, _)| ok == k).map(|(_, ov)| ov) != Some(v))
@@ -731,6 +732,7 @@ fn diff_node(old: &Node, new: &Node, path: &mut Vec<usize>, ops: &mut Vec<Value>
                     ("set", Value::array(set)),
                     ("remove", Value::array(remove)),
                 ]));
+            }
             }
             diff_kids(ca, cb, path, ops);
         }
