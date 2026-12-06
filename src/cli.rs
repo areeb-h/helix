@@ -941,7 +941,7 @@ pub fn run_eval(code: &str) -> ExitCode {
     // because the import was never read.
     if code.lines().any(|l| l.trim_start().starts_with("import ")) {
         return run_on_big_stack(|| match module::load_source(code, "<eval>", &std::env::current_dir().unwrap_or_default()) {
-            Ok(mut loaded) => match run_program(&mut loaded.stmts, &loaded.spans, loaded.multi_module, loaded.std_prefix) {
+            Ok(loaded) => match run_program(loaded.stmts, &loaded.spans, loaded.multi_module, loaded.std_prefix) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(rendered) => {
                     eprint!("{rendered}");

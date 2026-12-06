@@ -25,7 +25,7 @@ pub(crate) fn run_source(code: &str, filename: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut program = match parser::parse(tokens) {
+    let program = match parser::parse(tokens) {
         Ok(p) => p,
         Err(e) => {
             eprint!("{}", e.render(code, filename));
@@ -41,7 +41,7 @@ pub(crate) fn run_source(code: &str, filename: &str) -> ExitCode {
         // it, kept honest rather than left blank.
         key: filename.to_string(),
     }];
-    match run_program(&mut program, &spans, false, None) {
+    match run_program(program, &spans, false, None) {
         Ok(()) => ExitCode::SUCCESS,
         Err(rendered) => {
             eprint!("{}", rendered);
@@ -176,7 +176,10 @@ pub(crate) fn run_entry(
     tape::begin_program(&loaded.spans, argv);
     // Errors render against the spans the loader produced, so a cross-module error
     // points at the dependency's own source and line (not the entry file).
-    let ran = run_program_then(&mut stmts, &loaded.spans, loaded.multi_module, std_prefix, ready);
+    // The entry's text was kept only to answer `--help`, which is answered above; what errors
+    // render against is in the spans.
+    drop(archive_src);
+    let ran = run_program_then(stmts, &loaded.spans, loaded.multi_module, std_prefix, ready);
     if ran.is_ok() && tape::replay_never_started() {
         // Nothing was compared, so nothing may be reported as matching (a corpus would count
         // the session as passing).
@@ -223,7 +226,7 @@ pub(crate) fn strip_mangling(s: &str) -> String {
 /// Type-check and run an already-loaded program. On failure returns the rendered,
 /// caret-annotated error (with namespacing prefixes stripped for multi-file runs).
 pub(crate) fn run_program(
-    program: &mut Vec<ast::Stmt>,
+    program: Vec<ast::Stmt>,
     spans: &[module::Span],
     multi: bool,
     std: Option<crate::stdimage::front::StdPrefix>,
@@ -234,8 +237,13 @@ pub(crate) fn run_program(
 /// [`run_program`], calling `ready` after the checks and the compile, just before the engine
 /// runs the program (see [`run_entry`]). `std`: where the program's first module is
 /// compiled-in std, whose front end was done when Helix was built (src/stdimage/front.rs).
+///
+/// It takes the program, not a borrow: once the compile and the JIT have read it, the tree is
+/// freed before the program runs (ADR 0089). Nothing the engine holds borrows it (a compiled
+/// [`bytecode::Program`] and the JIT's code own what they keep), and errors render against
+/// `spans`, which hold the sources, by line and column.
 pub(crate) fn run_program_then(
-    program: &mut Vec<ast::Stmt>,
+    mut program: Vec<ast::Stmt>,
     spans: &[module::Span],
     multi: bool,
     std: Option<crate::stdimage::front::StdPrefix>,
@@ -248,17 +256,17 @@ pub(crate) fn run_program_then(
     );
     // The inferred receiver types feed the compiler so it can route
     // receiver-polymorphic methods (DataFrame/Tensor column-verbs) correctly.
-    let mut types = types::check_prefixed(program, std).map_err(|e| render_err(e, spans, multi))?;
+    let mut types = types::check_prefixed(&program, std).map_err(|e| render_err(e, spans, multi))?;
     // A pure call with literal arguments is evaluated now, once, and replaced by its value
     // (ADR 0050), and a call is specialized for what its site knows (ADR 0051) — after the
     // checker, so it typed the call the programmer wrote and a type error outranks a raise
     // the fold would report; before the receiver-directed rewrite, which needs the types the
     // fold gives the nodes it makes; before the engines, so all three run the one program
     // the fold produced.
-    fold::fold_program(program, &mut types).map_err(|e| render_err(e, spans, multi))?;
+    fold::fold_program(&mut program, &mut types).map_err(|e| render_err(e, spans, multi))?;
     // The receiver decides where it is known (src/ufcs.rs); every engine below runs
     // the same rewritten program, the JIT included.
-    ufcs::resolve_by_type(program, &types);
+    ufcs::resolve_by_type(&mut program, &types);
 
     // The tree-walker now runs only under `HELIX_NOVM=1` (A/B benchmarking and the
     // engine-agreement oracle). `try` used to force the whole program here — and with
@@ -271,20 +279,20 @@ pub(crate) fn run_program_then(
         // headroom; run it directly rather than nesting another big-stack thread.
         let mut interp = Interp::new();
         ready();
-        return interp.run(program).map_err(|e| render_err(e, spans, multi));
+        return interp.run(&program).map_err(|e| render_err(e, spans, multi));
     }
 
     // The VM is the sole automatic engine: the compiler is *total* for any
     // type-checked program (no `Unsupported` fallback), so there is no silent
     // tree-walker path. The VM recurses on the heap, so it runs on the main thread.
-    match bytecode::compile_with_types(program, Some(types)) {
+    match bytecode::compile_with_types(&program, Some(types)) {
         Ok(prog) => {
             // `HELIX_NOJIT=1` disables native compilation (keeps the VM) for A/B.
             let jit = if crate::launch::var_os("HELIX_NOJIT").is_some() {
                 None
             } else {
                 jit::build(
-                    program,
+                    &program,
                     &prog.reduce_loops,
                     &prog.map_kernels,
                     &prog.filter_kernels,
@@ -293,6 +301,9 @@ pub(crate) fn run_program_then(
                     &prog.scan_loops,
                 )
             };
+            // The tree is the front end's: the engine runs `prog` (and `jit`), so it goes now
+            // rather than when the program ends, and what the app allocates can reuse its memory.
+            drop(program);
             ready();
             vm::run(&prog, jit.as_ref()).map_err(|e| render_err(e, spans, multi))?
         }
