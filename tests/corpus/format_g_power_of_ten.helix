@@ -1,0 +1,15 @@
+# `g` formats with SIGNIFICANT digits and chooses fixed or exponential notation by the exponent
+# of the value ROUNDED to that many digits, as C's `%g` and Python's `g` do. Next to a power of
+# ten the rounding carries into the next decade: 999999.5 at six digits is 1e+06, and 0.000099999
+# at three is 0.0001. The choice used to be made from `log10` of the unrounded value, which got
+# both wrong, and which also depended on the platform's `log10` (ADR 0090 §8).
+print("{999999.5:g}")
+print("{-999999.5:g}")
+print("{0.000099999:.3g}")
+print("{9.9999996:g}")
+print("{1000000.0:g}")
+print("{100000.0:g}")
+print("{0.0001:g}")
+print("{0.00001:g}")
+print("{99.95:.3g}")
+print("{10000000000000000.0:.16g}")

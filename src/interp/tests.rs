@@ -1581,6 +1581,31 @@
         assert_eq!(s("v = 0.0\n\"{v:.3g}\""), "0");
     }
 
+    /// `g` chooses fixed or exponential notation by the exponent of the value ROUNDED to its
+    /// precision, as C's `%g` and Python's `g` do. It took `log10(|x|).floor()` of the value
+    /// before rounding, so next to a power of ten it chose wrong (`999999.5` printed `1000000`
+    /// where `%g` prints `1e+06`), and it depended on the platform's `log10` (ADR 0090 §8).
+    /// Every expected string here is Python's `format(x, ".Pg")`.
+    #[test]
+    fn format_spec_g_rounds_before_it_chooses_the_notation() {
+        fn s(src: &str) -> String {
+            match last(src).unwrap() {
+                Value::Str(rc) => (*rc).clone(),
+                other => panic!("expected a string, got {:?}", other),
+            }
+        }
+        assert_eq!(s("x = 999999.5\n\"{x:g}\""), "1e+06");
+        assert_eq!(s("x = 0.000099999\n\"{x:.3g}\""), "0.0001");
+        assert_eq!(s("x = 9.9999996\n\"{x:g}\""), "10");
+        assert_eq!(s("x = 1000000.0\n\"{x:g}\""), "1e+06");
+        assert_eq!(s("x = 100000.0\n\"{x:g}\""), "100000");
+        assert_eq!(s("x = 0.0001\n\"{x:g}\""), "0.0001");
+        assert_eq!(s("x = 0.00001\n\"{x:g}\""), "1e-05");
+        assert_eq!(s("x = 99.95\n\"{x:.3g}\""), "100");
+        assert_eq!(s("x = 10000000000000000.0\n\"{x:.16g}\""), "1e+16");
+        assert_eq!(s("x = -999999.5\n\"{x:g}\""), "-1e+06");
+    }
+
     #[test]
     fn first_class_lambda_value() {
         assert!(matches!(last("double = x => x + x\ndouble(21)").unwrap(), Value::Int(42)));

@@ -200,17 +200,18 @@ impl FormatSpec {
                 if x == 0.0 || !x.is_finite() {
                     return Ok(format!("{x}"));
                 }
-                let exp = x.abs().log10().floor() as i32;
+                // The exponent is the one the value has once ROUNDED to `p` significant digits,
+                // read off `core`'s exact `{:e}` rendering: next to a power of ten the rounding
+                // carries (999999.5 at six digits is 1.00000e6), which `log10(|x|).floor()` of
+                // the unrounded value missed, and `log10` is the platform's libm (ADR 0090 §8).
+                let mant = format!("{:.*e}", p - 1, x);
+                let (m, exp) = match mant.split_once('e') {
+                    Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
+                    None => (mant.as_str(), 0),
+                };
                 let s = if exp < -4 || exp >= p as i32 {
-                    let mant = format!("{:.*e}", p - 1, x);
                     // Rust renders `1.5e2`; C renders `1.5e+02`.
-                    match mant.split_once('e') {
-                        Some((m, e)) => {
-                            let ev: i32 = e.parse().unwrap_or(0);
-                            format!("{}e{}{:02}", trim_g(m), if ev < 0 { '-' } else { '+' }, ev.abs())
-                        }
-                        None => mant,
-                    }
+                    format!("{}e{}{:02}", trim_g(m), if exp < 0 { '-' } else { '+' }, exp.abs())
                 } else {
                     let decimals = (p as i32 - 1 - exp).max(0) as usize;
                     trim_g(&format!("{:.*}", decimals, x))
