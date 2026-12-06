@@ -491,6 +491,31 @@ pub struct Jit<'p> {
     engine: codegen::Engine<'p>,
     #[cfg(not(feature = "jit"))]
     _program: std::marker::PhantomData<&'p ()>,
+    /// The VM's view of the functions, by index: made at the first `exec` and shared by
+    /// every later one ([`Jit::fn_cells`]).
+    fn_cells: std::cell::OnceCell<FnCells>,
+}
+
+/// A capture-taking tail loop as the VM calls it: its entry point, the global slots of the
+/// globals it takes after its parameters, and its real arity.
+pub type CapCall = (*const u8, Vec<usize>, usize);
+
+/// What the VM's `CallFn` reads for function `idx`: its entry (a cold one warms, ADR 0090),
+/// and its capture-taking tail loop once it has one. Made once per program rather than once
+/// per `exec`, so an event looks up no names, and a function's heat carries from one event
+/// to the next.
+pub struct FnCells {
+    pub fns: Box<[std::cell::Cell<Option<NativeFn>>]>,
+    pub caps: Box<[std::cell::OnceCell<CapCall>]>,
+}
+
+impl FnCells {
+    /// `cap` with its capture names resolved to global slots: none where a name is not a
+    /// global, which disables the specialization rather than guessing at it.
+    pub fn resolve((ptr, caps, arity): CapLoop, global_names: &[String]) -> Option<CapCall> {
+        let slots: Option<Vec<usize>> = caps.iter().map(|c| global_names.iter().position(|g| g == c)).collect();
+        Some((ptr, slots?, arity))
+    }
 }
 
 /// What the VM reads: entry points by site and by function.
@@ -536,7 +561,26 @@ impl<'p> Jit<'p> {
             last_n: std::cell::Cell::new(0),
             tuning,
             engine,
+            fn_cells: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The functions' entries by index for a program whose functions are `func_names` and
+    /// globals `global_names`, made the first time it is asked for.
+    pub fn fn_cells(&self, func_names: &[String], global_names: &[String]) -> &FnCells {
+        self.fn_cells.get_or_init(|| FnCells {
+            fns: func_names.iter().map(|n| std::cell::Cell::new(self.lookup(n))).collect(),
+            caps: func_names
+                .iter()
+                .map(|n| {
+                    let cell = std::cell::OnceCell::new();
+                    if let Some(c) = self.capture_loop(n).and_then(|c| FnCells::resolve(c, global_names)) {
+                        let _ = cell.set(c);
+                    }
+                    cell
+                })
+                .collect(),
+        })
     }
 
     /// Whether site `i` of `family` runs native code for an execution over `n` elements. The
