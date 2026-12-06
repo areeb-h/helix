@@ -2451,6 +2451,91 @@ pub fn run(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<(), Helix
 
 /// The execution core. Returns the final operand stack so tests can inspect the
 /// last computed value; [`run`] discards it.
+// THE NATIVE CALLS' ARGUMENTS ARE BUILT OUT OF THE DISPATCH LOOP. Each needs a vector, so each
+// inlines the allocator's code, and the loop's registers are allocated around everything in it
+// (ADR 0091): with these inside, a change to what an allocation compiles to (helix::Allocator,
+// src/alloc.rs) moved the loop's every op. Out here they cost one call per native call, which
+// is dwarfed by the native call itself.
+
+/// A native call to an all-`Int` specialization.
+///
+/// # Safety
+/// `ptr` is a finalized `extern "C" fn(i64 x tail.len()) -> i64`, and every value in `tail` is
+/// `Int`.
+#[inline(never)]
+unsafe fn native_i64(ptr: *const u8, tail: &[Value]) -> i64 {
+    let iargs: Vec<i64> = tail.iter().map(|v| if let Value::Int(n) = v { *n } else { 0 }).collect();
+    // SAFETY: the caller's contract: `ptr` takes exactly `iargs.len() == tail.len()` `i64`s.
+    unsafe { crate::jit::call_i64(ptr, &iargs) }
+}
+
+/// A native call to an all-`Float` specialization.
+///
+/// # Safety
+/// `ptr` is a finalized `extern "C" fn(f64 x tail.len()) -> f64`, and every value in `tail` is
+/// `Float`.
+#[inline(never)]
+unsafe fn native_f64(ptr: *const u8, tail: &[Value]) -> f64 {
+    let fargs: Vec<f64> = tail.iter().map(|v| v.as_f64().unwrap()).collect();
+    // SAFETY: the caller's contract: `ptr` takes exactly `fargs.len() == tail.len()` `f64`s.
+    unsafe { crate::jit::call_f64(ptr, &fargs) }
+}
+
+/// A native call to a mixed-parameter specialization; `None` when the native code bailed (an
+/// unordered float compare), so the bytecode call re-runs and raises the interpreter's error.
+///
+/// # Safety
+/// `m` is the specialization `NativeFn::mixed_for` chose for `tail`: every argument's runtime
+/// type matches `m.float_mask`, and `tail.len()` is its arity.
+#[inline(never)]
+unsafe fn native_mixed(m: crate::jit::MixedFn, tail: &[Value]) -> Option<Value> {
+    let mut iargs: Vec<i64> = tail
+        .iter()
+        .map(|v| match v {
+            Value::Int(n) => *n,
+            Value::Float(x) => x.to_bits() as i64,
+            _ => unreachable!("pattern checked by mixed_for"),
+        })
+        .collect();
+    let mut poison: i8 = 0;
+    iargs.push(&raw mut poison as i64);
+    // SAFETY: `m.ptr` is the mixed specialization: `arity` `i64` slots (each argument's runtime
+    // type matched `float_mask`, Floats passed as bits) plus the trailing `*mut i8` poison slot
+    // (`MixedFn`), so `iargs` has `arity + 1` entries; the last is the address of the local
+    // `poison`, live and writable for the whole call.
+    let r = unsafe { crate::jit::call_i64(m.ptr, &iargs) };
+    (poison == 0).then(|| if m.ret_float { Value::Float(f64::from_bits(r as u64)) } else { Value::Int(r) })
+}
+
+/// A native call to a tail loop that reads globals; `None` (and no call) when a captured
+/// global is not an `Int` right now, so the VM runs it.
+///
+/// # Safety
+/// `ptr` is the capture-taking tail loop: `tail.len()` `i64` parameters, then one per entry of
+/// `slots` in that order; every value in `tail` is `Int`.
+#[inline(never)]
+unsafe fn native_captured(ptr: *const u8, tail: &[Value], slots: &[usize], globals: &[Value]) -> Option<i64> {
+    let mut iargs: Vec<i64> = Vec::with_capacity(tail.len() + slots.len());
+    for v in tail {
+        if let Value::Int(n) = v {
+            iargs.push(*n);
+        }
+    }
+    for s in slots {
+        let Some(Value::Int(n)) = globals.get(*s) else { return None };
+        iargs.push(*n);
+    }
+    // SAFETY: the caller's contract, and `iargs` holds the `tail.len()` Int arguments then one
+    // Int per slot in `slots`' order (a non-Int global returned above, before any call).
+    Some(unsafe { crate::jit::call_i64(ptr, &iargs) })
+}
+
+/// A memoized frame's key, boxed out of the dispatch loop (see `native_i64`).
+#[inline(never)]
+fn boxed_key(key: MemoKey) -> Box<MemoKey> {
+    Box::new(key)
+}
+
 fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, HelixError> {
     // Resolve each user function index to its native entry points once (if
     // JIT'd), so the hot `CallFn` path is a single array lookup.
@@ -2613,7 +2698,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         func: idx,
                         ip: 0,
                         base,
-                        memo_key: Some(Box::new(key)),
+                        memo_key: Some(boxed_key(key)),
                         upvalues: no_upvalues.clone(),
                     });
                     continue 'frame;
@@ -2639,25 +2724,21 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                     let all_int = tail.iter().all(|v| matches!(v, Value::Int(_)));
                     let all_float = tail.iter().all(|v| matches!(v, Value::Float(_)));
                     if all_int && let Some(ptr) = nf.i64_ptr {
-                        let iargs: Vec<i64> = tail
-                            .iter()
-                            .map(|v| if let Value::Int(n) = v { *n } else { 0 })
-                            .collect();
-                        stack.truncate(start);
                         // SAFETY: `ptr` is `nf.i64_ptr`, this function's finalized `extern "C"
                         // fn(i64 x arity) -> i64` specialization (from the `Jit` that `jit` borrows
-                        // for the whole run, so the code stays mapped), and `iargs` holds exactly
-                        // `nargs == nf.arity` values, checked above.
-                        let r = unsafe { crate::jit::call_i64(ptr, &iargs) };
+                        // for the whole run, so the code stays mapped), `tail` holds exactly
+                        // `nargs == nf.arity` values, checked above, and every one is `Int`.
+                        let r = unsafe { native_i64(ptr, tail) };
+                        stack.truncate(start);
                         stack.push(Value::Int(r));
                         continue 'ops;
                     }
                     if all_float && let Some(ptr) = nf.f64_ptr {
-                        let fargs: Vec<f64> = tail.iter().map(|v| v.as_f64().unwrap()).collect();
-                        stack.truncate(start);
                         // SAFETY: `ptr` is `nf.f64_ptr`, the `extern "C" fn(f64 x arity) -> f64`
-                        // specialization, and `fargs` holds exactly `nargs == nf.arity` values.
-                        let r = unsafe { crate::jit::call_f64(ptr, &fargs) };
+                        // specialization, `tail` holds exactly `nargs == nf.arity` values, and every
+                        // one is `Float`.
+                        let r = unsafe { native_f64(ptr, tail) };
+                        stack.truncate(start);
                         stack.push(Value::Float(r));
                         continue 'ops;
                     }
@@ -2673,29 +2754,12 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                     // bytecode call below re-runs and raises the interpreter's exact
                     // "cannot compare these values (NaN?)" error.
                     if let Some(m) = nf.mixed_for(tail) {
-                        let mut iargs: Vec<i64> = tail
-                            .iter()
-                            .map(|v| match v {
-                                Value::Int(n) => *n,
-                                Value::Float(x) => x.to_bits() as i64,
-                                _ => unreachable!("pattern checked above"),
-                            })
-                            .collect();
-                        let mut poison: i8 = 0;
-                        iargs.push(&raw mut poison as i64);
-                        // SAFETY: `m.ptr` is the mixed specialization: `arity` `i64` slots (each
-                        // argument's runtime type matched `float_mask` above, Floats passed as
-                        // bits) plus the trailing `*mut i8` poison slot (`MixedFn`), so `iargs` has
-                        // `arity + 1` entries; the last is the address of the local `poison`, live
-                        // and writable for the whole call.
-                        let r = unsafe { crate::jit::call_i64(m.ptr, &iargs) };
-                        if poison == 0 {
+                        // SAFETY: `m` is the mixed specialization `mixed_for` chose for `tail`:
+                        // each argument's runtime type matched its `float_mask`, and `tail` holds
+                        // exactly `nargs == nf.arity` values.
+                        if let Some(v) = unsafe { native_mixed(m, tail) } {
                             stack.truncate(start);
-                            stack.push(if m.ret_float {
-                                Value::Float(f64::from_bits(r as u64))
-                            } else {
-                                Value::Int(r)
-                            });
+                            stack.push(v);
                             continue 'ops;
                         }
                     }
@@ -2713,28 +2777,12 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 {
                     let tail = &stack[start..];
                     if tail.iter().all(|v| matches!(v, Value::Int(_))) {
-                        let mut iargs: Vec<i64> = Vec::with_capacity(nargs + slots.len());
-                        for v in tail {
-                            if let Value::Int(n) = v {
-                                iargs.push(*n);
-                            }
-                        }
-                        let all_int_caps = slots.iter().all(|s| {
-                            if let Some(Value::Int(n)) = globals.get(*s) {
-                                iargs.push(*n);
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                        if all_int_caps {
+                        // SAFETY: `ptr` is the capture-taking tail loop for this function,
+                        // compiled with its `arity` params followed by one `i64` per captured
+                        // global in `capture_loop`'s order, `slots` in that order; `tail` holds
+                        // the `nargs == arity` arguments, every one `Int`.
+                        if let Some(r) = unsafe { native_captured(*ptr, tail, slots, &globals) } {
                             stack.truncate(start);
-                            // SAFETY: `ptr` is the capture-taking tail loop for this function,
-                            // compiled with its `arity` params followed by one `i64` per captured
-                            // global in `capture_loop`'s order; `iargs` holds the `nargs == arity`
-                            // Int arguments then one Int per slot in that same order (any non-Int
-                            // global set `all_int_caps` false and skipped the call).
-                            let r = unsafe { crate::jit::call_i64(*ptr, &iargs) };
                             stack.push(Value::Int(r));
                             continue 'ops;
                         }
