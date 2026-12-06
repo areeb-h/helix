@@ -461,19 +461,6 @@ fn float_scalar_caps(cap_vals: &[Value]) -> Option<Vec<i64>> {
         .collect()
 }
 
-/// A capture-taking tail loop's entry for the VM: its entry point, the global slots of the
-/// globals it takes after its parameters, and its real arity.
-type CapEntry = (*const u8, Vec<usize>, usize);
-
-/// A capture-taking tail loop's VM entry, with its capture names resolved to global slots
-/// — or `None` when a name is not a global, which disables the specialization rather than
-/// guessing at it.
-fn cap_entry(program: &Program, (ptr, caps, arity): crate::jit::CapLoop) -> Option<CapEntry> {
-    let slots: Option<Vec<usize>> =
-        caps.iter().map(|c| program.global_names.iter().position(|g| g == c)).collect();
-    Some((ptr, slots?, arity))
-}
-
 /// Run a capture-taking tail loop on `args`, if it can take them. Every argument must be
 /// `Int` (same rule as the i64 path) AND every captured global must be `Int` right now — a
 /// global that is missing, a Float, or not yet initialized declines to the VM, which handles
@@ -481,7 +468,7 @@ fn cap_entry(program: &Program, (ptr, caps, arity): crate::jit::CapLoop) -> Opti
 /// runs during the native call, so a capture is loop-invariant for the whole loop. Out of
 /// line: it runs once per loop.
 #[inline(never)]
-fn cap_call((ptr, slots, arity): &CapEntry, args: &[Value], globals: &[Value]) -> Option<i64> {
+fn cap_call((ptr, slots, arity): &crate::jit::CapCall, args: &[Value], globals: &[Value]) -> Option<i64> {
     if args.len() != *arity {
         return None;
     }
@@ -498,26 +485,27 @@ fn cap_call((ptr, slots, arity): &CapEntry, args: &[Value], globals: &[Value]) -
 }
 
 /// One call of a function the lazy JIT has not settled (ADR 0090): [`crate::jit::Jit::warm`]
-/// counts it in the function's cold entry in `fns`, and compiles at the K-th call. Once the
-/// function is settled, its entries replace the cold one, and a capture-taking tail loop
-/// goes into `caps`. The answer is the entry this call takes: a cold one has no entry
-/// point, and the call runs on the VM. Out of line, so the VM's call path holds one test and
-/// one call for it.
+/// counts it in the function's cold entry, and compiles at the K-th call. Once the function
+/// is settled, its entries replace the cold one, and a capture-taking tail loop goes into
+/// `cells.caps`. The answer is the entry this call takes: a cold one has no entry point, and
+/// the call runs on the VM. Out of line, so the VM's call path holds one test and one call
+/// for it.
 #[cold]
 #[inline(never)]
 fn warm_fn(
     jit: Option<&crate::jit::Jit>,
     program: &Program,
     idx: usize,
-    fns: &mut [Option<crate::jit::NativeFn>],
-    caps: &mut [Option<CapEntry>],
+    cells: &crate::jit::FnCells,
 ) -> crate::jit::NativeFn {
-    let Some(mut nf) = fns[idx] else { return crate::jit::NativeFn::none(0) };
+    let Some(mut nf) = cells.fns[idx].get() else { return crate::jit::NativeFn::none(0) };
     let Some(j) = jit else { return nf };
-    if let Some(cap) = j.warm(&program.func_names[idx], &mut nf) {
-        caps[idx] = cap_entry(program, cap);
+    if let Some(cap) = j.warm(&program.func_names[idx], &mut nf)
+        && let Some(c) = crate::jit::FnCells::resolve(cap, &program.global_names)
+    {
+        let _ = cells.caps[idx].set(c);
     }
-    fns[idx] = if nf.heat == 0 && nf.is_empty() { None } else { Some(nf) };
+    cells.fns[idx].set(if nf.heat == 0 && nf.is_empty() { None } else { Some(nf) });
     nf
 }
 
@@ -891,16 +879,11 @@ pub fn run(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<(), Helix
 /// The execution core. Returns the final operand stack so tests can inspect the
 /// last computed value; [`run`] discards it.
 fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, HelixError> {
-    // Resolve each user function index to its native entry points once (if
-    // JIT'd), so the hot `CallFn` path is a single array lookup.
-    // The lazy JIT (ADR 0090) settles a function while the program runs: a cold entry warms.
-    let mut jit_for_idx: Vec<Option<crate::jit::NativeFn>> =
-        program.func_names.iter().map(|n| jit.and_then(|j| j.lookup(n))).collect();
-    // Tail loops compiled with the globals they read as trailing parameters. The capture
-    // NAMES are resolved to global slots once, here, so the hot path is an index — and a
-    // name that is not a global disables the specialization rather than guessing at it.
-    let mut cap_for_idx: Vec<Option<CapEntry>> =
-        program.func_names.iter().map(|n| jit.and_then(|j| cap_entry(program, j.capture_loop(n)?))).collect();
+    // Each user function's native entry points and capture-taking tail loop (the globals it
+    // reads as trailing parameters, resolved to global slots), by index, so the hot
+    // `CallFn` path is an array lookup. Resolved once per program, not per `exec`; the lazy
+    // JIT (ADR 0090) settles a function while the program runs, and a cold entry warms.
+    let fn_cells = jit.map(|j| j.fn_cells(&program.func_names, &program.global_names));
     // A throwaway interpreter purely as the host for builtin dispatch (`print`,
     // math fns, `read_csv`, …) — builtins are pure functions of their args.
     let mut host = Interp::new();
@@ -1041,11 +1024,12 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 // result). Otherwise all-numeric + an f64 version → native f64
                 // (Float result; the float-only or mixed/float case). All of the
                 // function's internal recursion then stays native.
-                if let Some(mut nf) = jit_for_idx[idx]
+                if let Some(cells) = fn_cells
+                    && let Some(mut nf) = cells.fns[idx].get()
                     && nargs == nf.arity as usize
                 {
                     if nf.heat != 0 {
-                        nf = warm_fn(jit, program, idx, &mut jit_for_idx, &mut cap_for_idx);
+                        nf = warm_fn(jit, program, idx, cells);
                     }
                     let tail = &stack[start..];
                     // The f64 specialization always returns Float, so it is only
@@ -1128,7 +1112,8 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 // handles it correctly as always. Reading the globals HERE is what makes
                 // this sound: nothing else runs during the native call, so a capture is
                 // loop-invariant for the whole loop.
-                if let Some(cap) = &cap_for_idx[idx]
+                if let Some(cells) = fn_cells
+                    && let Some(cap) = cells.caps[idx].get()
                     && let Some(r) = cap_call(cap, &stack[start..], &globals)
                 {
                     stack.truncate(start);
@@ -1584,11 +1569,12 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 // always leaves the caller frame.) Like the frame-reuse path below, the
                 // dead frame's `memo_key` obligation is dropped — memoization is a
                 // pure-function cache, unobservable in values.
-                if let Some(mut nf) = jit_for_idx[idx]
+                if let Some(cells) = fn_cells
+                    && let Some(mut nf) = cells.fns[idx].get()
                     && nargs == nf.arity as usize
                 {
                     if nf.heat != 0 {
-                        nf = warm_fn(jit, program, idx, &mut jit_for_idx, &mut cap_for_idx);
+                        nf = warm_fn(jit, program, idx, cells);
                     }
                     let start = stack.len() - nargs;
                     let tail = &stack[start..];
