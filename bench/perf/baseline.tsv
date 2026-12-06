@@ -2,45 +2,45 @@
 # metric, value, noise (run-to-run spread, %), fail (%: 3x the group's noise, at least 0.05),
 # check (hash of the frames or the output), why. A number may go up only with a `why` of kind
 # `fix:` (a correctness or security fix); down with `faster:`; a new one is `new:`.
-aarch64/events/gallery/tab:about	30224954	0.0002	0.050	28329af5e4156b81	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/events/gallery/tab:account	30162012	0.0004	0.050	28329af5e4156b81	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/events/gallery/tab:preferences	30311490	0.0000	0.050	28329af5e4156b81	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/events/stopwatch/lap	434438	0.0000	0.050	c987ad9a8cc4515b	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/events/stopwatch/reset	377802	0.0000	0.050	c987ad9a8cc4515b	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/events/stopwatch/start	403924	0.0000	0.050	c987ad9a8cc4515b	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/events/stopwatch/stop	441418	0.0104	0.050	c987ad9a8cc4515b	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/idle/clock/round	311190	0.0029	0.050	rounds:ok	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+aarch64/events/gallery/tab:about	28313137	0.0002	0.050	28329af5e4156b81	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+aarch64/events/gallery/tab:account	28313578	0.0004	0.050	28329af5e4156b81	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+aarch64/events/gallery/tab:preferences	28401969	0.0000	0.050	28329af5e4156b81	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+aarch64/events/stopwatch/lap	421198	0.0000	0.050	c987ad9a8cc4515b	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+aarch64/events/stopwatch/reset	366405	0.0000	0.050	c987ad9a8cc4515b	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+aarch64/events/stopwatch/start	392285	0.0000	0.050	c987ad9a8cc4515b	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+aarch64/events/stopwatch/stop	428400	0.0104	0.050	c987ad9a8cc4515b	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+aarch64/idle/clock/round	309117	0.0029	0.050	rounds:ok	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
 aarch64/idle/stopwatch/wakeups	0	0.0000	0.000	exact	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/startup/clock	125985475	0.0163	0.050	4b2ca6d001d9aa61	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/startup/gallery	398278147.5	0.0095	0.050	c017b5d5bc7ca6e6	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/startup/stopwatch	130907034.5	0.0109	0.050	bf126aa8f0a71e54	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-aarch64/stop/gallery	8800102.5	0.0014	0.067	exit:stopped	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+aarch64/startup/clock	103453622.5	0.0163	0.050	4b2ca6d001d9aa61	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+aarch64/startup/gallery	366669505	0.0095	0.050	c017b5d5bc7ca6e6	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+aarch64/startup/stopwatch	108144608.5	0.0109	0.050	bf126aa8f0a71e54	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+aarch64/stop/gallery	8784740.5	0.0014	0.067	exit:stopped	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
 aarch64/stop/stopwatch	2877132	0.0223	0.067	exit:stopped	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-check/files/check	59743264	0.0142	0.063	1939083d32825f7c	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-check/files/compile	44764692	0.0118	0.063	1939083d32825f7c	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-check/files/fold	73427846.5	0.0209	0.063	1939083d32825f7c	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-check/gallery/check	73842828	0.0092	0.095	77bf85714692d7c0	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-check/gallery/compile	40129546	0.0316	0.095	77bf85714692d7c0	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-check/gallery/fold	102669027.5	0.0251	0.095	77bf85714692d7c0	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-check/starter/check	37505589	0.0170	0.440	cdb1242bdad34a20	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-check/starter/compile	45332628	0.1468	0.440	cdb1242bdad34a20	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-check/starter/fold	82644306.5	0.1105	0.440	cdb1242bdad34a20	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-check/stopwatch/check	26554883	0.0140	0.073	4723c1d27abf98a9	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-check/stopwatch/compile	30005384	0.0216	0.073	4723c1d27abf98a9	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-check/stopwatch/fold	57677578	0.0242	0.073	4723c1d27abf98a9	new: the front end (check, fold, compile) of four apps, the median of 6 runs on 2 runners
-events/gallery/tab:about	30829252	0.0198	0.059	f038532e67273f22	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-events/gallery/tab:account	30769306.5	0.0086	0.059	f038532e67273f22	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-events/gallery/tab:preferences	30921068.5	0.0056	0.059	f038532e67273f22	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-events/stopwatch/lap	459615	0.0620	0.186	c987ad9a8cc4515b	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-events/stopwatch/reset	404607.5	0.0435	0.186	c987ad9a8cc4515b	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-events/stopwatch/start	427875.5	0.0374	0.186	c987ad9a8cc4515b	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-events/stopwatch/stop	465394.5	0.0507	0.186	c987ad9a8cc4515b	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-idle/clock/round	334707.5	0.0451	0.135	rounds:ok	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+check/files/check	41774662.5	0.0142	0.063	1939083d32825f7c	faster: std's check read from its compiled-in image (ADR 0089), CI run 47572348540, median of 4
+check/files/compile	41195887	0.0118	0.063	1939083d32825f7c	faster: the fold and the compile hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+check/files/fold	68311686.5	0.0209	0.063	1939083d32825f7c	faster: the fold and the compile hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+check/gallery/check	56103376	0.0092	0.095	77bf85714692d7c0	faster: std's check read from its compiled-in image (ADR 0089), CI run 47572348540, median of 4
+check/gallery/compile	36696879	0.0316	0.095	77bf85714692d7c0	faster: the fold and the compile hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+check/gallery/fold	93702661.5	0.0251	0.095	77bf85714692d7c0	faster: the fold and the compile hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+check/starter/check	19913920.5	0.0170	0.440	cdb1242bdad34a20	faster: std's check read from its compiled-in image (ADR 0089), CI run 47572348540, median of 4
+check/starter/compile	41009778.5	0.1468	0.440	cdb1242bdad34a20	faster: the fold and the compile hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+check/starter/fold	75045959.5	0.1105	0.440	cdb1242bdad34a20	faster: the fold and the compile hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+check/stopwatch/check	9429518	0.0140	0.073	4723c1d27abf98a9	faster: std's check read from its compiled-in image (ADR 0089), CI run 47572348540, median of 4
+check/stopwatch/compile	27221228	0.0216	0.073	4723c1d27abf98a9	faster: the fold and the compile hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+check/stopwatch/fold	53569937.5	0.0242	0.073	4723c1d27abf98a9	faster: the fold and the compile hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+events/gallery/tab:about	29075837	0.0198	0.059	f038532e67273f22	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+events/gallery/tab:account	29062052.5	0.0086	0.059	f038532e67273f22	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+events/gallery/tab:preferences	29156503.5	0.0056	0.059	f038532e67273f22	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+events/stopwatch/lap	448012	0.0620	0.186	c987ad9a8cc4515b	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+events/stopwatch/reset	393249	0.0435	0.186	c987ad9a8cc4515b	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+events/stopwatch/start	417109	0.0374	0.186	c987ad9a8cc4515b	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+events/stopwatch/stop	453606	0.0507	0.186	c987ad9a8cc4515b	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+idle/clock/round	333264	0.0451	0.135	rounds:ok	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
 idle/stopwatch/wakeups	0	0.0000	0.000	exact	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k1_dot/jit	17624187	0.0609	0.508	5412f50c315c8844	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k1_dot/vm	354683326	0.0016	0.265	5412f50c315c8844	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k1_dot/walker	713935848.5	0.0004	0.123	5412f50c315c8844	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-kernel/k2_mandelbrot/jit	7580717	0.0611	0.508	982cad69b50475fd	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+kernel/k2_mandelbrot/jit	7448910.5	0.0611	0.508	982cad69b50475fd	faster: the fold, the compile and the JIT's analyses hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
 kernel/k2_mandelbrot/vm	256424201.5	0.0032	0.265	982cad69b50475fd	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k2_mandelbrot/walker	990271371.5	0.0033	0.123	982cad69b50475fd	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k3_basel/jit	4645262.5	0.1693	0.508	7d9e3c2a60cc311e	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
@@ -49,7 +49,7 @@ kernel/k3_basel/walker	337512807	0.0021	0.123	7d9e3c2a60cc311e	new: the gate's f
 kernel/k4_allpairs/jit	6896386	0.0690	0.508	a3bd8c1ae9bf0a43	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k4_allpairs/vm	67807381	0.0139	0.265	a3bd8c1ae9bf0a43	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k4_allpairs/walker	150732614.5	0.0068	0.123	a3bd8c1ae9bf0a43	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-kernel/k5_montecarlo/jit	13118648	0.0436	0.508	e8e35aab5c6c0f35	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+kernel/k5_montecarlo/jit	13027395	0.0436	0.508	e8e35aab5c6c0f35	faster: the fold, the compile and the JIT's analyses hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
 kernel/k5_montecarlo/vm	976943447.5	0.0006	0.265	e8e35aab5c6c0f35	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k5_montecarlo/walker	3246419932.5	0.0024	0.123	e8e35aab5c6c0f35	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k6_sieve/jit	21232487.5	0.0069	0.508	7943af8bac83d281	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
@@ -58,34 +58,34 @@ kernel/k6_sieve/walker	21211125.5	0.0191	0.123	7943af8bac83d281	new: the gate's 
 kernel/k7_wordcount/jit	125350972	0.0230	0.508	25d4f2a86deb5e25	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k7_wordcount/vm	151151094.5	0.0091	0.265	25d4f2a86deb5e25	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k7_wordcount/walker	220211693	0.0074	0.123	25d4f2a86deb5e25	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-kernel/k8_matmul/jit	5423570	0.1196	0.508	f13a679b62ecefbb	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-kernel/k8_matmul/vm	7787032	0.0882	0.265	f13a679b62ecefbb	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-kernel/k8_matmul/walker	10741891	0.0409	0.123	f13a679b62ecefbb	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-kernel/k9_matmul_naive/jit	8186146	0.1204	0.508	211476e2d2e147a9	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+kernel/k8_matmul/jit	5365308	0.1196	0.508	f13a679b62ecefbb	faster: the fold, the compile and the JIT's analyses hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+kernel/k8_matmul/vm	7748437	0.0882	0.265	f13a679b62ecefbb	faster: the fold, the compile and the JIT's analyses hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+kernel/k8_matmul/walker	10720163	0.0409	0.123	f13a679b62ecefbb	faster: the fold, the compile and the JIT's analyses hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+kernel/k9_matmul_naive/jit	8100857.5	0.1204	0.508	211476e2d2e147a9	faster: the fold, the compile and the JIT's analyses hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
 kernel/k9_matmul_naive/vm	27881327	0.0286	0.265	211476e2d2e147a9	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 kernel/k9_matmul_naive/walker	69798541	0.0073	0.123	211476e2d2e147a9	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-memory/gallery/event-blocks	57638.6	0.0000	0.094	38f1cdd47d322cf2	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-memory/gallery/event-bytes	2553425	0.0000	0.094	38f1cdd47d322cf2	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+memory/gallery/event-blocks	56123.6	0.0000	0.094	38f1cdd47d322cf2	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+memory/gallery/event-bytes	2471105	0.0000	0.094	38f1cdd47d322cf2	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
 memory/gallery/events-peak	12023425	0.0314	0.094	38f1cdd47d322cf2	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-memory/gallery/start-blocks	947462	0.0000	0.094	38f1cdd47d322cf2	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-memory/gallery/start-bytes	76452707	0.0000	0.094	38f1cdd47d322cf2	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+memory/gallery/start-blocks	879396	0.0000	0.094	38f1cdd47d322cf2	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+memory/gallery/start-bytes	71545013	0.0000	0.094	38f1cdd47d322cf2	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
 memory/gallery/start-peak	11634837	0.0000	0.094	38f1cdd47d322cf2	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-memory/stopwatch/event-blocks	546.6	0.0000	0.094	78b35df188222cc6	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-memory/stopwatch/event-bytes	28168	0.0036	0.094	78b35df188222cc6	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+memory/stopwatch/event-blocks	536.6	0.0000	0.094	78b35df188222cc6	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
+memory/stopwatch/event-bytes	27627.5	0.0036	0.094	78b35df188222cc6	faster: a view node's props read in one pass (ADR 0087 P), CI run 47572348540, median of 4
 memory/stopwatch/events-peak	7695911	0.0000	0.094	78b35df188222cc6	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-memory/stopwatch/start-blocks	362560	0.0003	0.094	78b35df188222cc6	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-memory/stopwatch/start-bytes	35914107	0.0003	0.094	78b35df188222cc6	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+memory/stopwatch/start-blocks	300085.5	0.0003	0.094	78b35df188222cc6	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+memory/stopwatch/start-bytes	31414773	0.0003	0.094	78b35df188222cc6	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
 memory/stopwatch/start-peak	7695546	0.0000	0.094	78b35df188222cc6	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 parallel/k1_dot/jit	125000621.5	0.1159	0.348	5e68719e70a0f994	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 parallel/k4_allpairs/jit	46380038.5	0.0733	0.348	4f2e585f5acc0eea	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-startup/clock	136946705.5	0.0129	0.050	4b2ca6d001d9aa61	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-startup/gallery	412374383	0.0066	0.050	c017b5d5bc7ca6e6	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-startup/stopwatch	141931675	0.0088	0.050	bf126aa8f0a71e54	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-stop/gallery	7810309	0.0074	0.050	exit:stopped	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-stop/stopwatch	2636952.5	0.0069	0.050	exit:stopped	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/app/jit	345606939	0.0046	0.173	56c1c1443a258eae	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/app/vm	329705995.5	0.0090	0.136	56c1c1443a258eae	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/app/walker	358387891	0.0042	0.620	56c1c1443a258eae	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+startup/clock	113199479.5	0.0129	0.050	4b2ca6d001d9aa61	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+startup/gallery	378860905.5	0.0066	0.050	c017b5d5bc7ca6e6	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+startup/stopwatch	117969762	0.0088	0.050	bf126aa8f0a71e54	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+stop/gallery	7791481.5	0.0074	0.050	exit:stopped	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+stop/stopwatch	2628253	0.0069	0.050	exit:stopped	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+vm/app/jit	299314308.5	0.0046	0.173	56c1c1443a258eae	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+vm/app/vm	285409801.5	0.0090	0.136	56c1c1443a258eae	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+vm/app/walker	315306344.5	0.0042	0.620	56c1c1443a258eae	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
 vm/calls/jit	636973679.5	0.0005	0.173	06b946fd44cc97b2	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 vm/calls/vm	636685608.5	0.0004	0.136	06b946fd44cc97b2	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 vm/calls/walker	1695812166	0.0274	0.620	06b946fd44cc97b2	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
@@ -95,14 +95,14 @@ vm/closures/walker	1343778614.5	0.0287	0.620	d3c7fd19ab88a6e2	new: the gate's fi
 vm/dicts/jit	446509051.5	0.0020	0.173	8b51c7371bcdb36f	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 vm/dicts/vm	446619056	0.0046	0.136	8b51c7371bcdb36f	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 vm/dicts/walker	646528320.5	0.0026	0.620	8b51c7371bcdb36f	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/freezer_model/jit	648560846	0.0016	0.173	1ece52ad8069afb4	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/freezer_model/vm	646608674	0.0034	0.136	1ece52ad8069afb4	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+vm/freezer_model/jit	647316046	0.0016	0.173	1ece52ad8069afb4	faster: the fold, the compile and the JIT's analyses hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+vm/freezer_model/vm	645523120.5	0.0034	0.136	1ece52ad8069afb4	faster: the fold, the compile and the JIT's analyses hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
 vm/freezer_model/walker	1159121205	0.0212	0.620	1ece52ad8069afb4	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/gallery/jit	1264719163.5	0.0075	0.173	a1f87e9843b9cf3e	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/gallery/vm	1256929647.5	0.0050	0.136	a1f87e9843b9cf3e	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/gallery/walker	1846565389.5	0.0924	0.620	a1f87e9843b9cf3e	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/lockout_model/jit	382217359.5	0.0036	0.173	0f4578dad51a1571	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/lockout_model/vm	381557752.5	0.0105	0.136	0f4578dad51a1571	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+vm/gallery/jit	1181048999.5	0.0075	0.173	a1f87e9843b9cf3e	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+vm/gallery/vm	1175129353	0.0050	0.136	a1f87e9843b9cf3e	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+vm/gallery/walker	1766741772	0.0924	0.620	a1f87e9843b9cf3e	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+vm/lockout_model/jit	381514168	0.0036	0.173	0f4578dad51a1571	faster: the fold, the compile and the JIT's analyses hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
+vm/lockout_model/vm	381006869.5	0.0105	0.136	0f4578dad51a1571	faster: the fold, the compile and the JIT's analyses hash program names with FxHash (ADR 0089), CI run 47572348540, median of 4
 vm/lockout_model/walker	843219045	0.2068	0.620	0f4578dad51a1571	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 vm/match/jit	716030776	0.0575	0.173	c81b8f1f93cac44b	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 vm/match/vm	715695078.5	0.0454	0.136	c81b8f1f93cac44b	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
@@ -113,9 +113,9 @@ vm/methods/walker	1057045475.5	0.0007	0.620	16a782304a652064	new: the gate's fir
 vm/nested/jit	560388377.5	0.0019	0.173	571b84a29e9877f9	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 vm/nested/vm	560237947.5	0.0036	0.136	571b84a29e9877f9	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 vm/nested/walker	1235396487	0.0020	0.620	571b84a29e9877f9	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/orbit/jit	365693282	0.0052	0.173	92c9cf03ac55d319	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/orbit/vm	359282113	0.0082	0.136	92c9cf03ac55d319	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
-vm/orbit/walker	482962460	0.0153	0.620	92c9cf03ac55d319	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
+vm/orbit/jit	332726834	0.0052	0.173	92c9cf03ac55d319	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+vm/orbit/vm	328495426.5	0.0082	0.136	92c9cf03ac55d319	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
+vm/orbit/walker	454838874.5	0.0153	0.620	92c9cf03ac55d319	faster: std's check from its compiled-in image and the FxHash fold and compile (ADR 0089), CI run 47572348540, median of 4
 vm/records/jit	541213968	0.0075	0.173	538e8da8b022f887	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 vm/records/vm	541066973.5	0.0043	0.136	538e8da8b022f887	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
 vm/records/walker	1214942246.5	0.0034	0.620	538e8da8b022f887	new: the gate's first baseline (ADR 0079), the median of 6 runs on 2 runners (8 for parallel)
