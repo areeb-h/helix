@@ -481,7 +481,7 @@ def cmd_noise(a):
     for k in out:
         for i, r in enumerate(runs):
             if "self" in r["metrics"].get(k, {}):
-                print("SELF\t" + "\t".join([k, str(i), json.dumps(r["metrics"][k]["self"][:25])]))
+                print("SELF\t" + "\t".join([k, str(i), json.dumps(r["metrics"][k]["self"][:400])]))
 
 
 # --- The baseline. ---------------------------------------------------------------------------
