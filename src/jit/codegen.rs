@@ -1376,9 +1376,7 @@ fn fusion_eligible(k: &crate::bytecode::FusedKernel, fns: &impl FnNames, user_fn
         FusionStage::Map { binder, body } => map_kernel_eligible(body, binder, fns),
         // A fused pipeline has no caps slice, so a CAPTURING predicate must decline here and
         // fall to the standalone filter kernel (which does carry captures) instead.
-        FusionStage::Filter { binder, body } => {
-            filter_kernel_eligible(body, binder, fns).is_some_and(|c| c.is_empty())
-        }
+        FusionStage::Filter { binder, body } => filter_kernel_fusable(body, binder, fns),
     }) && match &k.sink {
         FusionSink::Collect | FusionSink::Count => true,
         // A float reduce is checked against the f64 subset (using `user_fns` to exclude a
@@ -1586,6 +1584,7 @@ fn make_module() -> Option<(JITModule, cranelift_codegen::isa::OwnedTargetIsa)> 
     for (name, f) in crate::jit::JIT_HOST_BINARY {
         builder.symbol(format!("jit_host2_{name}"), *f as usize as *const u8);
     }
+    builder.symbol("jit_host_isqrt", crate::jit::jit_host_isqrt as *const () as *const u8);
     // The libcalls a rounder can become (see `jit_libcall_floor`), under the names
     // `default_libcall_names` gives them.
     builder.symbol("ceil", jit_libcall_ceil as *const () as *const u8);
@@ -2104,6 +2103,10 @@ fn define_array_kernel<'a>(
     // 5th param: the poison out-cell (`*mut i64`). Only the mixed families can admit such
     // bodies; the i64/f64/filter analyses reject the rounders outright.
     let raising = mixed && k.raises;
+    // A predicate with a loop in it (`range(a, b).all(...)`) stops where the walker would
+    // raise — a range over 100 million elements — by setting the poison and returning -1,
+    // exactly as the f64 predicate does on a NaN; the dispatch then reruns the bytecode loop.
+    let bails = !mixed && crate::jit::cond_has_loop(&k.body);
     // Both the value-scalar and the Float-proven builds load every capture as `f64` and type
     // it `Float`; they differ in the ANALYSIS that admitted the body and the marshal that
     // enters the kernel.
@@ -2259,7 +2262,7 @@ fn define_array_kernel<'a>(
         b.switch_to_block(hit_blk);
         b.seal_block(hit_blk);
         let iv_hit = b.use_var(i_var);
-        let ret = if matches!(elem_kind, NumKind::Float) {
+        let ret = if matches!(elem_kind, NumKind::Float) || bails {
             let pv = b.use_var(poison_var);
             let bad = b.ins().icmp_imm_s(IntCC::NotEqual, pv, 0);
             let neg1 = b.ins().iconst(I64, -1);
@@ -2338,7 +2341,7 @@ fn define_array_kernel<'a>(
         // Exhausted without a hit: `len` — or -1 when the f64 predicate met a NaN, so the
         // dispatch falls back to the loop that raises at the exact element.
         let lv = b.use_var(len_var);
-        let ret = if matches!(elem_kind, NumKind::Float) {
+        let ret = if matches!(elem_kind, NumKind::Float) || bails {
             let pv = b.use_var(poison_var);
             let bad = b.ins().icmp_imm_s(IntCC::NotEqual, pv, 0);
             let neg1 = b.ins().iconst(I64, -1);
@@ -2353,7 +2356,7 @@ fn define_array_kernel<'a>(
         // `None` and the dispatch falls back to the bytecode loop, which raises the
         // interpreter's "cannot compare these values" at the exact element. The i64 pass
         // never writes the poison variable, so its return is the plain count as before.
-        let ret = if !mixed && matches!(elem_kind, NumKind::Float) {
+        let ret = if !mixed && (matches!(elem_kind, NumKind::Float) || bails) {
             let pv = b.use_var(poison_var);
             let bad = b.ins().icmp_imm_s(IntCC::NotEqual, pv, 0);
             let neg1 = b.ins().iconst(I64, -1);
@@ -4072,6 +4075,31 @@ fn gen_cond<'a>(
         // CONSERVATIVE — a NaN in a branch the interpreter might have short-circuited
         // past still sets the poison, which only costs a fall-back to the bytecode loop
         // (the semantics), never a wrong answer.
+        // ...except where the right side holds what may only run where the walker runs it
+        // (a loop, `isqrt`, a division by a name: `cond_needs_order`), which the analysis
+        // admitted knowing what the left side proves. Then `and`/`or` branch as the walker's do.
+        Expr::Binary { op: op @ (BinOp::And | BinOp::Or), left, right, .. }
+            if crate::jit::cond_needs_order(right) =>
+        {
+            let l = gen_cond(b, left, vars, fn_ids, module, kind, poison);
+            let rhs = b.create_block();
+            let merge = b.create_block();
+            let out = b.declare_var(I8);
+            b.def_var(out, l);
+            if *op == BinOp::And {
+                b.ins().brif(l, rhs, &[], merge, &[]);
+            } else {
+                b.ins().brif(l, merge, &[], rhs, &[]);
+            }
+            b.switch_to_block(rhs);
+            b.seal_block(rhs);
+            let r = gen_cond(b, right, vars, fn_ids, module, kind, poison);
+            b.def_var(out, r);
+            b.ins().jump(merge, &[]);
+            b.switch_to_block(merge);
+            b.seal_block(merge);
+            b.use_var(out)
+        }
         Expr::Binary { op: BinOp::And, left, right, .. } => {
             let l = gen_cond(b, left, vars, fn_ids, module, kind, poison);
             let r = gen_cond(b, right, vars, fn_ids, module, kind, poison);
@@ -4122,6 +4150,77 @@ fn gen_cond<'a>(
                     b.ins().fcmp(cc, l, r)
                 }
             }
+        }
+        // `range(a, b).all(d => p)` / `.any(...)` (`cond_eligible_cap_lb`): a loop from `a`
+        // that stops at the first `d` deciding it, as the walker's does. The walker raises
+        // first when the range would hold over 100 million elements (`int_range`); here that
+        // sets the poison and skips the loop, and the kernel returns -1 for the bytecode loop
+        // to raise at the same element.
+        Expr::Method { recv, name, args, .. } => {
+            let Expr::Call { args: rargs, .. } = &**recv else {
+                unreachable!("only a range loop reaches cond codegen as a method")
+            };
+            let Some(pv) = poison else { unreachable!("a loop condition reached a kernel that cannot stop") };
+            let all = name == "all";
+            let start = gen_value(b, &rargs[0], vars, fn_ids, module, NumKind::Int);
+            let end = gen_value(b, &rargs[1], vars, fn_ids, module, NumKind::Int);
+            // `end - start > 100_000_000`, read in i128 by the walker: when `end > start` the
+            // difference fits a u64, so the wrapped subtraction compared unsigned is exact.
+            let ahead = b.ins().icmp(IntCC::SignedGreaterThan, end, start);
+            let span = b.ins().isub(end, start);
+            let max = b.ins().iconst(I64, crate::jit::RANGE_MAX_LEN);
+            let long = b.ins().icmp(IntCC::UnsignedGreaterThan, span, max);
+            let too_long = b.ins().band(ahead, long);
+            let too_long64 = b.ins().uextend(I64, too_long);
+            let old = b.use_var(pv);
+            let np = b.ins().bor(old, too_long64);
+            b.def_var(pv, np);
+            let out = b.declare_var(I8);
+            let unanswered = b.ins().iconst(I8, all as i64);
+            b.def_var(out, unanswered);
+            let i = b.declare_var(I64);
+            b.def_var(i, start);
+            let header = b.create_block();
+            let body = b.create_block();
+            let decided = b.create_block();
+            let next = b.create_block();
+            let done = b.create_block();
+            b.ins().brif(too_long, done, &[], header, &[]);
+            b.switch_to_block(header);
+            let iv = b.use_var(i);
+            let more = b.ins().icmp(IntCC::SignedLessThan, iv, end);
+            b.ins().brif(more, body, &[], done, &[]);
+            b.switch_to_block(body);
+            b.seal_block(body);
+            let (params, pred) = crate::interp::comprehension_params(&args[0]);
+            let d = params[0].as_str();
+            let shadowed = vars.insert(d, i);
+            let p = gen_cond(b, pred, vars, fn_ids, module, kind, poison);
+            match shadowed {
+                Some(v) => vars.insert(d, v),
+                None => vars.remove(d),
+            };
+            // `all` is decided by a false, `any` by a true.
+            if all {
+                b.ins().brif(p, next, &[], decided, &[]);
+            } else {
+                b.ins().brif(p, decided, &[], next, &[]);
+            }
+            b.switch_to_block(decided);
+            b.seal_block(decided);
+            let answer = b.ins().iconst(I8, !all as i64);
+            b.def_var(out, answer);
+            b.ins().jump(done, &[]);
+            b.switch_to_block(next);
+            b.seal_block(next);
+            let iv2 = b.use_var(i);
+            let ni = b.ins().iadd_imm_s(iv2, 1);
+            b.def_var(i, ni);
+            b.ins().jump(header, &[]);
+            b.seal_block(header);
+            b.switch_to_block(done);
+            b.seal_block(done);
+            b.use_var(out)
         }
         _ => unreachable!("ineligible condition reached codegen"),
     }
@@ -4511,6 +4610,21 @@ fn gen_builtin_i64<'a>(
             let cc = if name == "min" { FloatCC::LessThanOrEqual } else { FloatCC::GreaterThanOrEqual };
             let keep_a = b.ins().fcmp(cc, af, cf);
             b.ins().select(keep_a, a, c)
+        }
+        // Proven at least 0 by the analysis (`value_eligible_cap_lb`), where the walker does not
+        // raise; the very function the walker applies, so the same answer by construction.
+        "isqrt" => {
+            let x = gen_value(b, &args[0], vars, fn_ids, module, NumKind::Int);
+            let mut sig = module.make_signature();
+            sig.call_conv = c_abi(module);
+            sig.params.push(AbiParam::new(I64));
+            sig.returns.push(AbiParam::new(I64));
+            let id = module
+                .declare_function("jit_host_isqrt", Linkage::Import, &sig)
+                .expect("`jit_host_isqrt` is only ever declared with this signature");
+            let fref = module.declare_func_in_func(id, b.func);
+            let call = b.ins().call(fref, &[x]);
+            b.inst_results(call)[0]
         }
         _ => unreachable!("unrecognized JIT scalar builtin `{name}`"),
     }

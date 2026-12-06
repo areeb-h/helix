@@ -1640,7 +1640,7 @@ impl super::Compiler<'_> {
             } else {
                 // Capture-free only: a fused pipeline has no caps slice to carry them, so a
                 // capturing predicate declines here and takes the standalone filter kernel.
-                crate::jit::filter_kernel_eligible(body, &binder, &fns).is_some_and(|c| c.is_empty())
+                crate::jit::filter_kernel_fusable(body, &binder, &fns)
             }
         };
         // As for a standalone kernel: with its calls inlined when the body as written declines.
