@@ -2778,22 +2778,6 @@ fn exec_in(
                 }
             }};
         }
-        // A native kernel (`TryJit*`). Under limits native code counts its own steps: one that
-        // declined or was poisoned has them taken back (the bytecode after it runs the same
-        // elements again), and one that stopped at a limit or the wire is raised before its
-        // value is used.
-        macro_rules! kernel {
-            ($after:expr, $op:expr) => {{
-                let mark = budget.map_or(0, |b| b.mark());
-                ip = $op?;
-                if let Some(b) = budget
-                    && ip != *$after as usize
-                {
-                    b.rewind(mark);
-                }
-                native_done!();
-            }};
-        }
         // THE RUNNING FRAME'S STATE LIVES IN LOCALS, reloaded only when the frame changes.
         // `ip`, the code and position tables and the locals base used to be read back out
         // of `frames` for every instruction — index the frame, bounds-check the function,
@@ -2813,6 +2797,22 @@ fn exec_in(
         let code: &[Op] = &chunk.code;
         let frame_base = frames[fi].base;
         let mut ip = frames[fi].ip;
+        // A native kernel (`TryJit*`). Under limits native code counts its own steps: one that
+        // declined or was poisoned has them taken back (the bytecode after it runs the same
+        // elements again), and one that stopped at a limit or the wire is raised before its
+        // value is used.
+        macro_rules! kernel {
+            ($after:expr, $op:expr) => {{
+                let mark = budget.map_or(0, |b| b.mark());
+                ip = $op?;
+                if let Some(b) = budget
+                    && ip != *$after as usize
+                {
+                    b.rewind(mark);
+                }
+                native_done!();
+            }};
+        }
         'ops: loop {
         // Borrow the instruction rather than cloning it — this loop runs once
         // per executed op (tens of millions of times in a hot recursion), so a
