@@ -160,6 +160,7 @@ pub mod embed;
 mod stdimage;
 mod strfmt;
 mod suggest;
+mod namemap;
 mod symbol;
 mod tensor;
 mod token;

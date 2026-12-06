@@ -22,6 +22,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use hashbrown::HashTable;
 use rustc_hash::FxHashMap;
 
 /// Hard ceiling on the number of distinct interned names. The interner is
@@ -40,15 +41,22 @@ const MAX_SYMBOLS: usize = 50_000_000;
 pub struct Symbol(u32);
 
 struct Interner {
-    /// Text -> symbol, for deduplication. Keys are the leaked `&'static str`s,
-    /// so the map borrows nothing it doesn't own forever.
-    map: FxHashMap<&'static str, Symbol>,
+    /// Text -> symbol, for deduplication: found by the text's hash and compared with
+    /// [`crate::namemap::same_name`], so a lookup costs the same wherever the probed text and
+    /// the leaked copy sit in memory (src/namemap.rs).
+    map: HashTable<(&'static str, Symbol)>,
     /// Symbol index -> text. `names[s.0]` is the string `s` was interned from.
     names: Vec<&'static str>,
 }
 
+impl Interner {
+    fn find(&self, text: &str) -> Option<Symbol> {
+        self.map.find(crate::namemap::hash(text), |(n, _)| crate::namemap::same_name(n, text)).map(|&(_, s)| s)
+    }
+}
+
 static INTERNER: LazyLock<RwLock<Interner>> =
-    LazyLock::new(|| RwLock::new(Interner { map: FxHashMap::default(), names: Vec::new() }));
+    LazyLock::new(|| RwLock::new(Interner { map: HashTable::new(), names: Vec::new() }));
 
 /// Read the interner, recovering from a poisoned lock. The table is append-only —
 /// a panic mid-insert can leave at most one half-written entry, never an invariant
@@ -81,13 +89,13 @@ impl Symbol {
     /// a runtime-dynamic ingest path (JSON keys) surface a clean error.
     pub fn try_intern(text: &str) -> Option<Symbol> {
         // Fast path: already interned (a read lock, no allocation).
-        if let Some(&sym) = read_interner().map.get(text) {
+        if let Some(sym) = read_interner().find(text) {
             return Some(sym);
         }
         // Slow path: insert under the write lock, re-checking in case another
         // thread interned it between the two locks.
         let mut g = write_interner();
-        if let Some(&sym) = g.map.get(text) {
+        if let Some(sym) = g.find(text) {
             return Some(sym);
         }
         if g.names.len() >= MAX_SYMBOLS {
@@ -98,7 +106,7 @@ impl Symbol {
         let leaked: &'static str = Box::leak(text.to_owned().into_boxed_str());
         let sym = Symbol(g.names.len() as u32);
         g.names.push(leaked);
-        g.map.insert(leaked, sym);
+        g.map.insert_unique(crate::namemap::hash(leaked), (leaked, sym), |(n, _)| crate::namemap::hash(n));
         Some(sym)
     }
 
@@ -106,7 +114,7 @@ impl Symbol {
     /// inserts. Used for `r["key"]` lookups so a missing/typo key (which yields
     /// `missing`) doesn't pollute the interner with junk in a loop.
     pub fn lookup(text: &str) -> Option<Symbol> {
-        read_interner().map.get(text).copied()
+        read_interner().find(text)
     }
 
     /// The text this symbol was interned from. Cold path (display, errors, JSON).
