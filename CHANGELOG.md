@@ -27,7 +27,10 @@
   tree-walker, and the JIT's parallel path, each beside a hash of what it computed. A number
   that moves past 3x its measured noise (0.05% for start-up) fails, faster included, unless the
   commit changes its line in `bench/perf/baseline.tsv` with a `fix:` reason (a correctness or
-  security fix); each accepted reason is listed in the job's summary.
+  security fix); each accepted reason is listed in the job's summary. A `check` group prices the
+  front end of four apps (the stopwatch, the gallery, `files` and the starter) by stage — check,
+  fold, compile — beside a hash of the diagnostics and the kernel sites the compile offered the
+  JIT; each app's three numbers are a noise group of their own.
 - **`helix check --lint` holds the view's messages against `update`** (ADR 0072). "the view
   sends `lpa`, but `update` has no arm for it — `update`'s `_ => m` drops it without a word"
   (with "did you mean `lap`?" when an arm is close), and "`update` handles `clear`, but nothing
@@ -76,6 +79,27 @@ The embedded path, measured with `bench/embed` (callgrind instructions; bench/em
 section 9 has every before/after). Nothing a program computes or a renderer receives changes:
 the frames are the same bytes.
 
+- **std's check is done when Helix is built** (ADR 0089, the first part of ADR 0087's step P).
+  The checker's state where std.ui's statements end — every name's type, the specializations
+  memoised, the receiver types it recorded — is compiled in as an image per std module
+  (`src/stdimage/*.front`) and read back when a program's first module is the compiled-in std;
+  only the app's own statements are checked. It is keyed by a hash of every source Helix is
+  built from (`build.rs`), so an edit anywhere makes the images unreadable until
+  `UPDATE_STD_IMAGE=1 cargo test --lib stdimage` makes them again (the gate fails until then),
+  and a test holds every std-importing program in the tree to the same types, errors, folded
+  program and bytecode either way. The stopwatch's check falls from 26.6 M to 9.4 M
+  instructions, with 17% fewer allocations at start. The fold and the compile still run over std.
+- **The fold and the compile hash names with FxHash, not SipHash.** The specializer's memo and
+  tables, the fold's name sets, the compiler's function sets and the JIT's analyses hashed
+  program names with std's randomly keyed SipHash; they now use the FxHash the checker, the
+  interpreter and the VM already use for the same names. The fold falls 7-9% and the compile
+  8-10% on every gate app; the folded program and the kernel sites are the same (303 programs
+  compared across the change).
+- **A view node's props are read in one pass** (`view::parse`): each key is dispatched once,
+  instead of the record being searched once per prop. A gallery tab switch takes 5.5% fewer
+  instructions and the stopwatch's events 2.5% fewer; the frames are the same bytes.
+- Together (CI, release layout): a start takes 17% fewer instructions for the stopwatch (141.9 M
+  -> 118.0 M) and the clock (136.9 M -> 113.2 M), 8% fewer for the gallery (412.4 M -> 378.9 M).
 - **A view tree is read once per round, not three times.** `view_diff` and `view_classes` read a
   tree into nodes through a cache of the last two trees, keyed by the tree's identity and holding
   it weakly. A gallery tab switch takes 40% fewer instructions (59.4 M -> 35.3 M) and 32% less time;
