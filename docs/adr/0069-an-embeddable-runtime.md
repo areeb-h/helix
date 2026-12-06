@@ -315,8 +315,10 @@ Step 2 (D2), where the decision above left a choice open:
     `purge_decommits`), SIGPIPE's disposition, the panic hook, `HELIX_THREADS` (rayon's global
     pool), the last flush of stdout — and the command line: which command the arguments name,
     and the help text. **A host chooses its own allocator**: the library sets no
-    `#[global_allocator]` in any build, and the `mimalloc` feature only gives the executable
-    one. The same holds for the panic hook and SIGPIPE, which a library has no business setting
+    `#[global_allocator]` in any build, and the `mimalloc` feature gives the executable one. It
+    also offers the executable's allocator as a type, `helix::Allocator`, for a host that
+    chooses the allocator the benchmarks measure (`bench/embed/host` does); offering it sets
+    nothing. The same holds for the panic hook and SIGPIPE, which a library has no business setting
     in someone else's process.
 - **The public surface is `helix::cli` and nothing else**, documented in `src/lib.rs` as not a
   stable API and not for hosts. It is 25 functions, each the executable's view of one command
