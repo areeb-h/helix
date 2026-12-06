@@ -570,12 +570,71 @@ fn array_reaches(a: &ArrayData, target: *const (), budget: &mut usize) -> bool {
 /// records, and other compound values — so a key is always cheap to compare and the
 /// map's ordering is well-defined. The variant order here defines the cross-type sort
 /// order used for deterministic iteration.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+///
+/// Equality and order are written out rather than derived: they are exactly the derived ones
+/// (the variant first, in the order declared, then the contents; text by its bytes, a prefix
+/// first), but text is compared a word at a time (`src/namemap.rs`) instead of with libc's
+/// `memcmp`, whose cost for a short string depends on where the two strings sit in memory. A
+/// dict lookup in a `BTreeMap` makes one comparison per level, so that cost was a function of
+/// heap layout. The test `a_dict_key_orders_as_the_derived_order_did` holds them to a derived
+/// copy.
+#[derive(Debug, Clone)]
 pub enum DictKey {
     Bool(bool),
     Int(i64),
     Str(Rc<String>),
     Dna(Rc<String>),
+}
+
+impl DictKey {
+    /// The variant's place in the declared order.
+    #[inline]
+    fn rank(&self) -> u8 {
+        match self {
+            DictKey::Bool(_) => 0,
+            DictKey::Int(_) => 1,
+            DictKey::Str(_) => 2,
+            DictKey::Dna(_) => 3,
+        }
+    }
+}
+
+impl PartialEq for DictKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (DictKey::Bool(a), DictKey::Bool(b)) => a == b,
+            (DictKey::Int(a), DictKey::Int(b)) => a == b,
+            (DictKey::Str(a), DictKey::Str(b)) | (DictKey::Dna(a), DictKey::Dna(b)) => {
+                // `Rc`'s own `==` asks whether the two are one string first; so does this.
+                Rc::ptr_eq(a, b) || crate::namemap::same_name(a, b)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DictKey {}
+
+impl Ord for DictKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (DictKey::Bool(a), DictKey::Bool(b)) => a.cmp(b),
+            (DictKey::Int(a), DictKey::Int(b)) => a.cmp(b),
+            (DictKey::Str(a), DictKey::Str(b)) | (DictKey::Dna(a), DictKey::Dna(b)) => {
+                crate::namemap::byte_order(a.as_bytes(), b.as_bytes())
+            }
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+impl PartialOrd for DictKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl DictKey {
@@ -2013,6 +2072,114 @@ pub fn validate_header(name: &str, value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `DictKey` derived before its order was written out: the oracle.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum DerivedKey {
+        Bool(bool),
+        Int(i64),
+        Str(Rc<String>),
+        Dna(Rc<String>),
+    }
+
+    fn derived(k: &DictKey) -> DerivedKey {
+        match k {
+            DictKey::Bool(b) => DerivedKey::Bool(*b),
+            DictKey::Int(i) => DerivedKey::Int(*i),
+            DictKey::Str(s) => DerivedKey::Str(s.clone()),
+            DictKey::Dna(s) => DerivedKey::Dna(s.clone()),
+        }
+    }
+
+    fn agree(a: &DictKey, b: &DictKey) {
+        let (da, db) = (derived(a), derived(b));
+        assert_eq!(a.cmp(b), da.cmp(&db), "{a:?} vs {b:?}");
+        assert_eq!(a.partial_cmp(b), da.partial_cmp(&db), "{a:?} vs {b:?}");
+        assert_eq!(a == b, da == db, "{a:?} vs {b:?}");
+        assert_eq!(a == b, a.cmp(b).is_eq(), "{a:?} vs {b:?}: equality and order disagree");
+    }
+
+    /// `DictKey`'s written-out equality and order are the derived ones: every pair from a set
+    /// that covers each variant, empty text, prefixes, shared 8-byte words, bytes from 0x80 up
+    /// and every length to 24, then a seeded pseudo-random sweep.
+    #[test]
+    fn a_dict_key_orders_as_the_derived_order_did() {
+        let mut texts: Vec<String> = vec![
+            String::new(), "a".into(), "ab".into(), "abc".into(), "abcd".into(), "abcdefgh".into(),
+            "abcdefghi".into(), "abcdefgh\u{e9}".into(), "abcdefgg".into(), "abcdefgz".into(),
+            "\u{e9}".into(), "\u{80}".into(), "\u{7f}".into(), "z".into(), "\u{10ffff}".into(),
+            "key_one".into(), "key_two".into(), "key_one_longer".into(), "\u{e9}t\u{e9}".into(),
+        ];
+        for n in 0..=24 {
+            texts.push("m".repeat(n));
+            texts.push("m".repeat(n) + "\u{e9}");
+            let mut low = "m".repeat(n);
+            low.push('a');
+            texts.push(low);
+            // One byte different at each position.
+            for i in 0..n {
+                let mut b = "m".repeat(n).into_bytes();
+                b[i] = b'n';
+                texts.push(String::from_utf8(b).unwrap_or_default());
+                let mut b = "m".repeat(n).into_bytes();
+                b[i] = b'l';
+                texts.push(String::from_utf8(b).unwrap_or_default());
+            }
+        }
+        let mut keys = vec![
+            DictKey::Bool(false), DictKey::Bool(true), DictKey::Int(i64::MIN), DictKey::Int(-1),
+            DictKey::Int(0), DictKey::Int(1), DictKey::Int(i64::MAX),
+        ];
+        for t in &texts {
+            keys.push(DictKey::Str(Rc::new(t.clone())));
+            keys.push(DictKey::Dna(Rc::new(t.clone())));
+        }
+        for a in &keys {
+            for b in &keys {
+                agree(a, b);
+            }
+            // The same text in a different `Rc`.
+            agree(a, &a.clone());
+            if let DictKey::Str(s) = a {
+                agree(a, &DictKey::Str(Rc::new(s.as_str().to_string())));
+            }
+        }
+        // Seeded pseudo-random text over an alphabet with one-, two-, three- and four-byte
+        // characters, compared against each other and against one-character edits of itself.
+        let alphabet = ['a', 'b', 'z', '\u{0}', '\u{7f}', '\u{80}', '\u{e9}', '\u{ff}', '\u{800}', '\u{ffff}', '\u{10000}'];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut random: Vec<DictKey> = Vec::new();
+        for _ in 0..3000 {
+            let len = (next() % 26) as usize;
+            let mut chars: Vec<char> = (0..len).map(|_| alphabet[(next() % alphabet.len() as u64) as usize]).collect();
+            let k = DictKey::Str(Rc::new(chars.iter().collect()));
+            if !chars.is_empty() {
+                let at = (next() % chars.len() as u64) as usize;
+                chars[at] = alphabet[(next() % alphabet.len() as u64) as usize];
+            }
+            let edited = DictKey::Str(Rc::new(chars.iter().collect()));
+            agree(&k, &edited);
+            random.push(k);
+        }
+        for (i, a) in random.iter().enumerate() {
+            for b in random.iter().skip(i).take(40) {
+                agree(a, b);
+                agree(b, a);
+            }
+        }
+        // A sorted list is the same list either way.
+        let mut ours: Vec<&DictKey> = random.iter().chain(keys.iter()).collect();
+        let mut theirs: Vec<DerivedKey> = ours.iter().map(|k| derived(k)).collect();
+        ours.sort();
+        theirs.sort();
+        assert_eq!(ours.iter().map(|k| derived(k)).collect::<Vec<_>>(), theirs);
+    }
 
     /// `type_value` answers exactly what `type_name` does, and answers it from the interned
     /// table — the same `Rc` every time, so a dispatcher pays no allocation to ask. A

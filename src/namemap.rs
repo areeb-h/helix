@@ -54,6 +54,38 @@ pub(crate) fn same_name(a: &str, b: &str) -> bool {
     }
 }
 
+/// `a.cmp(b)` for byte strings: the first byte that differs decides, and a string that is a
+/// prefix of the other comes first (what `str`'s `Ord` does). Like [`same_name`], it reads a
+/// word at a time and never calls `memcmp`, so its cost does not depend on where the strings
+/// sit. Words are read big-endian, so comparing two words as integers compares their bytes in
+/// order; the bytes past the last whole word are compared as one more word ending at the
+/// shorter length (it overlaps bytes already found equal, so its first difference is the
+/// strings' first difference).
+#[inline]
+pub(crate) fn byte_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let n = a.len().min(b.len());
+    let (x, y) = (&a[..n], &b[..n]);
+    let bytes = if n >= 8 {
+        let (wa, _) = x.as_chunks::<8>();
+        let (wb, _) = y.as_chunks::<8>();
+        let mut o = std::cmp::Ordering::Equal;
+        for (p, q) in wa.iter().zip(wb) {
+            o = u64::from_be_bytes(*p).cmp(&u64::from_be_bytes(*q));
+            if o.is_ne() {
+                break;
+            }
+        }
+        o.then_with(|| x.last_chunk::<8>().map(|w| u64::from_be_bytes(*w)).cmp(&y.last_chunk::<8>().map(|w| u64::from_be_bytes(*w))))
+    } else if n >= 4 {
+        (x.first_chunk::<4>().map(|w| u32::from_be_bytes(*w)).cmp(&y.first_chunk::<4>().map(|w| u32::from_be_bytes(*w))))
+            .then_with(|| x.last_chunk::<4>().map(|w| u32::from_be_bytes(*w)).cmp(&y.last_chunk::<4>().map(|w| u32::from_be_bytes(*w))))
+    } else {
+        // 0 to 3 bytes, in order.
+        x.iter().cmp(y.iter())
+    };
+    bytes.then(a.len().cmp(&b.len()))
+}
+
 /// A map from names to `V`: the subset of `HashMap<String, V>` the interpreter uses, with
 /// [`same_name`] as its key equality.
 #[derive(Clone)]
