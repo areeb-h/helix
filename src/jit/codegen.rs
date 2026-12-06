@@ -4743,14 +4743,17 @@ mod tests {
             );
             let tuning = Tuning { background: Some(false), ..Tuning::measured() };
             let lazy = lazy(&loaded.stmts, &prog, tuning);
-            let (Some(eager), Some(lazy)) = (eager, lazy) else {
-                panic!("{}: one JIT declined", path.display());
+            // The eager build declines a program it compiles nothing of; the lazy one cannot know
+            // that before running it, and must then compile nothing either.
+            let Some(lazy) = lazy else {
+                assert!(eager.is_none(), "{}: only the lazy JIT declined", path.display());
+                continue;
             };
             checked += 1;
             let shape = |nf: &NativeFn| {
                 (nf.i64_ptr.is_some(), nf.f64_ptr.is_some(), nf.mixed.map(|m| m.map(|m| m.float_mask)), nf.arity)
             };
-            let eager_fns = eager.tables.fns.borrow().clone();
+            let eager_fns = eager.as_ref().map(|e| e.tables.fns.borrow().clone()).unwrap_or_default();
             let cold: Vec<(String, NativeFn)> =
                 lazy.tables.fns.borrow().iter().map(|(n, nf)| (n.clone(), *nf)).collect();
             for (name, mut nf) in cold {
@@ -4761,7 +4764,7 @@ mod tests {
                 }
                 let want = eager_fns.get(&name).copied().unwrap_or(NativeFn::none(nf.arity));
                 assert_eq!(shape(&nf), shape(&want), "{}: `{name}`", path.display());
-                let want_cap = eager.capture_loop(&name).map(|(_, g, a)| (g, a));
+                let want_cap = eager.as_ref().and_then(|e| e.capture_loop(&name)).map(|(_, g, a)| (g, a));
                 assert_eq!(cap.map(|(_, g, a)| (g, a)), want_cap, "{}: `{name}`'s loop", path.display());
                 fns += usize::from(!want.is_empty());
             }
@@ -4773,8 +4776,8 @@ mod tests {
                 );
             }
             for spec in SPECS {
-                for i in 0..eager.tables.slots[spec as usize].len() {
-                    let want = eager.spec(spec, i);
+                for i in 0..lazy.tables.slots[spec as usize].len() {
+                    let want = eager.as_ref().and_then(|e| e.spec(spec, i));
                     assert_eq!(lazy.spec(spec, i).is_some(), want.is_some(), "{}: {spec:?} site {i}", path.display());
                     sites += usize::from(want.is_some());
                 }
