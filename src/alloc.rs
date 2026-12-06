@@ -44,7 +44,6 @@ pub struct Allocator;
 // mimalloc has none; `dealloc` and `realloc` receive only pointers this allocator returned,
 // which mimalloc frees and resizes whichever call made them.
 unsafe impl GlobalAlloc for Allocator {
-    #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if plain(layout.size(), layout.align()) {
             // SAFETY: `mi_malloc` takes any size and returns null or a block of at least that
@@ -57,7 +56,6 @@ unsafe impl GlobalAlloc for Allocator {
         }
     }
 
-    #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if plain(layout.size(), layout.align()) {
             // SAFETY: as `mi_malloc` in `alloc`, and the block is zeroed.
@@ -75,7 +73,6 @@ unsafe impl GlobalAlloc for Allocator {
         unsafe { mi::mi_free(ptr.cast::<c_void>()) }
     }
 
-    #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if plain(new_size, layout.align()) {
             // SAFETY: `ptr` is a live block from this allocator (the caller's contract); the
