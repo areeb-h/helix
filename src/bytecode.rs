@@ -347,7 +347,9 @@ fn mentions_column(e: &Expr) -> bool {
 }
 
 /// Compiler-global state shared across `main` and every function.
-pub struct Compiler {
+pub struct Compiler<'p> {
+    /// The program being compiled, for what a site asks of it lazily ([`Compiler::inlinable`]).
+    program: &'p [Stmt],
     globals: Vec<String>,
     global_mut: Vec<bool>,
     global_init: Vec<Value>,
@@ -389,6 +391,9 @@ pub struct Compiler {
     /// `Float`-parameter callee needs its signature — so this carries them. Same
     /// single-source-of-truth contract as `jit_fns`: `jit::build` re-derives it.
     mixed_sigs: crate::jit::MixedSigTable,
+    /// The user functions a kernel body may have its calls to inlined (`jit::inline_calls`),
+    /// asked by name, once, when a body as written does not compile.
+    inline_fns: std::cell::RefCell<std::collections::HashMap<String, Option<crate::jit::Inlinable>>>,
     /// Inferred receiver types from the type checker (see [`crate::types::TypeMap`]),
     /// used to route receiver-polymorphic methods. `None` when compiling without a
     /// prior type-check (tests/fuzzers) — then such methods fall back as before.
@@ -516,6 +521,7 @@ pub(crate) fn take_heads_for(body: &Expr, p: &str) -> Vec<String> {
 /// runtime receiver type instead.
 pub fn compile_with_types(program: &[Stmt], types: Option<crate::types::TypeMap>) -> R<Program> {
     let mut c = Compiler {
+        program,
         // Seeded from `interp::SEEDED_CONSTANTS`, the ONE list, so the compiler
         // cannot know a different set of constants than the tree-walker does. When
         // these were two hand-written lists, `nan` was added to one of them and
@@ -544,6 +550,7 @@ pub fn compile_with_types(program: &[Stmt], types: Option<crate::types::TypeMap>
         jit_fns: std::rc::Rc::new(crate::jit::int_eligible_fns(program)),
         user_fns: std::rc::Rc::new(std::iter::once("<main>".to_string()).collect()),
         mixed_sigs: crate::jit::mixed_fn_sigs(program),
+        inline_fns: Default::default(),
         types,
         take_heads: Vec::new(),
     };
@@ -732,7 +739,21 @@ fn tco_peephole(code: &mut [Op]) {
     }
 }
 
-impl Compiler {
+impl Compiler<'_> {
+    /// Whether a kernel body may have its calls to `name` inlined, and its parameters and
+    /// body if so (`jit::inlinable_fn`), asked once per name.
+    pub(crate) fn inlinable(&self, name: &str) -> Option<crate::jit::Inlinable> {
+        if !self.user_fns.contains(name) {
+            return None;
+        }
+        if let Some(v) = self.inline_fns.borrow().get(name) {
+            return v.clone();
+        }
+        let v = crate::jit::inlinable_fn(self.program, name);
+        self.inline_fns.borrow_mut().insert(name.to_string(), v.clone());
+        v
+    }
+
     /// Append `name` to `func_names`, and to the `user_fns` set if it is new there.
     fn push_func_name(&mut self, name: &str) {
         self.func_names.push(name.to_string());

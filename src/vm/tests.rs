@@ -853,6 +853,64 @@
     /// executed by both engines on the same bits. Every shape agrees; a NaN result is a value in
     /// both (no raise, no poison); `Int ** Int` declines (its kind is the run time's); and the
     /// kernels engage — a map over both sources, a reduce, a Float function compiled whole.
+    /// A call to a small numeric user function inside a kernel body is replaced by the
+    /// function's body when the body as written does not compile (k9's `idiv`: a map over a
+    /// function with `/` and `round` ran on the VM). The engines agree on every shape, the
+    /// inlined ones engage, and what must not be inlined is not: a function that reads a
+    /// global, a recursive one, a name a lambda binds, an argument a lambda in the body would
+    /// capture.
+    #[test]
+    fn calls_in_kernel_bodies_are_inlined_where_that_compiles() {
+        let engaged = |src: &str| {
+            crate::jit::reset_native_call_count();
+            let out = run_vm_jit(src);
+            (out, crate::jit::native_call_count() > 0)
+        };
+        for src in [
+            // k9's maps.
+            "n = 7\nfn idiv(x, m) = round((x - (x % m)) / m)\n\
+             (0..(n * n)).map(t => ((idiv(t, n) * (t % n)) % 100) * 0.5).sum()",
+            "n = 7\nfn idiv(x, m) = round((x - (x % m)) / m)\n\
+             (0..(n * n)).map(t => ((idiv(t, n) + (t % n)) % 100) * 0.25).sum()",
+            // Arguments that are expressions, nested calls, a swap of names.
+            "fn f(x, y) = round(x / 2) + y\nfn g(a) = f(a * 3, a - 1) * 0.5\n(0..20).map(i => g(i + 1)).sum()",
+            "fn f(x, y) = to_float(x) / to_float(y + 1)\nx = 2\ny = 5\n(0..9).map(i => f(y, x) + f(i, y)).sum()",
+        ] {
+            let (jit, on) = engaged(src);
+            assert_eq!(run_tw(src), jit, "tw vs jit: {src}");
+            assert_eq!(run_tw(src), run_vm(src), "tw vs vm: {src}");
+            assert!(on, "the inlined body did not engage: {src}");
+        }
+        // Not inlined, or not compiled: the engines still agree.
+        for src in [
+            "s = 0.5\nfn f(x) = round(x / 2) * s\n(0..9).map(i => f(i)).sum()",
+            "fn f(x) = if x < 1 then 0.5 else f(x - 1) / 2\n(0..9).map(i => f(i)).sum()",
+            "fn f(x) = round(x / 3)\n(0..9).map(f => f * 2).sum()",
+            "fn f(k) = (1..4).map(d => round(k / d)).sum()\n(0..5).map(d => f(d)).sum()",
+            "fn f(x) = round(x / 2)\nfn g(x) = round(x / 3)\n(0..9).map(i => f(i) + g(i)).sum()",
+        ] {
+            assert_eq!(run_tw(src), run_vm(src), "tw vs vm: {src}");
+            assert_eq!(run_tw(src), run_vm_jit(src), "tw vs jit: {src}");
+        }
+        // `%` and `//` by a variable: the walker's euclidean answers for every sign, its error
+        // for a zero divisor part-way, its wrap for `i64::MIN % -1`.
+        for src in [
+            "d = -3\n(-7..8).map(i => (i % d) * 1.0 + to_float(i // d))",
+            "d = 3\n(-7..8).map(i => (i % d) * 1.0 + to_float(i // d))",
+            "(1..9).map(i => (100 % (5 - i)) * 0.5)",
+            "(1..9).map(i => to_float(100 // (5 - i)))",
+            "m = -9223372036854775807 - 1\nd = -1\n[m, 5].map(x => (x % d) * 1.0)",
+            "m = -9223372036854775807 - 1\nd = -1\n[m, 5].map(x => to_float(x // d))",
+            "range(0, 0).map(i => (i % (i - 1)) * 0.5)",
+        ] {
+            assert_eq!(run_tw(src), run_vm(src), "tw vs vm: {src}");
+            assert_eq!(run_tw(src), run_vm_jit(src), "tw vs jit: {src}");
+            assert_eq!(vm_jit_err_msg(src), tw_err_msg(src), "error: {src}");
+        }
+        let (_, on) = engaged("d = 3\n(-7..8).map(i => (i % d) * 1.0)");
+        assert!(on, "a map with `%` by a variable did not engage");
+    }
+
     /// `hypot`, `log(x, base)` and `clamp` compile (they were cliffs: a body with one ran on
     /// the VM), agree with the walker bit for bit, and engage. `hypot` and `log` are host calls
     /// to the walker's own functions on two promoted arguments; `clamp` returns one of its
