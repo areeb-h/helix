@@ -413,95 +413,168 @@ const MATH_UNARY_FLOAT: &[&str] = &[
 /// is not cloned or moved between `types::check` and `bytecode::compile`.
 pub type TypeMap = FxHashMap<*const Expr, Type>;
 
-pub struct Checker {
-    env: FxHashMap<String, Type>,
-    /// Accumulated receiver types (see [`TypeMap`]).
-    types: TypeMap,
-    /// Names ever declared `mut` at the top level. Top-level statement flow
-    /// keeps their precise types (rebinds update `env` in order), but inside a
-    /// *deferred* body — a `fn` or a lambda, checked once at definition yet run
-    /// at call time — a mutable global types as `Unknown`: it may hold a value
-    /// of a different type by the time the body runs, so a frozen
-    /// definition-time type would mis-route type-directed dispatch (e.g.
-    /// compile `d.where(…)` as a DataFrame verb after `d` was rebound to an
-    /// array, diverging from the walker's runtime dispatch).
-    mut_globals: FxHashSet<String>,
-    /// Names bound by a `fn` statement REACHED so far. Deliberately not the
-    /// hoisted pre-pass: `mut f = ...` ABOVE the `fn` is legal (the definition
-    /// rebinds it), while `mut f = ...` BELOW it is bind's immutable-reassign
-    /// error — this set draws exactly that line.
-    fn_decls: FxHashSet<String>,
-    /// Names bound by a VALUE statement (`x = ...`, destructure) reached so far,
-    /// plus the seeded constants — bind's actual immutable set. Deliberately NOT
-    /// the whole `env`: a `fn` name is not a value global, so `fn f() = 1` then
-    /// `f = 5` legally shadows the function (pinned by corpus
-    /// `m1b_assign_over_fn`), while `f = 5` then `fn f() = 1` refuses.
-    value_globals: FxHashSet<String>,
-    /// Every name bound by a top-level value statement anywhere in the file, for
-    /// DIAGNOSIS only: it lets an unbound name be reported as "not defined yet"
-    /// when the file does bind it further down.
-    ///
-    /// A `fn` is usable above its definition (`check` pre-declares every signature)
-    /// and a value is not, and nothing used to say so — a module with its constant
-    /// table at the bottom failed at every function above it with a bare "not
-    /// defined" at each use, one root cause wearing many faces.
-    ///
-    /// Granting `fn` bodies the same forward reference was tried and withdrawn. The
-    /// tree-walker resolves a global at call time and would run it; the bytecode
-    /// compiler binds global SLOTS at compile time and `LoadGlobal` has no
-    /// initialised check, so the VM would read `Unit` where the walker raises. That
-    /// is an engine divergence, and closing it means an uninitialised sentinel and a
-    /// checked load on the interpreter's hottest opcode — its own change, with its
-    /// own measurement, not a side effect of improving a message.
-    deferred_globals: FxHashSet<String>,
-    /// Every name declared by a top-level `fn` — the checker's twin of the compiler's
-    /// `func_names` and the walker's `FuncVal::decl_name`, and the gate on typing a
-    /// failed method call as a UFCS call.
-    ///
-    /// Deliberately the HOISTED set, not `fn_decls`: name resolution is file-scoped
-    /// (ADR 0027), so `q.where(c)` above `fn where(q, c)` runs on both engines, and a
-    /// checker that used the reached-so-far set would reject exactly that program.
-    /// Shadowing is not read from here — `env` already answers it, because a later
-    /// `where = 5` rebinds the name to a non-function type.
-    fn_globals: FxHashSet<String>,
-    /// Every checked `fn`'s parameters and body, for CALL-SITE SPECIALIZATION (field build,
-    /// 1.44): a call whose arguments are informative re-types the body with them, so an
-    /// argument-dependent shape — `fn mk(s) = {c: s.columns}` — reaches the call site. Kept
-    /// behind an `Rc` so a specialization borrows nothing from the checker it mutates.
-    fn_bodies: FxHashMap<String, std::rc::Rc<FnBody>>,
-    /// Specializations already computed, by function and argument-type tuple: the precise
-    /// return type, or `None` when the body did not type under those arguments (the
-    /// definition's permissive answer stands — specialization adds precision, never a
-    /// refusal). Keyed by [`memo_key`], the name and types written compactly: a key made by
-    /// formatting them was most of the time a larger program spent checking.
-    specialized: FxHashMap<Vec<u8>, Option<Type>>,
-    /// The functions whose bodies are being specialized right now, by NAME: a call to one —
-    /// under ANY argument types — answers the stored signature. By name and not by argument
-    /// tuple because a structurally recursive function hands itself a strictly larger type
-    /// each level (`_lassoc(ts, {node: {l: s.node, …}, …}, …)`, a precedence-climbing
-    /// parser's left-association loop; field build, 1.48): a per-tuple guard never tripped,
-    /// the nesting ran to the budget with linearly growing record types, and `helix check`
-    /// went 18 ms → 3.7 s and 3.2 GB on a 617-line file. Monomorphic recursion is the
-    /// classic rule (Hindley–Milner refuses polymorphic recursion without an annotation for
-    /// the same reason); the answer at the cut is the permissive one, so nothing loses a
-    /// program — only the precision a diverging recursion could never reach. The nesting is
-    /// thereby bounded by the number of functions, and every type by the program's own
-    /// structure. Pinned by `a_growing_recursion_is_specialized_once_per_chain`.
-    specializing: FxHashSet<String>,
-    /// How many specializations this check has run; past [`SPECIALIZATION_BUDGET`] the
-    /// stored signature answers, so a pathological program cannot make `check` quadratic.
-    specializations: usize,
-    /// Whether receiver types are being recorded into [`Checker::types`]. Off during a
-    /// specialization: the compiler routes each method call ONCE, by the definition's
-    /// typing, and a call-site type must never overwrite that (the divergence the
-    /// `mut_globals` note describes, arriving by another road).
-    recording: bool,
-    /// The destructure temporaries (`$rec<N>`) bound to a record LITERAL written right there.
-    /// A destructure of such a temp is refused for a name the literal lacks (a typo, the case
-    /// ADR 0046 wanted caught); a destructure of any other known shape answers `missing` for
-    /// an absent field, as the form promises — with call-site specialization, a constructor's
-    /// result is a known shape, and there absence is the normal case.
-    literal_temps: FxHashSet<String>,
+/// The checker's struct, written once for two builds (ADR 0078 D3). With `lsp` it is
+/// `Checker<const PROBE: bool = false>`: whether it records for an editor is a constant of the
+/// type, so a run's `Checker<false>` tests nothing, and only the language server makes a
+/// `Checker<true>`. Without `lsp` it has no parameter at all, and these tokens are the struct as
+/// it was.
+macro_rules! checker_struct {
+    ($($params:tt)*) => {
+        pub struct Checker $($params)* {
+            env: FxHashMap<String, Type>,
+            /// Accumulated receiver types (see [`TypeMap`]).
+            types: TypeMap,
+            /// Names ever declared `mut` at the top level. Top-level statement flow
+            /// keeps their precise types (rebinds update `env` in order), but inside a
+            /// *deferred* body — a `fn` or a lambda, checked once at definition yet run
+            /// at call time — a mutable global types as `Unknown`: it may hold a value
+            /// of a different type by the time the body runs, so a frozen
+            /// definition-time type would mis-route type-directed dispatch (e.g.
+            /// compile `d.where(…)` as a DataFrame verb after `d` was rebound to an
+            /// array, diverging from the walker's runtime dispatch).
+            mut_globals: FxHashSet<String>,
+            /// Names bound by a `fn` statement REACHED so far. Deliberately not the
+            /// hoisted pre-pass: `mut f = ...` ABOVE the `fn` is legal (the definition
+            /// rebinds it), while `mut f = ...` BELOW it is bind's immutable-reassign
+            /// error — this set draws exactly that line.
+            fn_decls: FxHashSet<String>,
+            /// Names bound by a VALUE statement (`x = ...`, destructure) reached so far,
+            /// plus the seeded constants — bind's actual immutable set. Deliberately NOT
+            /// the whole `env`: a `fn` name is not a value global, so `fn f() = 1` then
+            /// `f = 5` legally shadows the function (pinned by corpus
+            /// `m1b_assign_over_fn`), while `f = 5` then `fn f() = 1` refuses.
+            value_globals: FxHashSet<String>,
+            /// Every name bound by a top-level value statement anywhere in the file, for
+            /// DIAGNOSIS only: it lets an unbound name be reported as "not defined yet"
+            /// when the file does bind it further down.
+            ///
+            /// A `fn` is usable above its definition (`check` pre-declares every signature)
+            /// and a value is not, and nothing used to say so — a module with its constant
+            /// table at the bottom failed at every function above it with a bare "not
+            /// defined" at each use, one root cause wearing many faces.
+            ///
+            /// Granting `fn` bodies the same forward reference was tried and withdrawn. The
+            /// tree-walker resolves a global at call time and would run it; the bytecode
+            /// compiler binds global SLOTS at compile time and `LoadGlobal` has no
+            /// initialised check, so the VM would read `Unit` where the walker raises. That
+            /// is an engine divergence, and closing it means an uninitialised sentinel and a
+            /// checked load on the interpreter's hottest opcode — its own change, with its
+            /// own measurement, not a side effect of improving a message.
+            deferred_globals: FxHashSet<String>,
+            /// Every name declared by a top-level `fn` — the checker's twin of the compiler's
+            /// `func_names` and the walker's `FuncVal::decl_name`, and the gate on typing a
+            /// failed method call as a UFCS call.
+            ///
+            /// Deliberately the HOISTED set, not `fn_decls`: name resolution is file-scoped
+            /// (ADR 0027), so `q.where(c)` above `fn where(q, c)` runs on both engines, and a
+            /// checker that used the reached-so-far set would reject exactly that program.
+            /// Shadowing is not read from here — `env` already answers it, because a later
+            /// `where = 5` rebinds the name to a non-function type.
+            fn_globals: FxHashSet<String>,
+            /// Every checked `fn`'s parameters and body, for CALL-SITE SPECIALIZATION (field build,
+            /// 1.44): a call whose arguments are informative re-types the body with them, so an
+            /// argument-dependent shape — `fn mk(s) = {c: s.columns}` — reaches the call site. Kept
+            /// behind an `Rc` so a specialization borrows nothing from the checker it mutates.
+            fn_bodies: FxHashMap<String, std::rc::Rc<FnBody>>,
+            /// Specializations already computed, by function and argument-type tuple: the precise
+            /// return type, or `None` when the body did not type under those arguments (the
+            /// definition's permissive answer stands — specialization adds precision, never a
+            /// refusal). Keyed by [`memo_key`], the name and types written compactly: a key made by
+            /// formatting them was most of the time a larger program spent checking.
+            specialized: FxHashMap<Vec<u8>, Option<Type>>,
+            /// The functions whose bodies are being specialized right now, by NAME: a call to one —
+            /// under ANY argument types — answers the stored signature. By name and not by argument
+            /// tuple because a structurally recursive function hands itself a strictly larger type
+            /// each level (`_lassoc(ts, {node: {l: s.node, …}, …}, …)`, a precedence-climbing
+            /// parser's left-association loop; field build, 1.48): a per-tuple guard never tripped,
+            /// the nesting ran to the budget with linearly growing record types, and `helix check`
+            /// went 18 ms → 3.7 s and 3.2 GB on a 617-line file. Monomorphic recursion is the
+            /// classic rule (Hindley–Milner refuses polymorphic recursion without an annotation for
+            /// the same reason); the answer at the cut is the permissive one, so nothing loses a
+            /// program — only the precision a diverging recursion could never reach. The nesting is
+            /// thereby bounded by the number of functions, and every type by the program's own
+            /// structure. Pinned by `a_growing_recursion_is_specialized_once_per_chain`.
+            specializing: FxHashSet<String>,
+            /// How many specializations this check has run; past [`SPECIALIZATION_BUDGET`] the
+            /// stored signature answers, so a pathological program cannot make `check` quadratic.
+            specializations: usize,
+            /// Whether receiver types are being recorded into [`Checker::types`]. Off during a
+            /// specialization: the compiler routes each method call ONCE, by the definition's
+            /// typing, and a call-site type must never overwrite that (the divergence the
+            /// `mut_globals` note describes, arriving by another road).
+            recording: bool,
+            /// The destructure temporaries (`$rec<N>`) bound to a record LITERAL written right there.
+            /// A destructure of such a temp is refused for a name the literal lacks (a typo, the case
+            /// ADR 0046 wanted caught); a destructure of any other known shape answers `missing` for
+            /// an absent field, as the form promises — with call-site specialization, a constructor's
+            /// result is a known shape, and there absence is the normal case.
+            literal_temps: FxHashSet<String>,
+            /// The editor's recorder (ADR 0078 D3), `None` in every run, and not in a build without
+            /// the `lsp` feature at all. When present, it is told the type of every positioned
+            /// expression this check synthesizes, and handed the whole environment at one requested
+            /// position. A recorder only: nothing it holds is read back by the check, so a type, an
+            /// error or the receiver map cannot depend on it.
+            #[cfg(feature = "lsp")]
+            probe: Option<Box<Probe>>,
+        }
+    };
+}
+#[cfg(feature = "lsp")]
+checker_struct!(<const PROBE: bool = false>);
+#[cfg(not(feature = "lsp"))]
+checker_struct!();
+
+/// An `impl` of the checker's methods for both builds (see `checker_struct`): over every
+/// `PROBE` with `lsp`, of the one checker without.
+macro_rules! checker_impl {
+    ($($body:tt)*) => {
+        #[cfg(feature = "lsp")]
+        impl<const PROBE: bool> $crate::types::Checker<PROBE> {
+            $($body)*
+        }
+        #[cfg(not(feature = "lsp"))]
+        impl $crate::types::Checker {
+            $($body)*
+        }
+    };
+}
+
+/// What the language server asks the checker to record (ADR 0078 D3): the type of every
+/// positioned expression, by its `(line, col)` — the last synthesized at a position wins, which
+/// is the OUTERMOST of the nodes a desugaring put there — and, when `cursor` is set, the whole
+/// environment as it stood when the expression at `cursor` was reached.
+#[cfg(feature = "lsp")]
+#[derive(Default)]
+pub struct Probe {
+    pub facts: FxHashMap<(usize, usize), Fact>,
+    /// The position whose scope is wanted (completion's "what is in scope here").
+    pub cursor: Option<(usize, usize)>,
+    /// Every name bound when the expression at `cursor` was reached, with its type.
+    pub scope: Option<Vec<(String, Type)>>,
+    /// The global lines facts are recorded for (an editor asks about one file, not the
+    /// standard library under it); every line when `None`.
+    pub lines: Option<std::ops::Range<usize>>,
+}
+
+/// One recorded expression.
+#[cfg(feature = "lsp")]
+#[derive(Debug, Clone)]
+pub struct Fact {
+    /// The expression's type.
+    pub ty: Type,
+    /// For a call by name, the type the name had where it was called (a function's signature).
+    pub callee: Option<Type>,
+}
+
+/// What [`check_for_editor`] answers: every top-level statement's error (not only the first),
+/// what the probe recorded, and every name bound at the end of the program with its type.
+#[cfg(feature = "lsp")]
+pub struct EditorCheck {
+    pub errors: Vec<HelixError>,
+    pub probe: Probe,
+    pub globals: Vec<(String, Type)>,
+    /// The receiver map [`check`] answers, for the passes after it (the fold).
+    pub types: TypeMap,
 }
 
 /// A checked function's parameters and body (see [`Checker::fn_bodies`]).
@@ -624,8 +697,13 @@ impl Checker {
             recording: true,
             literal_temps: FxHashSet::default(),
             fn_globals: FxHashSet::default(),
+            #[cfg(feature = "lsp")]
+            probe: None,
         }
     }
+}
+
+checker_impl! {
 
     /// Every name bound so far — what a session's next line is parsed after
     /// (`parser::parse_after`, ADR 0066).
@@ -952,7 +1030,51 @@ impl Checker {
         }
     }
 
+    /// The type of `e`: [`Checker::synth_node`]. A build without the language server has no
+    /// probe, and this is that function by another name.
+    #[cfg(not(feature = "lsp"))]
+    #[inline(always)]
     fn synth(&mut self, e: &Expr) -> Result<Type, HelixError> {
+        self.synth_node(e)
+    }
+
+    /// The type of `e`: [`Checker::synth_node`], and in the editor's checker (`PROBE`) the
+    /// expression's type recorded on the way out. `PROBE` is a constant of the type, so a run's
+    /// `Checker<false>` is `synth_node` by another name, as in a build without `lsp`.
+    #[cfg(feature = "lsp")]
+    #[inline(always)]
+    fn synth(&mut self, e: &Expr) -> Result<Type, HelixError> {
+        if PROBE {
+            return self.synth_probed(e);
+        }
+        self.synth_node(e)
+    }
+
+    /// [`Checker::synth`] in the editor's checker (ADR 0078 D3).
+    #[cfg(feature = "lsp")]
+    fn synth_probed(&mut self, e: &Expr) -> Result<Type, HelixError> {
+        let at = e.position();
+        if let Some(p) = self.probe.as_deref_mut()
+            && p.cursor == Some(at)
+            && p.scope.is_none()
+        {
+            p.scope = Some(self.env.iter().map(|(k, t)| (k.clone(), t.clone())).collect());
+        }
+        let t = self.synth_node(e)?;
+        let wanted = |p: &Probe| p.lines.as_ref().is_none_or(|r| r.contains(&at.0));
+        if at != (0, 0) && self.recording && self.probe.as_deref().is_some_and(wanted) {
+            let callee = match e {
+                Expr::Call { name, .. } => self.env.get(name).cloned(),
+                _ => None,
+            };
+            if let Some(p) = self.probe.as_deref_mut() {
+                p.facts.insert(at, Fact { ty: t.clone(), callee });
+            }
+        }
+        Ok(t)
+    }
+
+    fn synth_node(&mut self, e: &Expr) -> Result<Type, HelixError> {
         match e {
             Expr::Int(_) => Ok(Type::Int),
             Expr::Float(_) => Ok(Type::Float),
@@ -1611,75 +1733,181 @@ pub fn check(program: &[Stmt]) -> Result<TypeMap, HelixError> {
     checked
 }
 
+/// The passes before any top-level statement is checked: a top-level `fn` defined twice is
+/// refused (`$fail!` is given the error), every `fn`'s signature is declared and every value's name
+/// noted (see [`check_program`]). A macro, expanded in place, so that [`check_program`] is token for
+/// token what it was before the language server shared these passes (ADR 0078): a run's check
+/// compiles to the same code. `$fail` is `return Err` there and "keep it, stop looking" in the
+/// editor's driver.
+macro_rules! declare_passes {
+    ($checker:ident, $program:ident, $fail:ident) => {
+        // Declare every top-level `fn` before checking any body, so a body may reference a peer
+        // defined below it (`fn even` calling `fn odd`) without the checker rejecting the file
+        // ahead of the engines. Only the SIGNATURE is declared here; bodies are checked in order
+        // below, so nothing is inferred from a definition that has not been read yet.
+        //
+        // A name that shadows a builtin is skipped, for the same reason the bytecode pre-pass
+        // skips it: the shadow is not retroactive, and declaring it here would type calls ABOVE
+        // the definition against the user's function — a wrong type handed to the JIT, not just a
+        // permissive check.
+        //
+        // A TOP-LEVEL `fn` IS BOUND ONCE, as a value binding is (`x = 1` then `x = 2` is
+        // refused). A second `fn` of the same name used to be dropped in silence, the first
+        // winning: the field build's `fn tag(n)` at line 65 and a `fn tag(v)` at line 606, same
+        // arity, no diagnostic at all — a header never set, and a test asserting against a
+        // function three lines above the one it defined (§1.59); with a different arity, an
+        // arity error at a call, in the callee's module, on a comment line. The loader
+        // namespaces each module's names, so only one file's own duplicates reach this.
+        let mut defined: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for s in $program {
+            if let Stmt::Func { name, line, col, .. } = s {
+                if let Some(first) = defined.get(name.as_str()) {
+                    let shown = crate::module::bare_name(name);
+                    $fail!(HelixError::new(
+                        format!("`{shown}` is defined twice: first at {}, and again here", crate::module::describe_line(*first)),
+                        *line,
+                        *col,
+                    )
+                    .hint(
+                        "a top-level name is bound once — `x = 1` then `x = 2` is refused the same way. Rename one of them, or delete the one the program does not mean.",
+                    ));
+                }
+                defined.insert(name.as_str(), *line);
+            }
+        }
+        for s in $program {
+            if let Stmt::Func { name, params, defaults, ret, .. } = s
+                && crate::registry::lookup(name).is_none()
+            {
+                let param_types: Vec<Type> = params
+                    .iter()
+                    .map(|(_, ann)| ann.as_ref().map(ann_to_type).unwrap_or(Type::Unknown))
+                    .collect();
+                let ret_ty = ret.as_ref().map(ann_to_type).unwrap_or(Type::Unknown);
+                $checker.env.insert(
+                    name.clone(),
+                    Type::Function {
+                        params: param_types,
+                        ret: Box::new(ret_ty),
+                        required: params.len() - defaults.iter().flatten().count(),
+                        origin: Some(std::rc::Rc::from(name.as_str())),
+                    },
+                );
+                $checker.fn_globals.insert(name.clone());
+            }
+        }
+        // The same courtesy for top-level VALUE bindings, and for the same reason: a
+        // deferred body runs after the whole file has executed, so a constant table at
+        // the bottom is in scope for every function above it. Recorded as names only --
+        // `check_func` hoists them into the body's environment as `Unknown` and takes
+        // them out again, so top-level flow keeps rejecting a genuine use-before-binding.
+        for s in $program {
+            if let Stmt::Assign { name, .. } = s {
+                $checker.deferred_globals.insert(name.clone());
+            }
+        }
+    };
+}
+
+/// The checker for an editor (ADR 0078 D3): [`check`]'s passes, with `probe` recording, and
+/// every top-level statement checked even after one fails — a failed statement's name is bound
+/// as `Unknown`, so one error does not cascade into the next statement's. Never used by a run.
+#[cfg(feature = "lsp")]
+pub fn check_for_editor(program: &[Stmt], probe: Probe) -> EditorCheck {
+    EditorBase::new(&[]).check(program, probe)
+}
+
+/// A checker that has checked the modules under an editor's file, kept so that each check of
+/// the file itself starts from it (ADR 0078 D3): the modules a file imports are checked once,
+/// not once a keystroke. The modules come first in a loaded program and never name the file's
+/// own names, so checking them, then the file, is checking the program.
+#[cfg(feature = "lsp")]
+pub struct EditorBase {
+    checker: Checker,
+    /// The modules' own errors.
+    pub errors: Vec<HelixError>,
+}
+
+#[cfg(feature = "lsp")]
+impl EditorBase {
+    pub fn new(modules: &[Stmt]) -> EditorBase {
+        let mut checker = Checker::new();
+        let mut errors: Vec<HelixError> = Vec::new();
+        macro_rules! keep {
+            ($e:expr) => {{
+                errors.push($e);
+                break;
+            }};
+        }
+        declare_passes!(checker, modules, keep);
+        exec_all(&mut checker, modules, &mut errors);
+        // The receiver map is keyed by the address of each expression, which a later check
+        // of other statements cannot use.
+        checker.types = TypeMap::default();
+        EditorBase { checker, errors }
+    }
+
+    /// Check `program` — the statements after the modules — as [`check_for_editor`] checks a
+    /// whole program.
+    pub fn check(&self, program: &[Stmt], probe: Probe) -> EditorCheck {
+        let c = &self.checker;
+        let mut checker = Checker::<true> {
+            env: c.env.clone(),
+            types: TypeMap::default(),
+            mut_globals: c.mut_globals.clone(),
+            fn_decls: c.fn_decls.clone(),
+            value_globals: c.value_globals.clone(),
+            deferred_globals: c.deferred_globals.clone(),
+            fn_globals: c.fn_globals.clone(),
+            fn_bodies: c.fn_bodies.clone(),
+            specialized: c.specialized.clone(),
+            specializing: FxHashSet::default(),
+            specializations: c.specializations,
+            recording: true,
+            literal_temps: c.literal_temps.clone(),
+            probe: Some(Box::new(probe)),
+        };
+        let mut errors: Vec<HelixError> = Vec::new();
+        macro_rules! keep {
+            ($e:expr) => {{
+                errors.push($e);
+                break;
+            }};
+        }
+        declare_passes!(checker, program, keep);
+        exec_all(&mut checker, program, &mut errors);
+        let globals = checker.env.iter().map(|(k, t)| (k.clone(), t.clone())).collect();
+        let probe = checker.probe.take().map(|b| *b).unwrap_or_default();
+        EditorCheck { errors, probe, globals, types: checker.types }
+    }
+}
+
+/// Check every statement, collecting each one's error: a value that failed is bound as
+/// `Unknown`, so its uses are not reported again.
+#[cfg(feature = "lsp")]
+fn exec_all<const PROBE: bool>(checker: &mut Checker<PROBE>, program: &[Stmt], errors: &mut Vec<HelixError>) {
+    for s in program {
+        if let Err(e) = checker.exec_stmt(s) {
+            errors.push(e);
+            if let Stmt::Assign { name, .. } = s {
+                checker.value_globals.insert(name.clone());
+                checker.env.insert(name.clone(), Type::Unknown);
+            }
+        }
+    }
+    crate::parser::forget_loop_locals();
+}
+
 /// [`check`]'s driver, answering the checker itself: its `specializations` counter is what
 /// the test of the specialization's bound reads.
 fn check_program(program: &[Stmt]) -> Result<Checker, HelixError> {
     let mut checker = Checker::new();
-    // Declare every top-level `fn` before checking any body, so a body may reference a peer
-    // defined below it (`fn even` calling `fn odd`) without the checker rejecting the file
-    // ahead of the engines. Only the SIGNATURE is declared here; bodies are checked in order
-    // below, so nothing is inferred from a definition that has not been read yet.
-    //
-    // A name that shadows a builtin is skipped, for the same reason the bytecode pre-pass
-    // skips it: the shadow is not retroactive, and declaring it here would type calls ABOVE
-    // the definition against the user's function — a wrong type handed to the JIT, not just a
-    // permissive check.
-    //
-    // A TOP-LEVEL `fn` IS BOUND ONCE, as a value binding is (`x = 1` then `x = 2` is
-    // refused). A second `fn` of the same name used to be dropped in silence, the first
-    // winning: the field build's `fn tag(n)` at line 65 and a `fn tag(v)` at line 606, same
-    // arity, no diagnostic at all — a header never set, and a test asserting against a
-    // function three lines above the one it defined (§1.59); with a different arity, an
-    // arity error at a call, in the callee's module, on a comment line. The loader
-    // namespaces each module's names, so only one file's own duplicates reach this.
-    let mut defined: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for s in program {
-        if let Stmt::Func { name, line, col, .. } = s {
-            if let Some(first) = defined.get(name.as_str()) {
-                let shown = crate::module::bare_name(name);
-                return Err(HelixError::new(
-                    format!("`{shown}` is defined twice: first at {}, and again here", crate::module::describe_line(*first)),
-                    *line,
-                    *col,
-                )
-                .hint(
-                    "a top-level name is bound once — `x = 1` then `x = 2` is refused the same way. Rename one of them, or delete the one the program does not mean.",
-                ));
-            }
-            defined.insert(name.as_str(), *line);
-        }
+    macro_rules! refuse {
+        ($e:expr) => {
+            return Err($e)
+        };
     }
-    for s in program {
-        if let Stmt::Func { name, params, defaults, ret, .. } = s
-            && crate::registry::lookup(name).is_none()
-        {
-            let param_types: Vec<Type> = params
-                .iter()
-                .map(|(_, ann)| ann.as_ref().map(ann_to_type).unwrap_or(Type::Unknown))
-                .collect();
-            let ret_ty = ret.as_ref().map(ann_to_type).unwrap_or(Type::Unknown);
-            checker.env.insert(
-                name.clone(),
-                Type::Function {
-                    params: param_types,
-                    ret: Box::new(ret_ty),
-                    required: params.len() - defaults.iter().flatten().count(),
-                    origin: Some(std::rc::Rc::from(name.as_str())),
-                },
-            );
-            checker.fn_globals.insert(name.clone());
-        }
-    }
-    // The same courtesy for top-level VALUE bindings, and for the same reason: a
-    // deferred body runs after the whole file has executed, so a constant table at
-    // the bottom is in scope for every function above it. Recorded as names only --
-    // `check_func` hoists them into the body's environment as `Unknown` and takes
-    // them out again, so top-level flow keeps rejecting a genuine use-before-binding.
-    for s in program {
-        if let Stmt::Assign { name, .. } = s {
-            checker.deferred_globals.insert(name.clone());
-        }
-    }
+    declare_passes!(checker, program, refuse);
     for s in program {
         checker.exec_stmt(s)?;
     }

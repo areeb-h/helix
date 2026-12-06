@@ -278,7 +278,7 @@ rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 [features]
 # HTTP data-fetching and the fast allocator are on by default; build with
 # `--no-default-features` for a network-free / system-allocator binary.
-default = ["http", "mimalloc", "native-df", "bio", "jit", "regex"]
+default = ["http", "mimalloc", "native-df", "bio", "jit", "regex", "lsp"]
 # Swap in the mimalloc global allocator (a pure runtime win; see src/main.rs).
 mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # `http_get` — fetch data over HTTP(S) from a Helix program.
@@ -379,6 +379,10 @@ desktop = ["dep:wry", "dep:tao", "dep:gtk"]
 postgres = ["dep:rustls", "dep:webpki-roots"]
 # `re_match` and friends on String.
 regex = ["dep:regex"]
+# `helix lsp`, the language server (ADR 0078): code and nothing else -- it uses serde_json,
+# url and sha2, which every build already has. In the default build only: a phone or a
+# server never edits code, so `mobile` and `appliance` leave it out.
+lsp = []
 
 [dev-dependencies]
 # Used only by the ignored `generate_*_index_fixture` tests to build the
