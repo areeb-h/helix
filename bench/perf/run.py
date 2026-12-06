@@ -240,7 +240,7 @@ def m_events(c, app):
     f = os.path.join(work, "frames.jsonl")
     class A: pass
     a = A(); a.out = work
-    dumps, stdout = callgrind([exe, E.event_app(a, app), "--events", E.EVENTS[app], "--cycles", "4", "--settle-ms", "300",
+    dumps, stdout = callgrind([exe, E.event_app(a, app), "--events", E.EVENTS[app], "--cycles", "4", "--settle-ms", "2000",
                                "--frame-timeout-ms", "60000", "--frames-out", f], EVENT_POINTS, work, "e")
     check = frames_digest(f, app in TIME_APPS)
     # Each event: the dump cut at its frame, after the one cut at its send (send -> frame).
