@@ -409,6 +409,40 @@ p_expr(toks, 0).node.k
         assert!(n <= 60, "{n} specializations for a 14-function parser: the guard is by name");
     }
 
+    /// The memo's key tells apart what the types' `Debug` text told apart: a name or a field
+    /// name that runs into what follows it, a field's type, an arity, a function's origin.
+    #[test]
+    fn memo_keys_differ_where_the_types_do() {
+        let rec = |fs: &[(&str, Type)]| Type::Record(fs.iter().map(|(k, t)| (k.to_string(), t.clone())).collect());
+        let fun = |origin: Option<&str>| Type::Function {
+            params: vec![Type::Int],
+            ret: Box::new(Type::Int),
+            required: 1,
+            origin: origin.map(std::rc::Rc::from),
+        };
+        let keys = [
+            memo_key("f", &[Type::Int]),
+            memo_key("f", &[Type::Float]),
+            memo_key("g", &[Type::Int]),
+            memo_key("f", &[Type::Int, Type::Int]),
+            memo_key("f", &[rec(&[("ab", Type::Int)])]),
+            memo_key("f", &[rec(&[("a", Type::Int)])]),
+            memo_key("f", &[rec(&[("a", Type::Float)])]),
+            memo_key("f", &[rec(&[("a", Type::Int), ("b", Type::Int)])]),
+            memo_key("f", &[Type::Array(Box::new(Type::Int))]),
+            memo_key("f", &[Type::Tuple(vec![Type::Int])]),
+            memo_key("f", &[fun(None)]),
+            memo_key("f", &[fun(Some("f"))]),
+            memo_key("f", &[fun(Some("g"))]),
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(memo_key("f", &[rec(&[("a", Type::Int)])]), keys[5]);
+    }
+
     /// `raise(…)` has the type `Never` — no value at all, dropped under `join` — so a
     /// constructor that validates inline keeps its shape (field build, 1.44a: `if bad then
     /// raise("…") else {rec}` widened to Unknown and the specialization answered nothing),

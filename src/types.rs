@@ -472,8 +472,9 @@ pub struct Checker {
     /// Specializations already computed, by function and argument-type tuple: the precise
     /// return type, or `None` when the body did not type under those arguments (the
     /// definition's permissive answer stands — specialization adds precision, never a
-    /// refusal).
-    specialized: FxHashMap<String, Option<Type>>,
+    /// refusal). Keyed by [`memo_key`], the name and types written compactly: a key made by
+    /// formatting them was most of the time a larger program spent checking.
+    specialized: FxHashMap<Vec<u8>, Option<Type>>,
     /// The functions whose bodies are being specialized right now, by NAME: a call to one —
     /// under ANY argument types — answers the stored signature. By name and not by argument
     /// tuple because a structurally recursive function hands itself a strictly larger type
@@ -507,6 +508,84 @@ pub struct Checker {
 pub struct FnBody {
     params: Vec<(String, Option<TypeAnn>)>,
     body: Expr,
+}
+
+/// The key [`Checker::specialized`] memoizes a specialization under: the function's name and
+/// the argument types, written as bytes that two different keys never share (every name is
+/// length-prefixed, every type starts with its own tag). One allocation, one hash over bytes
+/// and one comparison of bytes: the types' `Debug` text was most of the checker's time on a
+/// large record type, and keying by the types themselves kept a copy of every argument type
+/// alive until the checker was dropped, which the allocator then paid for again at exit.
+fn memo_key(name: &str, bind: &[Type]) -> Vec<u8> {
+    fn text(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn count(out: &mut Vec<u8>, n: usize) {
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+    fn ty(out: &mut Vec<u8>, t: &Type) {
+        match t {
+            Type::Int => out.push(0),
+            Type::Float => out.push(1),
+            Type::Num => out.push(2),
+            Type::String => out.push(3),
+            Type::Bool => out.push(4),
+            Type::Array(e) => {
+                out.push(5);
+                ty(out, e);
+            }
+            Type::Tuple(es) => {
+                out.push(6);
+                count(out, es.len());
+                for e in es {
+                    ty(out, e);
+                }
+            }
+            Type::Record(fs) => {
+                out.push(7);
+                count(out, fs.len());
+                for (k, v) in fs {
+                    text(out, k);
+                    ty(out, v);
+                }
+            }
+            Type::Tensor => out.push(8),
+            Type::DataFrame => out.push(9),
+            Type::GroupBy => out.push(10),
+            Type::Dna => out.push(11),
+            Type::Function { params, ret, required, origin } => {
+                out.push(12);
+                count(out, params.len());
+                for p in params {
+                    ty(out, p);
+                }
+                ty(out, ret);
+                count(out, *required);
+                match origin {
+                    None => out.push(0),
+                    Some(o) => {
+                        out.push(1);
+                        text(out, o);
+                    }
+                }
+            }
+            Type::AnyRecord => out.push(13),
+            Type::Dict => out.push(14),
+            Type::AnyTuple => out.push(15),
+            Type::AnyFunction => out.push(16),
+            Type::Unit => out.push(17),
+            Type::Missing => out.push(18),
+            Type::Unknown => out.push(19),
+            Type::Never => out.push(20),
+        }
+    }
+    let mut out = Vec::with_capacity(64);
+    text(&mut out, name);
+    for t in bind {
+        ty(&mut out, t);
+    }
+    out
 }
 
 /// The most specializations one `check` runs. Each is one body typing; a real program uses
@@ -823,7 +902,7 @@ impl Checker {
         if !informative {
             return None;
         }
-        let key = format!("{name}|{bind:?}");
+        let key = memo_key(name, &bind);
         if let Some(memo) = self.specialized.get(&key) {
             return memo.clone();
         }
