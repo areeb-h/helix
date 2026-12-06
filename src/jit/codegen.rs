@@ -1049,7 +1049,9 @@ impl<'p> Engine<'p> {
 /// A unit with the background compiler, in the order it answers.
 enum Waiting<'p> {
     Site(Spec, usize, FuncId),
-    Fn(String, FnUnits<'p>),
+    /// A function, and whether it waits for an answer of its own: one whose units a kernel
+    /// handed over already waits only for the units ahead of it.
+    Fn(String, FnUnits<'p>, bool),
 }
 
 /// The lazy JIT's state (ADR 0090): the program, the compiler once something is hot, and
@@ -1098,10 +1100,23 @@ impl<'p> Lazy<'p> {
         }
         let c = self.compiler.as_mut()?;
         let threaded = self.worker.is_some();
-        let background = threaded && *self.background.get_or_insert_with(|| rayon::current_num_threads() > 1);
+        let background = threaded && *self.background.get_or_insert_with(may_use_threads);
         Some((c, background, threaded))
     }
 
+}
+
+/// Whether Helix may use more than one thread: what the size of its thread pool will be, read
+/// the way the pool reads it, without building the pool (which starts its threads).
+fn may_use_threads() -> bool {
+    let set = |v: &str| crate::launch::var(v).and_then(|s| s.trim().parse::<usize>().ok()).filter(|&n| n > 0);
+    let n = set("HELIX_THREADS")
+        .or_else(|| set("RAYON_NUM_THREADS"))
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+    n > 1
+}
+
+impl<'p> Lazy<'p> {
     /// Hand a batch to the compiler thread. A batch that cannot be handed over leaves
     /// declared functions without a definition, so nothing compiles after it.
     fn send(&mut self, batch: Vec<(FuncId, cranelift_codegen::ir::Function)>) -> bool {
@@ -1112,33 +1127,36 @@ impl<'p> Lazy<'p> {
 
     /// Install what the compiler thread has finished; with `block`, everything handed to it.
     fn poll(&mut self, tables: &Tables, block: bool) {
-        while !self.waiting.is_empty() {
-            let Some(w) = &self.worker else { return };
-            let answer = if block {
-                w.done.recv().ok()
+        while let Some(front) = self.waiting.front() {
+            let ok = if matches!(front, Waiting::Fn(_, _, false)) {
+                true
             } else {
-                match w.done.try_recv() {
-                    Ok(a) => Some(a),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+                let Some(w) = &self.worker else { return };
+                let answer = if block {
+                    w.done.recv().ok()
+                } else {
+                    match w.done.try_recv() {
+                        Ok(a) => Some(a),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+                    }
+                };
+                let Some(c) = self.compiler.as_mut() else { return };
+                match answer {
+                    Some(Some(done)) => done.iter().all(|f| c.define_compiled(f)),
+                    _ => false,
                 }
             };
             let unit = self.waiting.pop_front();
             let Some(c) = self.compiler.as_mut() else { return };
-            let ok = match answer {
-                Some(Some(done)) => done.iter().all(|f| c.define_compiled(f)),
-                _ => false,
-            };
-            if !ok {
-                c.broken = true;
-            }
+            c.broken |= !ok;
             let ok = c.finalize();
             self.dead |= !ok;
             match unit {
                 Some(Waiting::Site(spec, i, id)) => {
                     tables.slots[spec as usize][i].set(Slot::Done(ok.then(|| c.ptr(id))));
                 }
-                Some(Waiting::Fn(name, u)) => {
+                Some(Waiting::Fn(name, u, _)) => {
                     if ok {
                         c.install_fn(tables, &name, &u);
                     } else {
@@ -1221,7 +1239,7 @@ impl<'p> Lazy<'p> {
             c.deferred = Some(Vec::new());
             let u = c.function(name);
             let batch = c.deferred.take().unwrap_or_default();
-            if batch.is_empty() {
+            if batch.is_empty() && self.waiting.is_empty() {
                 // Nothing new to compile: what it has is finalized already (a kernel called it).
                 let ok = c.finalize();
                 if ok {
@@ -1233,12 +1251,14 @@ impl<'p> Lazy<'p> {
                 self.fns.insert(name.to_string(), true);
                 return true;
             }
-            if !self.send(batch) {
+            // With nothing new, its units are on their way with a kernel that called it.
+            let answers = !batch.is_empty();
+            if answers && !self.send(batch) {
                 tables.fns.borrow_mut().remove(name);
                 self.fns.insert(name.to_string(), true);
                 return true;
             }
-            self.waiting.push_back(Waiting::Fn(name.to_string(), u));
+            self.waiting.push_back(Waiting::Fn(name.to_string(), u, answers));
             self.fns.insert(name.to_string(), false);
             if background {
                 return false;
