@@ -2992,6 +2992,92 @@ fn mixt_cond_ok(
 }
 
 fn value_eligible_cap(e: &Expr, eligible: &impl FnNames, locals: &HashSet<&str>, caps: &mut Vec<String>) -> bool {
+    value_eligible_cap_lb(e, eligible, locals, caps, &[])
+}
+
+fn cond_eligible_cap(e: &Expr, eligible: &impl FnNames, locals: &HashSet<&str>, caps: &mut Vec<String>) -> bool {
+    cond_eligible_cap_lb(e, eligible, locals, caps, &[], true)
+}
+
+/// The most elements `range` builds before it raises instead (`interp::int_range`).
+pub(crate) const RANGE_MAX_LEN: i64 = 100_000_000;
+
+/// Whether a kernel predicate holds a loop (`range(a, b).all(...)`), which needs a way to
+/// stop where the walker raises: only filter and search kernels have one (they return -1).
+pub(crate) fn cond_has_loop(e: &Expr) -> bool {
+    let mut found = false;
+    crate::visit::walk_expr(e, &mut |x| found |= matches!(x, Expr::Method { .. }));
+    found
+}
+
+/// A predicate a fused pipeline can take: a capture-free filter predicate with no loop,
+/// since a fused kernel has neither captures nor a way to stop. The bytecode compiler
+/// (`fusion_stage`) and the JIT (`fusion_eligible`) both ask this, so they agree.
+pub fn filter_kernel_fusable(body: &Expr, binder: &str, fns: &impl FnNames) -> bool {
+    filter_kernel_eligible(body, binder, fns).is_some_and(|c| c.is_empty()) && !cond_has_loop(body)
+}
+
+/// Marks in [`eligible_set`]: `isqrt` and `range` are the builtins (no user function has the
+/// name), so a kernel may compile them.
+pub(crate) const ISQRT_BUILTIN: &str = "isqrt#builtin";
+pub(crate) const RANGE_BUILTIN: &str = "range#builtin";
+
+/// The least value `lb` proves for `name`, where it proves one.
+fn lower_bound(lb: &[(&str, i64)], name: &str) -> Option<i64> {
+    lb.iter().filter(|(n, _)| *n == name).map(|(_, v)| *v).max()
+}
+
+/// What a TRUE condition `c` proves about names' least values: `k > 1` proves `k >= 2`.
+/// Only `Int` comparisons of a name with a constant, and `and` of them, count.
+fn cond_lower_bounds<'e>(c: &'e Expr, out: &mut Vec<(&'e str, i64)>) {
+    match c {
+        Expr::Binary { op: BinOp::And, left, right, .. } => {
+            cond_lower_bounds(left, out);
+            cond_lower_bounds(right, out);
+        }
+        Expr::Binary { op, left, right, .. } => match (&**left, &**right) {
+            (Expr::Ident { name, .. }, Expr::Int(n)) => match op {
+                BinOp::Gt => out.extend(n.checked_add(1).map(|v| (name.as_str(), v))),
+                BinOp::Ge | BinOp::Eq => out.push((name.as_str(), *n)),
+                _ => {}
+            },
+            (Expr::Int(n), Expr::Ident { name, .. }) => match op {
+                BinOp::Lt => out.extend(n.checked_add(1).map(|v| (name.as_str(), v))),
+                BinOp::Le | BinOp::Eq => out.push((name.as_str(), *n)),
+                _ => {}
+            },
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// Whether a condition holds something that may be evaluated only where the walker evaluates
+/// it — a loop, `isqrt`, a division by a name — so that `and`/`or` around it must
+/// short-circuit as the walker's do (the codegen branches there, see `gen_cond`).
+pub(crate) fn cond_needs_order(e: &Expr) -> bool {
+    let mut found = false;
+    crate::visit::walk_expr(e, &mut |x| {
+        found |= match x {
+            Expr::Method { .. } => true,
+            Expr::Call { name, .. } => name == "isqrt",
+            Expr::Binary { op: BinOp::Mod | BinOp::FloorDiv, right, .. } => !matches!(**right, Expr::Int(_)),
+            _ => false,
+        }
+    });
+    found
+}
+
+/// [`value_eligible_cap`] knowing the least values `lb` proves (see [`cond_lower_bounds`]),
+/// which admit `%` and `//` by a name proven at least 1 and `isqrt` of a name proven at
+/// least 0: neither can then fail, so the kernel needs no way to.
+fn value_eligible_cap_lb(
+    e: &Expr,
+    eligible: &impl FnNames,
+    locals: &HashSet<&str>,
+    caps: &mut Vec<String>,
+    lb: &[(&str, i64)],
+) -> bool {
     match e {
         Expr::Int(_) => true,
         // Float literals need the (dormant) f64 specialization; not this i64 kernel.
@@ -3011,19 +3097,20 @@ fn value_eligible_cap(e: &Expr, eligible: &impl FnNames, locals: &HashSet<&str>,
         Expr::Binary { op, left, right, .. } => {
             let op_ok = match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul => true,
-                // `%` only by a positive integer constant (total `rem_euclid`, no `%0`).
-                BinOp::Mod => matches!(**right, Expr::Int(n) if n > 0),
+                // `%` only by a positive integer constant (total `rem_euclid`, no `%0`), or by a
+                // name proven at least 1.
+                BinOp::Mod => positive_divisor(right, lb),
                 // Bitwise ops are unconditionally i64-closed (this is the i64 kernel).
                 BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => true,
                 // `<<`/`>>` only by an in-range constant (0..=63); `//` only by a
                 // positive constant — same safe subset as `value_eligible` above.
                 BinOp::Shl | BinOp::Shr => matches!(**right, Expr::Int(n) if (0..=63).contains(&n)),
-                BinOp::FloorDiv => matches!(**right, Expr::Int(n) if n > 0),
+                BinOp::FloorDiv => positive_divisor(right, lb),
                 _ => false, // `/` excluded: not i64-closed; native fdiv diverges on /0
             };
             op_ok
-                && value_eligible_cap(left, eligible, locals, caps)
-                && value_eligible_cap(right, eligible, locals, caps)
+                && value_eligible_cap_lb(left, eligible, locals, caps, lb)
+                && value_eligible_cap_lb(right, eligible, locals, caps, lb)
         }
         // Unary negation, admitted for exactly the reason `value_eligible` (the
         // capture-free twin) already admits it: `gen_value`'s `Neg` arm lowers it to
@@ -3035,44 +3122,119 @@ fn value_eligible_cap(e: &Expr, eligible: &impl FnNames, locals: &HashSet<&str>,
         // defect signature this project hunts. At 8M elements, bit-identical results:
         //     xs.map(-it)        0.43s   vs   xs.map(0 - it)      0.05s
         //     xs.map(-(it + 1))  0.48s   vs   xs.map((0 - it) - 1) 0.06s
-        Expr::Unary { op: UnOp::Neg, expr, .. } => value_eligible_cap(expr, eligible, locals, caps),
+        Expr::Unary { op: UnOp::Neg, expr, .. } => value_eligible_cap_lb(expr, eligible, locals, caps, lb),
+        // `isqrt` of a name proven at least 0, or of a constant at least 0: the walker raises
+        // only below 0.
+        Expr::Call { name, args, .. }
+            if name == "isqrt" && args.len() == 1 && eligible.contains(ISQRT_BUILTIN) =>
+        {
+            let nonneg = match &args[0] {
+                Expr::Int(n) => *n >= 0,
+                Expr::Ident { name, .. } => lower_bound(lb, name).is_some_and(|v| v >= 0),
+                _ => false,
+            };
+            nonneg && value_eligible_cap_lb(&args[0], eligible, locals, caps, lb)
+        }
         Expr::Call { name, args, .. } => {
             eligible.contains(name.as_str())
                 && jit_builtin_arity_ok(name, args.len())
-                && args.iter().all(|a| value_eligible_cap(a, eligible, locals, caps))
+                && args.iter().all(|a| value_eligible_cap_lb(a, eligible, locals, caps, lb))
         }
         Expr::If { cond, then_branch, else_branch, .. } => {
-            cond_eligible_cap(cond, eligible, locals, caps)
-                && value_eligible_cap(then_branch, eligible, locals, caps)
-                && value_eligible_cap(else_branch, eligible, locals, caps)
+            cond_eligible_cap_lb(cond, eligible, locals, caps, lb, false)
+                && value_eligible_cap_lb(then_branch, eligible, locals, caps, lb)
+                && value_eligible_cap_lb(else_branch, eligible, locals, caps, lb)
         }
         Expr::Let { bindings, body, .. } => {
             let mut locals2 = locals.clone();
+            let mut lb2: Vec<(&str, i64)> = lb.to_vec();
             for (n, v) in bindings {
-                if !value_eligible_cap(v, eligible, &locals2, caps) {
+                if !value_eligible_cap_lb(v, eligible, &locals2, caps, &lb2) {
                     return false;
                 }
                 locals2.insert(n.as_str());
+                lb2.retain(|(m, _)| m != n);
             }
-            value_eligible_cap(body, eligible, &locals2, caps)
+            value_eligible_cap_lb(body, eligible, &locals2, caps, &lb2)
         }
         _ => false,
     }
 }
 
-fn cond_eligible_cap(e: &Expr, eligible: &impl FnNames, locals: &HashSet<&str>, caps: &mut Vec<String>) -> bool {
+/// [`cond_eligible_cap`] knowing the least values `lb` proves. Adds what trial division
+/// needs (`k > 1 and (2..isqrt(k) + 1).all(d => k % d != 0)`, k6): `.all`/`.any` over
+/// `range(a, b)` with a one-parameter predicate, as a loop that stops where the walker's
+/// does; the right side of an `and` knowing what its left side proves; and the binder of a
+/// range that starts at a constant knowing it is at least that. `loops`: whether this
+/// condition may hold a loop — not the condition of an `if` in a value, whose codegen has
+/// no way to stop where the walker raises.
+fn cond_eligible_cap_lb(
+    e: &Expr,
+    eligible: &impl FnNames,
+    locals: &HashSet<&str>,
+    caps: &mut Vec<String>,
+    lb: &[(&str, i64)],
+    loops: bool,
+) -> bool {
     match e {
+        Expr::Binary { op: BinOp::And, left, right, .. } => {
+            let mut lb2 = lb.to_vec();
+            cond_lower_bounds(left, &mut lb2);
+            cond_eligible_cap_lb(left, eligible, locals, caps, lb, loops)
+                && cond_eligible_cap_lb(right, eligible, locals, caps, &lb2, loops)
+        }
+        Expr::Method { recv, name, args, named, .. }
+            if loops
+                && matches!(name.as_str(), "all" | "any")
+                && args.len() == 1
+                && named.is_empty()
+                && eligible.contains(RANGE_BUILTIN) =>
+        {
+            let Expr::Call { name: rn, args: rargs, .. } = &**recv else { return false };
+            if rn != "range" || rargs.len() != 2 {
+                return false;
+            }
+            let (params, body) = crate::interp::comprehension_params(&args[0]);
+            if params.len() != 1
+                || !value_eligible_cap_lb(&rargs[0], eligible, locals, caps, lb)
+                || !value_eligible_cap_lb(&rargs[1], eligible, locals, caps, lb)
+            {
+                return false;
+            }
+            let d = params[0].as_str();
+            let mut locals2 = locals.clone();
+            locals2.insert(d);
+            let mut lb2: Vec<(&str, i64)> = lb.iter().copied().filter(|(n, _)| *n != d).collect();
+            let start = match &rargs[0] {
+                Expr::Int(a) => Some(*a),
+                Expr::Ident { name, .. } => lower_bound(lb, name),
+                _ => None,
+            };
+            if let Some(a) = start {
+                lb2.push((d, a));
+            }
+            cond_eligible_cap_lb(body, eligible, &locals2, caps, &lb2, loops)
+        }
         // `and`/`or` in condition position (see `cond_eligible`); recurse through the
         // capture-collecting twin so captured names inside the operands are still found.
         Expr::Binary { op: BinOp::And | BinOp::Or, left, right, .. } => {
-            cond_eligible_cap(left, eligible, locals, caps)
-                && cond_eligible_cap(right, eligible, locals, caps)
+            cond_eligible_cap_lb(left, eligible, locals, caps, lb, loops)
+                && cond_eligible_cap_lb(right, eligible, locals, caps, lb, loops)
         }
         Expr::Binary { op, left, right, .. } => {
             matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::Eq | BinOp::Ne)
-                && value_eligible_cap(left, eligible, locals, caps)
-                && value_eligible_cap(right, eligible, locals, caps)
+                && value_eligible_cap_lb(left, eligible, locals, caps, lb)
+                && value_eligible_cap_lb(right, eligible, locals, caps, lb)
         }
+        _ => false,
+    }
+}
+
+/// A divisor `%` and `//` cannot fail on: a positive constant, or a name proven at least 1.
+fn positive_divisor(e: &Expr, lb: &[(&str, i64)]) -> bool {
+    match e {
+        Expr::Int(n) => *n > 0,
+        Expr::Ident { name, .. } => lower_bound(lb, name).is_some_and(|v| v >= 1),
         _ => false,
     }
 }
@@ -3203,6 +3365,13 @@ pub(crate) fn eligible_set<'a>(funcs: &[FnDef<'a>], kind: NumKind) -> HashSet<&'
     for (name, _) in JIT_SCALAR_BUILTINS {
         if !funcs.iter().any(|f| f.name == *name) {
             eligible.insert(name);
+        }
+    }
+    // `isqrt` and `range` under marks no call can name: a kernel condition may use them as
+    // the builtins only where they are (see `cond_eligible_cap_lb`).
+    for (name, mark) in [("isqrt", ISQRT_BUILTIN), ("range", RANGE_BUILTIN)] {
+        if !funcs.iter().any(|f| f.name == name) {
+            eligible.insert(mark);
         }
     }
     loop {

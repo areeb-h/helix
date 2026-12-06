@@ -916,6 +916,62 @@
     /// to the walker's own functions on two promoted arguments; `clamp` returns one of its
     /// arguments, keeps its kind, and poisons where the walker raises (`lo > hi`), so the
     /// bytecode loop raises the walker's error at the walker's element.
+    /// Trial division (k6): `all`/`any` over a range inside a kernel predicate, as a loop that
+    /// stops where the walker's does, with `isqrt` and `%` by the loop's binder admitted where
+    /// what comes before proves them safe. Each source is checked on the three engines; the
+    /// ones that should compile are checked to engage through the filter or search runner.
+    #[test]
+    fn range_loops_in_kernel_predicates_agree_and_engage() {
+        let prime = "fn is_prime(k) = k > 1 and (2..isqrt(k) + 1).all(d => k % d != 0)\n";
+        let engage = [
+            (format!("{prime}(2..2000).filter(k => is_prime(k)).count()"), "run_filter_kernel_range"),
+            (format!("{prime}(-50..60).filter(k => is_prime(k))"), "run_filter_kernel_range"),
+            (format!("{prime}[0, 1, 2, -7, 97, 91, 4611686018427387903].filter(k => is_prime(k))"), "run_filter_kernel"),
+            (format!("{prime}(2..50).any(k => k > 40 and is_prime(k))"), "run_search_kernel_range"),
+            ("(90..96).all(k => k < 2 or (2..k).any(d => k % d == 0))".to_string(), "run_search_kernel_range"),
+            ("(0..20).filter(k => (5..k).any(d => d == 7))".to_string(), "run_filter_kernel_range"),
+            ("(1..30).filter(k => (2..k).all(d => k % d != 0 or d > 3))".to_string(), "run_filter_kernel_range"),
+            ("m = 7\n(1..50).filter(k => (2..m).all(d => k % d != 0))".to_string(), "run_filter_kernel_range"),
+            ("(1..40).filter(k => (1..k).any(d => (d..k).all(e => e * d != k)))".to_string(), "run_filter_kernel_range"),
+            ("(0..9).filter(k => k >= 3 and (1..isqrt(k) + 1).any(d => k // d == 1 or d == 2))".to_string(), "run_filter_kernel_range"),
+            ("[1, 100000000].filter(k => (0..k).any(d => d == 0))".to_string(), "run_filter_kernel"),
+            ("(1..12).filter(k => k > 5 or (2..k).all(d => k % d != 0))".to_string(), "run_filter_kernel_range"),
+        ];
+        for (src, runner) in &engage {
+            let tw = run_tw(src);
+            assert!(tw.is_ok(), "`{src}`: {tw:?}");
+            assert_eq!(tw, run_vm(src), "tw vs vm: {src}");
+            crate::jit::reset_runners_called();
+            assert_eq!(tw, run_vm_jit(src), "tw vs jit: {src}");
+            assert!(crate::jit::runners_called().contains(runner), "`{src}` did not engage `{runner}`");
+        }
+        assert_eq!(run_vm_jit(&engage[0].0).unwrap(), "303");
+        // Not provable, so not compiled, and the engines agree on the error where there is one:
+        // `isqrt` of what may be negative, `%` by a binder that may be 0, a range of over 100
+        // million elements part-way (the kernel stops, the loop raises at that element), a
+        // user `isqrt`, and a predicate in an `if`.
+        for src in [
+            "(-5..5).filter(k => (2..isqrt(k) + 1).all(d => k % d != 0))",
+            "(1..10).filter(k => (0..k).all(d => k % d != 0))",
+            "(1..10).filter(k => (2..k).all(d => k % (d - 2) != 0))",
+            "[1, 200000000].filter(k => (0..k).any(d => d == 5))",
+            "[1, 200000000].any(k => (0..k).any(d => d == 5))",
+            "(1..3).filter(k => (0..k * 100000000).any(d => d == 5))",
+            "[100000001, 1].filter(k => (0..k).any(d => d == 0))",
+            "[-9223372036854775807, 9223372036854775807].filter(k => (k..9223372036854775807).any(d => d == 0))",
+            "fn isqrt(x) = x + 1\n(2..30).filter(k => k > 1 and (2..isqrt(k)).all(d => k % d != 0))",
+            "(2..30).filter(k => (if (2..k).all(d => k % d != 0) then 1 else 0) == 1)",
+            "(0..0).filter(k => (2..k).all(d => k % d != 0))",
+            "[].filter(k => (2..k).all(d => k % d != 0))",
+        ] {
+            assert_eq!(run_tw(src), run_vm(src), "tw vs vm: {src}");
+            assert_eq!(run_tw(src), run_vm_jit(src), "tw vs jit: {src}");
+            assert_eq!(vm_jit_err_msg(src), tw_err_msg(src), "error: {src}");
+        }
+        assert!(run_tw("[1, 200000000].filter(k => (0..k).any(d => d == 5))").is_err());
+        assert!(run_tw("[1, 100000000].filter(k => (0..k).any(d => d == 0))").is_ok());
+    }
+
     #[test]
     fn hypot_two_argument_log_and_clamp_in_kernels_agree_and_engage() {
         let pre = "xs = [0.5, 1.5, 2.25, 0.1, 0.9]\ns = 0.5\nn = 3\n";

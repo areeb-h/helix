@@ -448,7 +448,7 @@ fn sieve_primes(n: i64) -> Vec<i64> {
 /// Integer square root: the largest `x >= 0` with `x*x <= n`. Caller guarantees `n >= 0`.
 /// An f64 seed corrected in i128 — exact even near `i64::MAX`, where `sqrt() as i64` can be
 /// off by one and the verification `x*x` would overflow i64.
-fn isqrt_i64(n: i64) -> i64 {
+pub(crate) fn isqrt_i64(n: i64) -> i64 {
     if n < 2 {
         return n;
     }

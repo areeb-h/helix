@@ -669,13 +669,13 @@ pub unsafe fn run_filter_kernel_range(
     step: i64,
     len: usize,
     caps: &[i64],
-) -> Vec<i64> {
+) -> Option<Vec<i64>> {
     #[cfg(test)]
     note_runner("run_filter_kernel_range");
     note_native_call();
     let mut dst = vec![0i64; len];
     if len == 0 {
-        return dst;
+        return Some(dst);
     }
     // SAFETY: the caller guarantees `ptr` is a finalized filter kernel `extern "C" fn(*const i64,
     // *mut i64, i64, *const i64) -> i64` (the kept count), so this transmute names its real
@@ -694,10 +694,15 @@ pub unsafe fn run_filter_kernel_range(
         scratch.extend((0..n).map(|k| at(base + k)));
         let kept =
             f(scratch.as_ptr(), dst[kept_total..].as_mut_ptr(), n as i64, caps.as_ptr());
+        // -1: the predicate stopped where the walker raises (`cond_has_loop`); the caller
+        // reruns the bytecode loop.
+        if kept < 0 {
+            return None;
+        }
         kept_total += kept as usize;
     }
     dst.truncate(kept_total);
-    dst
+    Some(dst)
 }
 
 /// Run a RAISING map kernel (body contains a rounder — see `ArrayKernel::raises`) over a
@@ -983,13 +988,13 @@ pub unsafe fn run_filter_kernel_f64(
 /// `ptr` is a finalized `extern "C" fn(*const i64 src, *mut i64 dst, i64 len, *const i64 caps)
 /// -> i64` from `define_array_kernel` (it returns the kept count), and `caps` has one slot per
 /// capture the kernel reads.
-pub unsafe fn run_filter_kernel(ptr: *const u8, src: &[i64], caps: &[i64]) -> Vec<i64> {
+pub unsafe fn run_filter_kernel(ptr: *const u8, src: &[i64], caps: &[i64]) -> Option<Vec<i64>> {
     #[cfg(test)]
     note_runner("run_filter_kernel");
     note_native_call();
     let mut dst = vec![0i64; src.len()];
     if src.is_empty() {
-        return dst;
+        return Some(dst);
     }
     // SAFETY: the caller guarantees `ptr` is a finalized i64 filter kernel from
     // `define_array_kernel`, `extern "C" fn(*const i64, *mut i64, i64, *const i64) -> i64` (the
@@ -999,8 +1004,12 @@ pub unsafe fn run_filter_kernel(ptr: *const u8, src: &[i64], caps: &[i64]) -> Ve
     let f: extern "C" fn(*const i64, *mut i64, i64, *const i64) -> i64 =
         unsafe { std::mem::transmute(ptr) };
     let kept = f(src.as_ptr(), dst.as_mut_ptr(), src.len() as i64, caps.as_ptr());
+    // -1: stopped where the walker raises (see `run_filter_kernel_range`).
+    if kept < 0 {
+        return None;
+    }
     dst.truncate(kept as usize);
-    dst
+    Some(dst)
 }
 
 /// Run a fused `Collect` pipeline over `src` (`fn(src,dst,len)->kept`), returning the
@@ -1216,6 +1225,11 @@ pub extern "C" fn jit_host_log_base(x: f64, base: f64) -> f64 {
     x.log(base)
 }
 
+/// `isqrt(n)` for an `n` a kernel has proven at least 0: the walker's own `isqrt_i64`.
+pub extern "C" fn jit_host_isqrt(n: i64) -> i64 {
+    crate::interp::builtins::isqrt_i64(n)
+}
+
 /// The two-argument host functions by the Helix name a body calls. Each promotes both
 /// arguments to `Float` (the walker's `two_nums`), answers a `Float` and never raises, so the
 /// analyses admit them where they admit the unary ones; `HostFns` declares exactly these and
@@ -1239,18 +1253,21 @@ pub fn jit_host_unary(name: &str) -> Option<extern "C" fn(f64) -> f64> {
 ///
 /// SAFETY: `ptr` is a finalized `extern "C" fn(*const i64, i64, *const i64, i64) -> i64` from a
 /// `Search`-shaped `define_array_kernel` over an `Int` element.
-pub unsafe fn run_search_kernel(ptr: *const u8, src: &[i64], caps: &[i64], want: bool) -> bool {
+pub unsafe fn run_search_kernel(ptr: *const u8, src: &[i64], caps: &[i64], want: bool) -> Option<bool> {
     #[cfg(test)]
     note_runner("run_search_kernel");
     note_native_call();
     if src.is_empty() {
-        return false;
+        return Some(false);
     }
     // SAFETY: the caller guarantees `ptr` is a finalized Int search kernel, `extern "C" fn(*const
     // i64, i64, *const i64, i64) -> i64`; the call passes non-empty `src` with its own length and
     // `caps`, which the kernel only reads.
     let f: extern "C" fn(*const i64, i64, *const i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
-    f(src.as_ptr(), src.len() as i64, caps.as_ptr(), want as i64) < src.len() as i64
+    // -1: the predicate stopped where the walker raises (`cond_has_loop`): `None`, and the
+    // caller reruns the bytecode loop.
+    let at = f(src.as_ptr(), src.len() as i64, caps.as_ptr(), want as i64);
+    (at >= 0).then_some(at < src.len() as i64)
 }
 
 /// The RANGE-source twin of [`run_search_kernel`]: values are generated into a reused scratch
@@ -1265,12 +1282,12 @@ pub unsafe fn run_search_kernel_range(
     len: usize,
     caps: &[i64],
     want: bool,
-) -> bool {
+) -> Option<bool> {
     #[cfg(test)]
     note_runner("run_search_kernel_range");
     note_native_call();
     if len == 0 {
-        return false;
+        return Some(false);
     }
     // SAFETY: as `run_search_kernel`: `ptr` is `extern "C" fn(*const i64, i64, *const i64, i64) ->
     // i64`; each call below passes a scratch of exactly `n` generated values with that length, and
@@ -1283,11 +1300,15 @@ pub unsafe fn run_search_kernel_range(
         let n = CH.min(len - base);
         scratch.clear();
         scratch.extend((0..n).map(|k| at(base + k)));
-        if f(scratch.as_ptr(), n as i64, caps.as_ptr(), want as i64) < n as i64 {
-            return true;
+        let at = f(scratch.as_ptr(), n as i64, caps.as_ptr(), want as i64);
+        if at < 0 {
+            return None;
+        }
+        if at < n as i64 {
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 /// Run the f64 (`Floats`-source) SEARCH kernel. `None` means the predicate POISONED — an

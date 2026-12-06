@@ -3007,9 +3007,9 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                                 // `search_kernels[skidx].captures.len()`, so one slot per capture.
                                 // The runner generates each chunk into its own scratch and passes
                                 // that chunk's length.
-                                (Some(p), Some(c)) => Some(Some(unsafe {
+                                (Some(p), Some(c)) => Some(unsafe {
                                     crate::jit::run_search_kernel_range(p, *start, *step, *len, c, *want)
-                                })),
+                                }),
                                 _ => None,
                             }
                         }
@@ -3017,7 +3017,7 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                             (Some(p), Some(c)) => {
                                 // SAFETY: as above, over the `Ints` buffer `v`, borrowed from the
                                 // receiver still on the stack, with its own length.
-                                Some(Some(unsafe { crate::jit::run_search_kernel(p, v, c, *want) }))
+                                Some(unsafe { crate::jit::run_search_kernel(p, v, c, *want) })
                             }
                             _ => None,
                         },
@@ -3071,13 +3071,12 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                 let range_taken = if let (Some(j), Some((rs, rstep, rlen))) = (jit, filt_range)
                     && let Some(p) = j.filter_kernel(fkidx)
                     && let Some(c) = fcaps.as_deref()
-                {
                     // SAFETY: `p` is `j.filter_kernel(fkidx)`, `fn(*const i64, *mut i64, i64,
                     // *const i64) -> i64` (filter builds never take a poison param); `c` is
                     // `int_scalar_caps` of the `fcap_vals` split off by the kernel's capture count,
                     // one slot per capture.
-                    let out =
-                        unsafe { crate::jit::run_filter_kernel_range(p, rs, rstep, rlen, c) };
+                    && let Some(out) = unsafe { crate::jit::run_filter_kernel_range(p, rs, rstep, rlen, c) }
+                {
                     stack.pop(); // the lazy range receiver
                     stack.push(Value::int_array(out));
                     ip = *after as usize;
@@ -3100,11 +3099,11 @@ fn exec(program: &Program, jit: Option<&crate::jit::Jit>) -> Result<Vec<Value>, 
                         let arr = stack.pop().unwrap();
                         if let Value::Array(a) = &arr
                             && let crate::value::ArrayData::Ints(v) = &**a
-                        {
                             // SAFETY: as above, over the `Ints` buffer `v` borrowed from `arr`;
                             // `ptr` is only `Some` when `fcaps` was, so `c` is the real caps, never
                             // the `&[]` default.
-                            let out = unsafe { crate::jit::run_filter_kernel(ptr, v, c) };
+                            && let Some(out) = unsafe { crate::jit::run_filter_kernel(ptr, v, c) }
+                        {
                             stack.push(Value::int_array(out));
                             ip = *after as usize;
                         } else {
