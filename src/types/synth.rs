@@ -5,7 +5,7 @@
 
 use super::*;
 
-impl super::Checker {
+checker_impl! {
     pub(super) fn synth_unary(
         &mut self,
         op: &UnOp,

@@ -99,6 +99,8 @@ mod db;
 mod deep;
 mod pg;
 mod jitexplain;
+#[cfg(feature = "lsp")]
+mod lsp;
 mod launch;
 mod json;
 mod lattice;

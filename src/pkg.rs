@@ -853,6 +853,21 @@ fn cache_root() -> Result<PathBuf, HelixError> {
     Ok(base.join("helix").join("cache"))
 }
 
+/// The cache directory, for the language server, which keeps std's text under it (ADR 0078):
+/// [`cache_root`], so the two can never disagree. A build without `http` has no download cache,
+/// and the server then has nowhere to put std's text (definitions into std are not offered).
+#[cfg(feature = "lsp")]
+pub(crate) fn helix_cache_dir() -> Option<PathBuf> {
+    #[cfg(feature = "http")]
+    {
+        cache_root().ok()
+    }
+    #[cfg(not(feature = "http"))]
+    {
+        None
+    }
+}
+
 fn err(msg: String) -> HelixError {
     HelixError::new(msg, 0, 0)
 }
