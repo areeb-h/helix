@@ -54,27 +54,4 @@ ignore = [
     # change.
     "RUSTSEC-2026-0176",
     "RUSTSEC-2026-0177",
-
-    # ---------------------------------------------------------------- curve25519-dalek
-    # RUSTSEC-2026-0620 — scalar multiplication on an attacker-chosen Edwards/Ristretto point
-    # can be computed wrongly by the AVX-512 (IFMA) backend; via ed25519-dalek, at worst a
-    # valid signature under an attacker-chosen key reads as invalid. Fixed in 5.1.0.
-    #
-    # NOT IN ANY BUILD THIS PROJECT MAKES, and checked in the binary, not argued: in 5.0.0 the
-    # AVX-512 backend is compiled only with `--cfg curve25519_dalek_backend="avx512"`, or with
-    # `target-feature=+avx512ifma,+avx512vl` / `-C target-cpu=native` on an AVX-512 machine.
-    # Helix sets none of these (the only rustflags are musl's `+crt-static` and the gate's
-    # mold linker), and the gate binary of 2026-11-29 holds `backend::serial` and
-    # `backend::vector::avx2` symbols and no `ifma`/`avx512` symbol at all. The bug is
-    # x86-64-only, so the phone builds are unaffected whatever their flags.
-    #
-    # THE FIX IS NOT YET REACHABLE UNDER THIS TREE'S RULES: 5.1.0 was published
-    # 2026-11-29T06:38Z, inside the 7-day `global-min-publish-age` cooldown
-    # (.cargo/config.toml). The cooldown's override is for an urgent fix; this is not one for
-    # Helix, and taking a crypto crate hours after release is the supply-chain risk the
-    # cooldown exists to refuse. Listed by the owner's decision (2026-11-29). EXPIRES
-    # 2026-12-06: on or after that date run `cargo update -p curve25519-dalek --precise 5.1.0`
-    # and delete this entry. A host that embeds Helix and builds with `-C target-cpu=native` on
-    # AVX-512 hardware IS affected until then and should take 5.1.0 itself (docs/embedding.md).
-    "RUSTSEC-2026-0620",
 ]

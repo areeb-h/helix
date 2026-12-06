@@ -9,14 +9,12 @@
   the `snap`, `zstd`, `lz4` and `flate2-zlib-rs` features, never `encryption`, so the affected
   writer is not compiled into any build (v0.16.0 included). Updated anyway, because a fix is
   reachable inside the declared `"59"` range and the audit rule is to fix rather than list.
-- **`curve25519-dalek` RUSTSEC-2026-0620 is listed in `.cargo/audit.toml` until 2026-12-06.**
-  Its AVX-512 backend can compute a scalar multiplication on an attacker-chosen point wrongly
-  (through `ed25519-dalek`, at worst a valid signature reads as invalid). Helix is not affected:
-  no build selects that backend, and the binary holds only the `serial` and `avx2` backends. The
-  fix, 5.1.0, was published the day the advisory was, inside the tree's 7-day cooldown on new
-  crate versions, so it is taken when the cooldown passes rather than hours after release. A host
-  building x86-64 with `-C target-cpu=native` on AVX-512 hardware should not until then
-  (docs/embedding.md).
+- **`curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620).** Its AVX-512 backend could compute a
+  scalar multiplication on an attacker-chosen point wrongly (through `ed25519-dalek`, at worst a
+  valid signature reads as invalid). No Helix build selected that backend, but a host embedding
+  Helix and building x86-64 with `-C target-cpu=native` on AVX-512 hardware could. 5.1.0 is taken
+  now that the tree's 7-day cooldown on new crate versions has passed, and the advisory is no
+  longer listed in `.cargo/audit.toml`; embedders need no build-flag caution any more.
 
 ### Added
 
