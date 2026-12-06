@@ -36,6 +36,9 @@ python3 bench/perf/run.py noise --runs 3         # each number's run-to-run spre
 
 Builds take the shared lock on a shared machine. Numbers measured on another CPU can differ
 from CI's; CI prints its own, and the A/B on one machine is what tells a change from a CPU.
+`ab` runs every build from a path as long as the last one's (A from a directory it makes
+beside B): a program's start-up reads its own path from /proc/self/maps, and a path 9
+characters longer cost 1,392 instructions, enough to look like a change in a short program.
 
 ## When a number moves
 

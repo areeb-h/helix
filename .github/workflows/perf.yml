@@ -95,7 +95,9 @@ jobs:
         if: env.MODE != 'noise' && steps.check.outputs.ab != ''
         run: |
           git worktree add --detach ../base "$BASE"
-          # The base's code measured by this commit's harness, so only the code differs.
+          # The base's code measured by this commit's harness, so only the code differs; `ab` runs
+          # the base from a directory beside the head's with a path as long, since a program's
+          # start-up reads its own path (/proc/self/maps), and the head from where it was measured.
           rm -rf ../base/bench/embed/host && cp -r bench/embed/host ../base/bench/embed/host
           python3 bench/perf/run.py build --root ../base --target-dir ../base-target
           python3 bench/perf/run.py ab --bin-dirs ../base-target/perfgate,target/perfgate/perfgate --names base,head \

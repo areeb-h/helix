@@ -422,16 +422,64 @@ def cmd_measure(a):
     print(f"measure: {len(res['metrics'])} numbers in {res['seconds']} s -> {a.out}")
 
 
+# What `ab` copies of a build: the executables `measure` runs.
+BUILD_FILES = ["helix", "embed-bench", "embed-bench-sysalloc"]
+
+
+def same_length_dirs(dirs):
+    """Where `ab` runs each build from: the last (the head) where it is, every other in a
+    directory beside it whose path is exactly as long. A program's cost depends on the length of
+    its own path: glibc's `pthread_getattr_np`, which Rust's start-up calls for the main
+    thread's stack, reads /proc/self/maps line by line, and the executable's lines carry its
+    path. The same binary run from a path 9 characters longer took 1,392 more instructions, so
+    two builds compared from directories of different lengths differed by 1,000 to 2,500 that
+    were not their code's. The head stays where `measure` ran it, so the A/B's head rounds and
+    the gate's measurement are the same number. Returns the directories and those to remove."""
+    head = os.path.abspath(dirs[-1].rstrip("/"))
+    parent, leaf = os.path.split(head)
+    out, made = [], []
+    for d in dirs[:-1]:
+        d = os.path.abspath(d.rstrip("/"))
+        if len(d) == len(head):
+            out.append(d)
+            continue
+        # A sibling of the head with a name as long as the head's: 0..0, 0..1, ...
+        for i in range(10 ** len(leaf)):
+            stage = os.path.join(parent, f"{i:0{len(leaf)}d}")
+            try:
+                os.mkdir(stage)
+                break
+            except FileExistsError:
+                continue
+        else:
+            sys.exit(f"error: no free directory beside {head} with a name {len(leaf)} long")
+        made.append(stage)
+        for f in BUILD_FILES:
+            if os.path.exists(os.path.join(d, f)):
+                shutil.copy2(os.path.join(d, f), os.path.join(stage, f))
+        out.append(stage)
+    return out + [head], made
+
+
 def cmd_ab(a):
     """Two builds on one machine, measured in turn (A, B, A, B, ...): the medians, the change,
-    and each number's spread across the rounds. `--work` keeps the callgrind dumps."""
+    and each number's spread across the rounds. `--work` keeps the callgrind dumps. Every build
+    runs from a path as long as the last one's (`same_length_dirs`)."""
     dirs = a.bin_dirs.split(",")
     names = a.names.split(",") if a.names else [os.path.basename(d.rstrip("/")) for d in dirs]
     runs = {d: [] for d in dirs}
-    for r in range(a.runs):
-        for d, n in zip(dirs, names):
-            work = os.path.join(a.work, f"{n}-{r}") if a.work else None
-            runs[d].append(measure(d, a.group.split(","), a.jobs, a.arch, work))
+    run_dirs, made = same_length_dirs(dirs)
+    width = max(len(n) for n in names)
+    try:
+        for r in range(a.runs):
+            for d, rd, n in zip(dirs, run_dirs, names):
+                # Padded to one length: the events' app and frames files are in it, and
+                # their paths are the program's arguments.
+                work = os.path.join(a.work, f"{n.ljust(width, '_')}-{r}") if a.work else None
+                runs[d].append(measure(rd, a.group.split(","), a.jobs, a.arch, work))
+    finally:
+        for m in made:
+            shutil.rmtree(m, ignore_errors=True)
     out = {"names": names, "metrics": {}}
     txt = []
     say = lambda line: (print(line), txt.append(line))
