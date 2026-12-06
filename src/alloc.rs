@@ -36,6 +36,32 @@ fn plain(size: usize, align: usize) -> bool {
     align <= PLAIN_ALIGN && align <= size
 }
 
+/// The aligned calls, out of the way of the plain path: most layouts are plain, and a call
+/// site whose layout is known folds the branch away, so each site inlines one plain call.
+#[cold]
+#[inline(never)]
+fn aligned(size: usize, align: usize, zero: bool) -> *mut u8 {
+    if zero {
+        // SAFETY: an alignment from a `Layout` is a non-zero power of two, which is what
+        // `mi_zalloc_aligned` requires; it returns null or a zeroed block aligned to it.
+        unsafe { mi::mi_zalloc_aligned(size, align).cast() }
+    } else {
+        // SAFETY: as above, for `mi_malloc_aligned`.
+        unsafe { mi::mi_malloc_aligned(size, align).cast() }
+    }
+}
+
+/// `realloc` to a layout the plain call does not align.
+#[cold]
+#[inline(never)]
+fn realloc_aligned(ptr: *mut u8, new_size: usize, align: usize) -> *mut u8 {
+    // SAFETY: `ptr` is a live block from this allocator (`GlobalAlloc::realloc`'s contract,
+    // passed on by its only caller); `mi_realloc_aligned` takes a block from any mimalloc call,
+    // keeps its contents up to the smaller size, aligns the new block, and leaves the old one
+    // as it was when it returns null.
+    unsafe { mi::mi_realloc_aligned(ptr.cast::<c_void>(), new_size, align).cast() }
+}
+
 /// mimalloc as the global allocator (see the module's notes).
 pub struct Allocator;
 
@@ -51,9 +77,7 @@ unsafe impl GlobalAlloc for Allocator {
             // many bytes, aligned to `layout.align()` because `plain` holds.
             unsafe { mi::mi_malloc(layout.size()).cast() }
         } else {
-            // SAFETY: a `Layout`'s alignment is a non-zero power of two, which is what
-            // `mi_malloc_aligned` requires; it returns null or a block aligned to it.
-            unsafe { mi::mi_malloc_aligned(layout.size(), layout.align()).cast() }
+            aligned(layout.size(), layout.align(), false)
         }
     }
 
@@ -63,8 +87,7 @@ unsafe impl GlobalAlloc for Allocator {
             // SAFETY: as `mi_malloc` in `alloc`, and the block is zeroed.
             unsafe { mi::mi_zalloc(layout.size()).cast() }
         } else {
-            // SAFETY: as `mi_malloc_aligned` in `alloc`, and the block is zeroed.
-            unsafe { mi::mi_zalloc_aligned(layout.size(), layout.align()).cast() }
+            aligned(layout.size(), layout.align(), true)
         }
     }
 
@@ -84,9 +107,7 @@ unsafe impl GlobalAlloc for Allocator {
             // is left as it was.
             unsafe { mi::mi_realloc(ptr.cast::<c_void>(), new_size).cast() }
         } else {
-            // SAFETY: as above, with the alignment kept by `mi_realloc_aligned`, which takes a
-            // block from any mimalloc call.
-            unsafe { mi::mi_realloc_aligned(ptr.cast::<c_void>(), new_size, layout.align()).cast() }
+            realloc_aligned(ptr, new_size, layout.align())
         }
     }
 }
@@ -101,7 +122,7 @@ mod tests {
     #[test]
     fn aligned_zeroed_and_resized() {
         let a = Allocator;
-        let mut align = 1;
+        let mut align: usize = 1;
         while align <= 4096 {
             let mut sizes = vec![1, 2, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 64, 100, 1000, 4096, 70_000];
             sizes.extend([align.saturating_sub(1), align, align + 1, 2 * align, 3 * align + 5]);
