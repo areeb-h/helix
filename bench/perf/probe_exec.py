@@ -82,3 +82,10 @@ for l in sym.splitlines():
         print(f"PROBE function {parts[3][:80]} at {start:#x}, {size} bytes, {sum(sites.values())} call sites")
         for name, n in sorted(sites.items()):
             print(f"PROBE site {n:>4} {name}")
+# Every function in the executable, by name without its hash, with its size: a function that
+# is a symbol in one build and not in another was inlined differently.
+if os.environ.get("PROBE_SYMS") and kernel == "k1_dot":
+    for l in sym.splitlines():
+        parts = l.split(" ", 3)
+        if len(parts) == 4 and parts[2] in "tTwW":
+            print(f"SYM {int(parts[1], 16)} {re.sub(r'::h[0-9a-f]{16}$', '', parts[3])[:200]}")
