@@ -398,6 +398,7 @@ impl super::Compiler<'_> {
         // short-circuits. Emitted as a GUARD whose fall-through is the loop below: a Value
         // array (the one that can hold `missing`), a non-Int capture, a NaN meeting an
         // ordering comparison and a disabled JIT all take the oracle-matched path.
+        let inlined: Option<Expr>;
         let (sbody, search_captures) = if params.len() == 1 {
             let fns = self.jit_fn_set();
             let user_fns = self.user_fn_set();
@@ -407,17 +408,21 @@ impl super::Compiler<'_> {
             };
             // As for `filter`: with its calls inlined when the body as written declines.
             match analyse(body) {
-                Some(c) => (body.clone(), Some(c)),
-                None => crate::jit::inline_calls(body, &[params[0].as_str()], &|n| self.inlinable(n))
-                    .and_then(|ib| analyse(&ib).map(|c| (ib, Some(c))))
-                    .unwrap_or_else(|| (body.clone(), None)),
+                Some(c) => (body, Some(c)),
+                None => {
+                    inlined = crate::jit::inline_calls(body, &[params[0].as_str()], &|n| self.inlinable(n));
+                    match inlined.as_ref().and_then(|ib| analyse(ib).map(|c| (ib, c))) {
+                        Some((ib, c)) => (ib, Some(c)),
+                        None => (body, None),
+                    }
+                }
             }
         } else {
-            (body.clone(), None)
+            (body, None)
         };
         let search_raises = {
             let user_fns = self.user_fn_set();
-            crate::jit::body_raises(&sbody, &user_fns, &self.mixed_sigs)
+            crate::jit::body_raises(sbody, &user_fns, &self.mixed_sigs)
         };
         let search_guard: Option<(usize, u32)> = if let Some(caps) = search_captures {
             // Captures ride above the receiver, in capture order; the VM pops them whether
@@ -427,7 +432,7 @@ impl super::Compiler<'_> {
             }
             let kernel = ArrayKernel {
                 binder: params[0].clone(),
-                body: sbody,
+                body: sbody.clone(),
                 captures: caps,
                 index_bounds: Vec::new(),
                 raises: search_raises,

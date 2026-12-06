@@ -99,7 +99,7 @@ pub fn inlinable_fn(program: &[Stmt], name: &str) -> Option<Inlinable> {
     }
     let names: Vec<String> = params.iter().map(|(p, _)| p.clone()).collect();
     let mut bound: Vec<&str> = names.iter().map(String::as_str).collect();
-    if !reads_only(body, &mut bound) || reaches(program, body, &mut vec![name]) {
+    if !reads_only(body, &mut bound) || reaches(program, body, &mut vec![name], &mut Vec::new()) {
         return None;
     }
     Some(std::rc::Rc::new((names, body.clone())))
@@ -145,8 +145,9 @@ fn reads_only<'e>(e: &'e Expr, bound: &mut Vec<&'e str>) -> bool {
 }
 
 /// Whether `e` calls, directly or through the user functions it calls, one of `path`
-/// (`path[0]` is the function asked about).
-fn reaches<'p>(program: &'p [Stmt], e: &Expr, path: &mut Vec<&'p str>) -> bool {
+/// (`path[0]` is the function asked about) or any function on a call cycle. Each function is
+/// walked once (`done`), so asking costs at most one walk of what `e` reaches.
+fn reaches<'p>(program: &'p [Stmt], e: &Expr, path: &mut Vec<&'p str>, done: &mut Vec<&'p str>) -> bool {
     let mut called: Vec<String> = Vec::new();
     crate::visit::walk_expr(e, &mut |x| match x {
         Expr::Call { name, .. } | Expr::Method { name, .. } => called.push(name.clone()),
@@ -156,20 +157,45 @@ fn reaches<'p>(program: &'p [Stmt], e: &Expr, path: &mut Vec<&'p str>) -> bool {
         if path.iter().any(|p| *p == c) {
             return true;
         }
-        let bodies: Vec<&'p Stmt> =
-            program.iter().filter(|s| matches!(s, Stmt::Func { name: n, .. } if *n == c)).collect();
-        for s in bodies {
-            if let Stmt::Func { name: n, body, .. } = s {
+        if done.iter().any(|d| *d == c) {
+            continue;
+        }
+        for s in program {
+            if let Stmt::Func { name: n, body, .. } = s
+                && *n == c
+            {
                 path.push(n.as_str());
-                let r = reaches(program, body, path);
+                let r = reaches(program, body, path, done);
                 path.pop();
                 if r {
                     return true;
                 }
+                done.push(n.as_str());
             }
         }
     }
     false
+}
+
+/// Whether `e` is built only of the forms an inlined body may hold ([`reads_only`]'s, whatever
+/// the names): a body with anything else (a string, a record, a list) cannot become a kernel
+/// by inlining, so [`inline_calls`] asks nothing of its calls.
+fn inline_shape(e: &Expr) -> bool {
+    match e {
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Ident { .. } => true,
+        Expr::Unary { expr, .. } => inline_shape(expr),
+        Expr::Binary { left, right, .. } | Expr::Index { recv: left, index: right, .. } => {
+            inline_shape(left) && inline_shape(right)
+        }
+        Expr::If { cond, then_branch, else_branch, .. } => {
+            inline_shape(cond) && inline_shape(then_branch) && inline_shape(else_branch)
+        }
+        Expr::Call { args, .. } => args.iter().all(inline_shape),
+        Expr::Method { recv, args, named, .. } => named.is_empty() && inline_shape(recv) && args.iter().all(inline_shape),
+        Expr::Lambda { defaults, body, .. } => defaults.is_empty() && inline_shape(body),
+        Expr::Let { bindings, body, .. } => bindings.iter().all(|(_, v)| inline_shape(v)) && inline_shape(body),
+        _ => false,
+    }
 }
 
 /// An argument an inlined body may receive: a name or a number, or `+ - *` of them. Each is
@@ -258,6 +284,9 @@ fn subst_params(e: &mut Expr, map: &[(&str, &Expr)], arg_names: &[&str], bound: 
 /// Asked of a kernel body only once the body as written has declined, so a body that
 /// compiled before compiles as it did.
 pub fn inline_calls(body: &Expr, binders: &[&str], inlinable: &dyn Fn(&str) -> Option<Inlinable>) -> Option<Expr> {
+    if !inline_shape(body) {
+        return None;
+    }
     let mut any = false;
     crate::visit::walk_expr(body, &mut |x| {
         if let Expr::Call { name, .. } = x {
