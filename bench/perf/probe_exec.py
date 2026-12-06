@@ -89,3 +89,32 @@ if os.environ.get("PROBE_SYMS") and kernel == "k1_dot":
         parts = l.split(" ", 3)
         if len(parts) == 4 and parts[2] in "tTwW":
             print(f"SYM {int(parts[1], 16)} {re.sub(r'::h[0-9a-f]{16}$', '', parts[3])[:200]}")
+# Which functions were inlined into the loop: each instruction's inline chain (line tables),
+# counted statically (instructions) and by executed cost.
+if os.environ.get("PROBE_SYMS") and kernel == "k1_dot":
+    for l in sym.splitlines():
+        parts = l.split(" ", 3)
+        if len(parts) == 4 and re.search(pattern, parts[3]):
+            start, size = int(parts[0], 16), int(parts[1], 16)
+            body = subprocess.run(["objdump", "-d", "--no-show-raw-insn", f"--start-address={start:#x}", f"--stop-address={start + size:#x}", exe],
+                                  capture_output=True, text=True).stdout
+            addrs = [int(m.group(1), 16) for m in re.finditer(r"^\s*([0-9a-f]+):", body, re.M)]
+            r = subprocess.run(["addr2line", "-f", "-i", "-C", "-a", "-e", exe], input="\n".join(f"{a:#x}" for a in addrs) + "\n",
+                               capture_output=True, text=True).stdout
+            static, cost = collections.Counter(), collections.Counter()
+            cur = None
+            for line in r.splitlines():
+                if line.startswith("0x"):
+                    cur = int(line, 16)
+                    seen = set()
+                elif not line.startswith(("/", "?", "<")) and ":" in line or line.endswith(")") or "::" in line:
+                    if ":" in line and line.split(":")[-1].strip().isdigit() and "/" in line:
+                        continue
+                    name = re.sub(r"::h[0-9a-f]{16}$", "", line)[:160]
+                    if name not in seen:
+                        seen.add(name)
+                        static[name] += 1
+                        cost[name] += costs.get(cur, 0)
+            print(f"INL addresses {len(addrs)}")
+            for name, n in sorted(static.items()):
+                print(f"INL {n:>6} {cost[name]:>11} {name}")
