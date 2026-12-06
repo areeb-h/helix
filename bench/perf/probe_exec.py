@@ -18,17 +18,24 @@ subprocess.run(["valgrind", "--tool=callgrind", "--dump-instr=yes", "--compress-
                capture_output=True)
 
 costs = collections.Counter()
+callees = collections.Counter()
 fn = None
+cfn = None
 in_call = False
 for line in open(out):
     line = line.rstrip("\n")
     if line.startswith("fn="):
         fn = line[3:]
         continue
-    if line.startswith(("cfn=", "cfi=", "cob=")):
+    if line.startswith("cfn="):
+        cfn = line[4:]
+        continue
+    if line.startswith(("cfi=", "cob=")):
         continue
     if line.startswith("calls="):
         in_call = True
+        if fn and re.search(pattern, fn):
+            callees[cfn] += int(line[6:].split()[0])
         continue
     m = re.match(r"^(0x[0-9a-f]+) (\d+)", line)
     if m:
@@ -60,3 +67,18 @@ print("PROBE mnemonics " + ", ".join(f"{k} {v}" for k, v in kinds.most_common(25
 hot = sorted(a for a, _ in costs.most_common(120))
 for a in hot:
     print(f"PROBE {a:#x} {costs[a]:>10} {ins.get(a, '?')}")
+# What the loop calls, executed: how many calls to each function.
+for name, n in callees.most_common(25):
+    print(f"PROBE callee {n:>10} {name[:150]}")
+# Its static call sites, from the whole function's code.
+sym = subprocess.run(["nm", "-S", "-C", "--defined-only", exe], capture_output=True, text=True).stdout
+for l in sym.splitlines():
+    parts = l.split(" ", 3)
+    if len(parts) == 4 and re.search(pattern, parts[3]):
+        start, size = int(parts[0], 16), int(parts[1], 16)
+        body = subprocess.run(["objdump", "-d", "--no-show-raw-insn", "-C", f"--start-address={start:#x}", f"--stop-address={start + size:#x}", exe],
+                              capture_output=True, text=True).stdout
+        sites = collections.Counter(m.group(1)[:120] for m in re.finditer(r"\scall\s+[0-9a-f]+ <([^>]*)>", body))
+        print(f"PROBE function {parts[3][:80]} at {start:#x}, {size} bytes, {sum(sites.values())} call sites")
+        for name, n in sorted(sites.items()):
+            print(f"PROBE site {n:>4} {name}")
