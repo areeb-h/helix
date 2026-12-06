@@ -2757,6 +2757,28 @@ fn div_guard(b: &mut FunctionBuilder, lv: ClValue, rv: ClValue, poison: Block) {
     b.seal_block(cont);
 }
 
+/// [`div_guard`] for a typed kernel, whose poison is a flag it returns at the end rather than
+/// a block: a zero divisor, where the walker raises, and `(i64::MIN, -1)`, which the walker
+/// wraps but `srem`/`sdiv` trap on, set the flag (the VM then runs the bytecode loop, which
+/// raises or wraps as the walker does), and the divisor answered is 1 there, so the native
+/// division that follows cannot trap and its (discarded) result is defined.
+fn typed_div_guard(b: &mut FunctionBuilder, lv: ClValue, rv: ClValue, poison: Variable) -> ClValue {
+    let zero = b.ins().iconst(I64, 0);
+    let is_zero = b.ins().icmp(IntCC::Equal, rv, zero);
+    let min = b.ins().iconst(I64, i64::MIN);
+    let neg1 = b.ins().iconst(I64, -1);
+    let l_min = b.ins().icmp(IntCC::Equal, lv, min);
+    let r_neg1 = b.ins().icmp(IntCC::Equal, rv, neg1);
+    let overflow = b.ins().band(l_min, r_neg1);
+    let bad = b.ins().bor(is_zero, overflow);
+    let bad64 = b.ins().uextend(I64, bad);
+    let pv = b.use_var(poison);
+    let npv = b.ins().bor(pv, bad64);
+    b.def_var(poison, npv);
+    let one = b.ins().iconst(I64, 1);
+    b.ins().select(bad, one, rv)
+}
+
 /// Bail to `poison` when a shift count leaves `0..=63`, which the interpreter raises on
 /// and where a native shift is undefined.
 fn shift_guard(b: &mut FunctionBuilder, rv: ClValue, poison: Block) {
@@ -3594,6 +3616,31 @@ fn gen_value_typed<'a>(
                     BinOp::Add => b.ins().iadd(lv, rv),
                     BinOp::Sub => b.ins().isub(lv, rv),
                     BinOp::Mul => b.ins().imul(lv, rv),
+                    // By anything but a positive constant: the general euclidean forms of
+                    // `gen_value_env`, after `typed_div_guard`.
+                    BinOp::Mod if !matches!(**right, Expr::Int(n) if n > 0) => {
+                        let rv = typed_div_guard(b, lv, rv, cx.poison);
+                        let zero = b.ins().iconst(I64, 0);
+                        let rem = b.ins().srem(lv, rv);
+                        let neg_r = b.ins().ineg(rv);
+                        let r_pos = b.ins().icmp(IntCC::SignedGreaterThan, rv, zero);
+                        let abs_r = b.ins().select(r_pos, rv, neg_r);
+                        let fixed = b.ins().iadd(rem, abs_r);
+                        let is_neg = b.ins().icmp(IntCC::SignedLessThan, rem, zero);
+                        b.ins().select(is_neg, fixed, rem)
+                    }
+                    BinOp::FloorDiv if !matches!(**right, Expr::Int(n) if n > 0) => {
+                        let rv = typed_div_guard(b, lv, rv, cx.poison);
+                        let zero = b.ins().iconst(I64, 0);
+                        let q = b.ins().sdiv(lv, rv);
+                        let rem = b.ins().srem(lv, rv);
+                        let qm1 = b.ins().iadd_imm_s(q, -1);
+                        let qp1 = b.ins().iadd_imm_s(q, 1);
+                        let r_pos = b.ins().icmp(IntCC::SignedGreaterThan, rv, zero);
+                        let adj = b.ins().select(r_pos, qm1, qp1);
+                        let is_neg = b.ins().icmp(IntCC::SignedLessThan, rem, zero);
+                        b.ins().select(is_neg, adj, q)
+                    }
                     BinOp::Mod => {
                         let rem = b.ins().srem(lv, rv);
                         let zero = b.ins().iconst(I64, 0);

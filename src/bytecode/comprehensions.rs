@@ -5,7 +5,7 @@
 
 use super::*;
 
-impl super::Compiler {
+impl super::Compiler<'_> {
     /// Declare a comprehension element binder pattern. For a single binder
     /// (`it`/`x`) `CompNext` writes straight into its slot. For a multi-binder
     /// pattern (`(a, b)`) `CompNext` writes the element into a hidden slot, which
@@ -106,7 +106,8 @@ impl super::Compiler {
             (caps, Vec::new(), Vec::new())
         };
         type MapAnalysis = (Vec<Capture>, Vec<IndexBound>, Vec<(String, Expr)>);
-        let captures: Option<MapAnalysis> = if params.len() != 1 {
+        let analyse = |body: &Expr| -> Option<MapAnalysis> {
+        if params.len() != 1 {
             None
         } else if is_map {
             crate::jit::map_kernel_captures(body, &params[0], &fns)
@@ -175,10 +176,28 @@ impl super::Compiler {
                     crate::jit::filter_kernel_eligible_f64(body, &params[0], &user_fns)
                         .map(|c| (c, Vec::new(), Vec::new()))
                 })
+        }
+        };
+        // A body that declines may compile with its calls replaced by the functions' bodies
+        // (`inline_calls`): the kernel then holds that body, and the bytecode loop below
+        // still runs the body as written.
+        let inlined: Option<Expr>;
+        let (kbody, captures) = match analyse(body) {
+            Some(c) => (body, Some(c)),
+            None => {
+                inlined = match params.len() {
+                    1 => crate::jit::inline_calls(body, &[params[0].as_str()], &|n| self.inlinable(n)),
+                    _ => None,
+                };
+                match inlined.as_ref().and_then(|ib| analyse(ib).map(|c| (ib, c))) {
+                    Some((ib, c)) => (ib, Some(c)),
+                    None => (body, None),
+                }
+            }
         };
         // Computed here, while `user_fns` is still borrowable — the capture-push loop below
         // needs `&mut self`, which would end the borrow.
-        let kernel_raises = crate::jit::body_raises(body, &user_fns, &self.mixed_sigs);
+        let kernel_raises = crate::jit::body_raises(kbody, &user_fns, &self.mixed_sigs);
         let kernel_guard: Option<(usize, u32)> = if let Some((caps, index_bounds, synth_exprs)) =
             captures
         {
@@ -200,7 +219,7 @@ impl super::Compiler {
             }
             let kernel = ArrayKernel {
                 binder: params[0].clone(),
-                body: body.clone(),
+                body: kbody.clone(),
                 captures: caps,
                 index_bounds,
                 raises: kernel_raises,
@@ -373,17 +392,26 @@ impl super::Compiler {
         // short-circuits. Emitted as a GUARD whose fall-through is the loop below: a Value
         // array (the one that can hold `missing`), a non-Int capture, a NaN meeting an
         // ordering comparison and a disabled JIT all take the oracle-matched path.
-        let search_captures = if params.len() == 1 {
+        let (sbody, search_captures) = if params.len() == 1 {
             let fns = self.jit_fn_set();
             let user_fns = self.user_fn_set();
-            crate::jit::filter_kernel_eligible(body, &params[0], &fns)
-                .or_else(|| crate::jit::filter_kernel_eligible_f64(body, &params[0], &user_fns))
+            let analyse = |body: &Expr| {
+                crate::jit::filter_kernel_eligible(body, &params[0], &fns)
+                    .or_else(|| crate::jit::filter_kernel_eligible_f64(body, &params[0], &user_fns))
+            };
+            // As for `filter`: with its calls inlined when the body as written declines.
+            match analyse(body) {
+                Some(c) => (body.clone(), Some(c)),
+                None => crate::jit::inline_calls(body, &[params[0].as_str()], &|n| self.inlinable(n))
+                    .and_then(|ib| analyse(&ib).map(|c| (ib, Some(c))))
+                    .unwrap_or_else(|| (body.clone(), None)),
+            }
         } else {
-            None
+            (body.clone(), None)
         };
         let search_raises = {
             let user_fns = self.user_fn_set();
-            crate::jit::body_raises(body, &user_fns, &self.mixed_sigs)
+            crate::jit::body_raises(&sbody, &user_fns, &self.mixed_sigs)
         };
         let search_guard: Option<(usize, u32)> = if let Some(caps) = search_captures {
             // Captures ride above the receiver, in capture order; the VM pops them whether
@@ -393,7 +421,7 @@ impl super::Compiler {
             }
             let kernel = ArrayKernel {
                 binder: params[0].clone(),
-                body: body.clone(),
+                body: sbody,
                 captures: caps,
                 index_bounds: Vec::new(),
                 raises: search_raises,
@@ -1484,7 +1512,7 @@ fn is_idempotent(e: &Expr) -> bool {
     }
 }
 
-impl super::Compiler {
+impl super::Compiler<'_> {
     /// The JIT-eligible user-function names, for the kernel eligibility checks (a kernel
     /// body may call these). Shared, not collected: see [`crate::jit::FnNames`].
     fn jit_fn_set(&self) -> std::rc::Rc<std::collections::HashSet<String>> {
@@ -1606,15 +1634,25 @@ impl super::Compiler {
         }
         let binder = params[0].clone();
         let fns = self.jit_fn_set();
-        if name == "map" {
-            crate::jit::map_kernel_eligible(body, &binder, &fns)
-                .then(|| FusionStage::Map { binder, body: body.clone() })
+        let ok = |body: &Expr| {
+            if name == "map" {
+                crate::jit::map_kernel_eligible(body, &binder, &fns)
+            } else {
+                // Capture-free only: a fused pipeline has no caps slice to carry them, so a
+                // capturing predicate declines here and takes the standalone filter kernel.
+                crate::jit::filter_kernel_eligible(body, &binder, &fns).is_some_and(|c| c.is_empty())
+            }
+        };
+        // As for a standalone kernel: with its calls inlined when the body as written declines.
+        let body = if ok(body) {
+            body.clone()
         } else {
-            // Capture-free only: a fused pipeline has no caps slice to carry them, so a
-            // capturing predicate declines here and takes the standalone filter kernel.
-            crate::jit::filter_kernel_eligible(body, &binder, &fns)
-                .is_some_and(|c| c.is_empty())
-                .then(|| FusionStage::Filter { binder, body: body.clone() })
+            crate::jit::inline_calls(body, &[binder.as_str()], &|n| self.inlinable(n)).filter(|ib| ok(ib))?
+        };
+        if name == "map" {
+            Some(FusionStage::Map { binder, body })
+        } else {
+            Some(FusionStage::Filter { binder, body })
         }
     }
 

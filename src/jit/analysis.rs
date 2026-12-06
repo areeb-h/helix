@@ -63,6 +63,285 @@ pub fn int_eligible_fns(program: &[Stmt]) -> std::collections::HashSet<String> {
     eligible_set(&funcs, NumKind::Int).into_iter().map(str::to_string).collect()
 }
 
+/// A user function a kernel body may have its calls to replaced by its body
+/// ([`inline_calls`]): its parameters and its body.
+pub type Inlinable = std::rc::Rc<(Vec<String>, Expr)>;
+
+/// How deep [`inline_calls`] follows a call inside an inlined body.
+const INLINE_DEPTH: usize = 4;
+
+/// The top-level function `name` of `program` if a kernel may inline it: defined once, on no
+/// call cycle, every parameter required and unannotated, no return annotation, and a body
+/// that reads nothing but its parameters and the names it binds itself. Such a body means
+/// the same wherever it is put, so a call to it may be replaced by it, the arguments put
+/// where the parameters are. Whether the result compiles is the kernel analyses' question,
+/// asked of it as of any body. Asked per name, and only of a call in a body that did not
+/// compile as written, so a program that has none pays nothing.
+pub fn inlinable_fn(program: &[Stmt], name: &str) -> Option<Inlinable> {
+    let mut found = None;
+    for s in program {
+        if let Stmt::Func { name: n, params, defaults, ret, body, .. } = s
+            && n == name
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((params, defaults, ret, body));
+        }
+    }
+    let (params, defaults, ret, body) = found?;
+    if ret.is_some()
+        || params.len() > MAX_ARITY
+        || params.iter().any(|(_, a)| a.is_some())
+        || defaults.iter().any(Option::is_some)
+    {
+        return None;
+    }
+    let names: Vec<String> = params.iter().map(|(p, _)| p.clone()).collect();
+    let mut bound: Vec<&str> = names.iter().map(String::as_str).collect();
+    if !reads_only(body, &mut bound) || reaches(program, body, name, &mut vec![name]) {
+        return None;
+    }
+    Some(std::rc::Rc::new((names, body.clone())))
+}
+
+/// Whether `e` reads only the names in `bound` and those it binds, through forms
+/// [`subst_params`] handles.
+fn reads_only<'e>(e: &'e Expr, bound: &mut Vec<&'e str>) -> bool {
+    match e {
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) => true,
+        Expr::Ident { name, .. } => bound.contains(&name.as_str()),
+        Expr::Unary { expr, .. } => reads_only(expr, bound),
+        Expr::Binary { left, right, .. } | Expr::Index { recv: left, index: right, .. } => {
+            reads_only(left, bound) && reads_only(right, bound)
+        }
+        Expr::If { cond, then_branch, else_branch, .. } => {
+            reads_only(cond, bound) && reads_only(then_branch, bound) && reads_only(else_branch, bound)
+        }
+        Expr::Call { args, .. } => args.iter().all(|a| reads_only(a, bound)),
+        Expr::Method { recv, args, named, .. } => {
+            named.is_empty() && reads_only(recv, bound) && args.iter().all(|a| reads_only(a, bound))
+        }
+        Expr::Lambda { params, defaults, body, .. } => {
+            let n = bound.len();
+            bound.extend(params.iter().map(String::as_str));
+            let ok = defaults.is_empty() && reads_only(body, bound);
+            bound.truncate(n);
+            ok
+        }
+        Expr::Let { bindings, body, .. } => {
+            let n = bound.len();
+            let mut ok = true;
+            for (name, v) in bindings {
+                ok = ok && reads_only(v, bound);
+                bound.push(name.as_str());
+            }
+            ok = ok && reads_only(body, bound);
+            bound.truncate(n);
+            ok
+        }
+        _ => false,
+    }
+}
+
+/// Whether `e` calls, directly or through the user functions it calls, one of `path`
+/// (`path[0]` is the function asked about).
+fn reaches<'p>(program: &'p [Stmt], e: &Expr, name: &str, path: &mut Vec<&'p str>) -> bool {
+    let mut called: Vec<String> = Vec::new();
+    crate::visit::walk_expr(e, &mut |x| match x {
+        Expr::Call { name, .. } | Expr::Method { name, .. } => called.push(name.clone()),
+        _ => {}
+    });
+    for c in called {
+        if path.iter().any(|p| *p == c) {
+            return true;
+        }
+        let bodies: Vec<&'p Stmt> =
+            program.iter().filter(|s| matches!(s, Stmt::Func { name: n, .. } if *n == c)).collect();
+        for s in bodies {
+            if let Stmt::Func { name: n, body, .. } = s {
+                path.push(n.as_str());
+                let r = reaches(program, body, name, path);
+                path.pop();
+                if r {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// An argument an inlined body may receive: a name or a number, or `+ - *` of them. Each is
+/// pure and cannot fail, so the body may read it any number of times, or none, and mean what
+/// the call meant (which evaluated it once, before the body).
+fn inline_arg_ok(e: &Expr) -> bool {
+    match e {
+        Expr::Ident { .. } | Expr::Int(_) | Expr::Float(_) => true,
+        Expr::Unary { op: UnOp::Neg, expr, .. } => inline_arg_ok(expr),
+        Expr::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul, left, right, .. } => {
+            inline_arg_ok(left) && inline_arg_ok(right)
+        }
+        _ => false,
+    }
+}
+
+/// The names `e` (an [`inline_arg_ok`] argument) reads.
+fn read_names<'e>(e: &'e Expr, out: &mut Vec<&'e str>) {
+    match e {
+        Expr::Ident { name, .. } => out.push(name.as_str()),
+        Expr::Unary { expr, .. } => read_names(expr, out),
+        Expr::Binary { left, right, .. } => {
+            read_names(left, out);
+            read_names(right, out);
+        }
+        _ => {}
+    }
+}
+
+/// Put the arguments in `map` where `e` reads the parameters they are for, in place. False
+/// where that could change what `e` means: a name `e` binds is one an argument reads
+/// (`arg_names`: the argument would be captured by it). `e` is a body [`reads_only`] admitted.
+fn subst_params(e: &mut Expr, map: &[(&str, &Expr)], arg_names: &[&str], bound: &mut Vec<String>) -> bool {
+    match e {
+        Expr::Ident { name, .. } => {
+            if !bound.iter().any(|b| b == name)
+                && let Some((_, a)) = map.iter().find(|(p, _)| *p == name.as_str())
+            {
+                *e = (*a).clone();
+            }
+            true
+        }
+        Expr::Unary { expr, .. } => subst_params(expr, map, arg_names, bound),
+        Expr::Binary { left, right, .. } | Expr::Index { recv: left, index: right, .. } => {
+            subst_params(left, map, arg_names, bound) && subst_params(right, map, arg_names, bound)
+        }
+        Expr::If { cond, then_branch, else_branch, .. } => {
+            subst_params(cond, map, arg_names, bound)
+                && subst_params(then_branch, map, arg_names, bound)
+                && subst_params(else_branch, map, arg_names, bound)
+        }
+        Expr::Call { args, .. } => args.iter_mut().all(|a| subst_params(a, map, arg_names, bound)),
+        Expr::Method { recv, args, .. } => {
+            subst_params(recv, map, arg_names, bound) && args.iter_mut().all(|a| subst_params(a, map, arg_names, bound))
+        }
+        Expr::Lambda { params, body, .. } => {
+            if params.iter().any(|p| arg_names.contains(&p.as_str())) {
+                return false;
+            }
+            let n = bound.len();
+            bound.extend(params.iter().cloned());
+            let ok = subst_params(std::rc::Rc::make_mut(body), map, arg_names, bound);
+            bound.truncate(n);
+            ok
+        }
+        Expr::Let { bindings, body, .. } => {
+            let n = bound.len();
+            let mut ok = true;
+            for (name, v) in bindings.iter_mut() {
+                ok = ok && !arg_names.contains(&name.as_str()) && subst_params(v, map, arg_names, bound);
+                bound.push(name.clone());
+            }
+            ok = ok && subst_params(body, map, arg_names, bound);
+            bound.truncate(n);
+            ok
+        }
+        _ => true,
+    }
+}
+
+/// `body` with its calls to inlinable functions (`inlinable`, answering by name as
+/// [`inlinable_fn`] does) replaced by their bodies, the arguments put where the parameters
+/// are, and the same inside what that brings in, a few calls deep; `None` where nothing was
+/// replaced. A call is replaced only where each argument is one [`inline_arg_ok`] admits and
+/// the name is not bound where the call is (`binders`, and what the body binds around it).
+/// Asked of a kernel body only once the body as written has declined, so a body that
+/// compiled before compiles as it did.
+pub fn inline_calls(body: &Expr, binders: &[&str], inlinable: &dyn Fn(&str) -> Option<Inlinable>) -> Option<Expr> {
+    let mut any = false;
+    crate::visit::walk_expr(body, &mut |x| {
+        if let Expr::Call { name, .. } = x {
+            any |= !binders.contains(&name.as_str()) && inlinable(name).is_some();
+        }
+    });
+    if !any {
+        return None;
+    }
+    let mut out = body.clone();
+    let mut bound: Vec<String> = binders.iter().map(|b| b.to_string()).collect();
+    let mut changed = false;
+    inline_in(&mut out, inlinable, &mut bound, INLINE_DEPTH, &mut changed);
+    changed.then_some(out)
+}
+
+fn inline_in(
+    e: &mut Expr,
+    inlinable: &dyn Fn(&str) -> Option<Inlinable>,
+    bound: &mut Vec<String>,
+    depth: usize,
+    changed: &mut bool,
+) {
+    let mut go = |x: &mut Expr, bound: &mut Vec<String>| inline_in(x, inlinable, bound, depth, changed);
+    match e {
+        Expr::Call { name, args, .. } => {
+            for a in args.iter_mut() {
+                go(a, bound);
+            }
+            if depth == 0 || bound.iter().any(|b| b == name) || !args.iter().all(inline_arg_ok) {
+                return;
+            }
+            let Some(f) = inlinable(name) else { return };
+            let (params, fbody) = &*f;
+            if params.len() != args.len() {
+                return;
+            }
+            let mut arg_names = Vec::new();
+            for a in args.iter() {
+                read_names(a, &mut arg_names);
+            }
+            let map: Vec<(&str, &Expr)> = params.iter().map(String::as_str).zip(args.iter()).collect();
+            let mut b = fbody.clone();
+            if subst_params(&mut b, &map, &arg_names, &mut Vec::new()) {
+                *changed = true;
+                inline_in(&mut b, inlinable, bound, depth - 1, changed);
+                *e = b;
+            }
+        }
+        Expr::Unary { expr, .. } => go(expr, bound),
+        Expr::Binary { left, right, .. } | Expr::Index { recv: left, index: right, .. } => {
+            go(left, bound);
+            go(right, bound);
+        }
+        Expr::If { cond, then_branch, else_branch, .. } => {
+            go(cond, bound);
+            go(then_branch, bound);
+            go(else_branch, bound);
+        }
+        Expr::Method { recv, args, .. } => {
+            go(recv, bound);
+            for a in args.iter_mut() {
+                go(a, bound);
+            }
+        }
+        Expr::Lambda { params, body, .. } => {
+            let n = bound.len();
+            bound.extend(params.iter().cloned());
+            go(std::rc::Rc::make_mut(body), bound);
+            bound.truncate(n);
+        }
+        Expr::Let { bindings, body, .. } => {
+            let n = bound.len();
+            for (name, v) in bindings.iter_mut() {
+                go(v, bound);
+                bound.push(name.clone());
+            }
+            go(body, bound);
+            bound.truncate(n);
+        }
+        _ => {}
+    }
+}
+
 /// True if `body` is a pure `i64` value expression over `{pa, pb}` and calls only the
 /// JIT-eligible functions in `fns` — what `define_reduce_loop`/`define_fused_kernel` can
 /// lower. `fns` is empty for a self-contained body.
@@ -1847,9 +2126,12 @@ pub fn body_raises(e: &Expr, user_fns: &impl FnNames, msigs: &MixedSigTable) -> 
                 || args.iter().any(|a| body_raises(a, user_fns, msigs))
         }
         // `/` does not raise: a zero divisor is inf/NaN on every engine (ADR 0048), exactly
-        // what native `fdiv` answers, so a dividing body needs no poison slot.
-        Expr::Binary { left, right, .. } => {
-            body_raises(left, user_fns, msigs) || body_raises(right, user_fns, msigs)
+        // what native `fdiv` answers, so a dividing body needs no poison slot. `%` and `//`
+        // by anything but a positive constant do: the walker raises on a zero divisor.
+        Expr::Binary { op, left, right, .. } => {
+            (matches!(op, BinOp::Mod | BinOp::FloorDiv) && !matches!(**right, Expr::Int(n) if n > 0))
+                || body_raises(left, user_fns, msigs)
+                || body_raises(right, user_fns, msigs)
         }
         Expr::Unary { expr, .. } => body_raises(expr, user_fns, msigs),
         Expr::Index { recv, index, .. } => {
@@ -2195,7 +2477,10 @@ fn infer_mixed_kind(
             ..
         } => {
             let op_ok = match op {
-                BinOp::Mod | BinOp::FloorDiv => matches!(**right, Expr::Int(n) if n > 0),
+                // Any `Int` divisor: one that is not a positive constant may be zero, where
+                // the walker raises, so `body_raises` counts it and the kernel carries the
+                // poison cell the codegen sets there.
+                BinOp::Mod | BinOp::FloorDiv => true,
                 BinOp::Shl | BinOp::Shr => matches!(**right, Expr::Int(n) if (0..=63).contains(&n)),
                 _ => true, // bitwise: unconditionally i64-closed
             };
@@ -2639,7 +2924,8 @@ fn infer_mixed_kind_indexed(
             ..
         } => {
             let op_ok = match op {
-                BinOp::Mod | BinOp::FloorDiv => matches!(**right, Expr::Int(n) if n > 0),
+                // Any `Int` divisor, as in `infer_mixed_kind`.
+                BinOp::Mod | BinOp::FloorDiv => true,
                 BinOp::Shl | BinOp::Shr => matches!(**right, Expr::Int(n) if (0..=63).contains(&n)),
                 _ => true,
             };
