@@ -161,6 +161,12 @@ impl super::Compiler<'_> {
                     crate::jit::float_caps_map_eligible(body, &params[0], crate::jit::NumKind::Int, &fns, &user_fns, &self.mixed_sigs)
                         .map(|(c, _)| (c, Vec::new(), Vec::new()))
                 })
+                // ...and its Floats-source twin, for a body whose kinds agree only with every
+                // capture a Float: `clamp(it, s, 2.0)` (all three of one kind) with `s` a Float.
+                .or_else(|| {
+                    crate::jit::float_caps_map_eligible(body, &params[0], crate::jit::NumKind::Float, &fns, &user_fns, &self.mixed_sigs)
+                        .map(|(c, _)| (c, Vec::new(), Vec::new()))
+                })
         } else {
             // A `filter` predicate may capture free `i64` scalars, same as a `map` body — the
             // VM proves each is an `Int` at dispatch and passes them as a `caps` slice.

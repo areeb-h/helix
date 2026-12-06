@@ -938,7 +938,7 @@
         let engage = [
             (format!("{prime}(2..2000).filter(k => is_prime(k)).count()"), "run_filter_kernel_range"),
             (format!("{prime}(-50..60).filter(k => is_prime(k))"), "run_filter_kernel_range"),
-            (format!("{prime}[0, 1, 2, -7, 97, 91, 4611686018427387903].filter(k => is_prime(k))"), "run_filter_kernel"),
+            (format!("{prime}[0, 1, 2, -7, 97, 91, 1000000007, 999999999989].filter(k => is_prime(k))"), "run_filter_kernel"),
             (format!("{prime}(2..50).any(k => k > 40 and is_prime(k))"), "run_search_kernel_range"),
             ("(90..96).all(k => k < 2 or (2..k).any(d => k % d == 0))".to_string(), "run_search_kernel_range"),
             ("(0..20).filter(k => (5..k).any(d => d == 7))".to_string(), "run_filter_kernel_range"),
