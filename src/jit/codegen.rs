@@ -119,8 +119,8 @@ fn array_spec(spec: Spec) -> (&'static str, KernelShape, NumKind, Option<NumKind
 enum FnBody {
     /// The `i64` specialization.
     Int(usize),
-    /// A mixed specialization: the function, and the reading.
-    Mixed(usize, usize),
+    /// A mixed specialization of the function (its reading is in `mixed_defs`).
+    Mixed(usize),
 }
 
 /// The units one user function compiles to: its `i64` specialization, its mixed readings
@@ -282,7 +282,7 @@ impl<'p> Compiler<'p> {
                 };
                 fsigs.push(MixedSig { params: param_kinds.clone(), ret: ret_kind });
                 fids.push(id);
-                bodies.insert(id, FnBody::Mixed(i, r));
+                bodies.insert(id, FnBody::Mixed(i));
                 mixed_defs.insert(id, (mask, param_kinds, ret_kind));
             }
             if !fsigs.is_empty() {
@@ -360,7 +360,7 @@ impl<'p> Compiler<'p> {
                 self.gen_int(i);
                 self.commit(id)
             }
-            Some(FnBody::Mixed(i, _)) => {
+            Some(FnBody::Mixed(i)) => {
                 self.gen_mixed(i, id);
                 self.commit(id)
             }

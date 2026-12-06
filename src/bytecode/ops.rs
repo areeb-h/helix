@@ -883,6 +883,9 @@ pub struct Program {
     /// The functions with an `i64` JIT specialization (`jit::int_eligible_fns`) and the mixed
     /// readings (`jit::mixed_fn_sigs`), as the compiler worked them out: the lazy JIT (ADR
     /// 0090) knows from these which functions may compile without analysing anything again.
+    /// A build without the JIT works them out for the compiler and has no use for them after.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub jit_fns: std::rc::Rc<std::collections::HashSet<String>>,
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub mixed_sigs: crate::jit::MixedSigTable,
 }
