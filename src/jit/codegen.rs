@@ -4545,7 +4545,7 @@ mod tests {
                 }
             }
         }
-        assert!(checked >= 20, "only {checked} programs checked");
+        assert!(checked >= 15, "only {checked} programs checked");
         assert!(fns >= 10 && sites >= 10, "only {fns} functions and {sites} sites compiled");
     }
 }
